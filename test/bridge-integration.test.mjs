@@ -80,9 +80,9 @@ let callerProcessIdentityPromise = null;
 
 function callerProcessIdentity() {
   callerProcessIdentityPromise ??= readProcessAncestry({ parentPid: process.pid, maxDepth: 1,
-    run: (command, args, options) => execute(command, args, {
-      ...options, timeout: process.platform === "win32" ? 30000 : options.timeout,
-    }),
+    run: process.platform === "win32" ? (command, args, options) => execute(command, args, {
+      ...options, timeout: 30000,
+    }) : undefined,
   }).then(([parent]) => {
     assert.ok(parent?.processStart);
     return parent;
