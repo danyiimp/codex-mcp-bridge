@@ -3,13 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, spawn } from "node:child_process";
-import { before, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { OwnedStdioTransport } from "./helpers/owned-stdio-transport.mjs";
 import { startFakeAppServer } from "./helpers/fake-app-server.mjs";
 import { RelaySocketServer } from "../src/native-relay-companion.mjs";
+import { NativeCreationReceipts } from "../src/native-creation-receipts.mjs";
 import { randomUUID } from "node:crypto";
 import { readProcessAncestry } from "../src/claude-sender-context.mjs";
 import { readClaudeAccountContext } from "../src/desktop-account-context.mjs";
@@ -26,13 +27,28 @@ function claudeFixtureRoot(home) {
     : process.platform === "win32" ? path.join(home, "AppData", "Roaming", "Claude") : path.join(home, ".config", "Claude");
 }
 
+const fixtureReceiptsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-receipts-"));
+let fixtureCreationReceiptsStore = null;
+
+function fixtureCreationReceipts() {
+  if (fixtureCreationReceiptsStore) return fixtureCreationReceiptsStore;
+  const directory = fs.mkdtempSync(path.join(fixtureReceiptsRoot, "store-"));
+  const receipts = new NativeCreationReceipts({ directory: path.join(directory, "native-creations") });
+  receipts.reserve(randomUUID(), {}, { claude: "fixture", codex: "fixture" }, "executor");
+  fixtureCreationReceiptsStore = receipts;
+  return receipts;
+}
+
+before(() => { try { fixtureCreationReceipts(); } catch {} });
+after(() => fs.rmSync(fixtureReceiptsRoot, { recursive: true, force: true }));
+
 function fixtureRelayServer({ home, socketPath, ...options }) {
   const assertAccount = (expected) => assertAccountIdentity(expected, {
     claude: readClaudeAccountContext({ root: claudeFixtureRoot(home) }),
     codex: readCodexAccountContext({ root: path.join(home, ".codex") }),
   });
   const servers = [socketPath, `${socketPath}-accounts-v2`].map((endpoint) => new RelaySocketServer({
-    ...options, socketPath: endpoint, assertAccount,
+    ...options, socketPath: endpoint, assertAccount, creationReceipts: fixtureCreationReceipts(),
   }));
   return { start: () => Promise.all(servers.map((server) => server.start())), stop: () => servers.forEach((server) => server.stop()) };
 }
@@ -57,8 +73,8 @@ function fixtureRelayServer({ home, socketPath, ...options }) {
  * cold start survivable.
  *
  * The budget is the fixture's, not the product's: src/claude-sender-context.mjs
- * keeps the five-second production deadline and test/claude-sender-context.mjs
- * asserts it.
+ * gives the helper 25s to start and the read itself five seconds, and
+ * test/claude-sender-context.test.mjs asserts both.
  */
 let callerProcessIdentityPromise = null;
 
@@ -88,7 +104,7 @@ async function desktopCallerFixture(home, env) {
   fs.mkdirSync(env.CODEX_HOME, { recursive: true });
   const token = [Buffer.from("{}").toString("base64url"), Buffer.from(JSON.stringify({ sub: "fixture-user", "https://api.openai.com/auth": { chatgpt_account_id: "fixture-codex" } })).toString("base64url"), "fixture"].join(".");
   fs.writeFileSync(path.join(env.CODEX_HOME, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "fixture-codex", id_token: token } }));
-  const registry = path.join(home, ".claude", "sessions");
+  const registry = path.join(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "sessions");
   fs.mkdirSync(registry, { recursive: true });
   const endpoint = path.join(home, "unused-peer-endpoint");
   fs.writeFileSync(endpoint, "");
@@ -98,14 +114,16 @@ async function desktopCallerFixture(home, env) {
   const tasks = path.join(accountRoot, "claude-code-sessions", CLAUDE_ACCOUNT_A, "33333333-3333-4333-8333-333333333333");
   fs.mkdirSync(tasks, { recursive: true });
   const taskId = "local_44444444-4444-4444-8444-444444444444";
-  fs.writeFileSync(path.join(tasks, `${taskId}.json`), JSON.stringify({ sessionId: taskId, cliSessionId: "fixture-caller", cwd: home, title: "Fixture caller", isArchived: false }));
-  return { setAccount, registryFile };
+  const taskFile = path.join(tasks, `${taskId}.json`);
+  fs.writeFileSync(taskFile, JSON.stringify({ sessionId: taskId, cliSessionId: "fixture-caller", cwd: home, title: "Fixture caller", isArchived: false }));
+  return { setAccount, registryFile, taskFile };
 }
 
 async function withBridge(onRequest, run, extraEnv = () => ({})) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-integration-"));
   let server;
   let client;
+  let transport;
   try {
     server = await startFakeAppServer({ onRequest: (message, reply) => onRequest(message, reply, home) });
     const env = {
@@ -113,12 +131,12 @@ async function withBridge(onRequest, run, extraEnv = () => ({})) {
       HOME: home, USERPROFILE: home, CODEX_APP_SERVER_URL: server.url,
       CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_ALLOWED_ROOTS: home,
       CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_OPEN_IN_APP: "0",
-      CODEX_BRIDGE_RELEASE_AFTER_TURN: "0",
+      CODEX_BRIDGE_RELEASE_AFTER_TURN: "0", CODEX_BRIDGE_RELAY_KEEPER: "0",
       ...await extraEnv(home),
     };
     const desktopFixture = env.CODEX_BRIDGE_DESKTOP_TASKS === "1" ? await desktopCallerFixture(home, env) : null;
     client = new Client({ name: "bridge-integration", version: "1.0.0" });
-    const transport = new StdioClientTransport({
+    transport = new OwnedStdioTransport({
       command: process.execPath, args: [path.join(root, "src", "index.mjs")],
       cwd: home, env, stderr: "ignore",
     });
@@ -126,9 +144,10 @@ async function withBridge(onRequest, run, extraEnv = () => ({})) {
     await run({ client, home, env, server, desktopFixture });
   } finally {
     try {
+      await server?.close();
       await client?.close();
     } finally {
-      await server?.close();
+      await transport?.close();
       fs.rmSync(home, { recursive: true, force: true });
     }
   }
@@ -145,12 +164,13 @@ it("cleans up a temporary bridge when fixture initialization fails", async () =>
 
 async function additionalBridgeProcess({ home, env }) {
   const client = new Client({ name: "bridge-restart-integration", version: "1.0.0" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "index.mjs")], cwd: home, env, stderr: "ignore" });
-  await client.connect(transport);
+  const transport = new OwnedStdioTransport({ command: process.execPath, args: [path.join(root, "src", "index.mjs")], cwd: home, env });
+  try { await client.connect(transport); }
+  catch (error) { await transport.close(); throw error; }
   return { client, pid: transport.pid };
 }
 
-async function withDesktopReceiptBridge(dispatch, run) {
+async function withDesktopReceiptBridge(dispatch, run, extraEnv = () => ({})) {
   let relay;
   const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
   const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-receipts-${randomUUID()}` : path.join(socketRoot, "d.sock");
@@ -158,7 +178,7 @@ async function withDesktopReceiptBridge(dispatch, run) {
     await withBridge(() => { throw new Error("Desktop receipt operations must not reach an external app-server"); }, run, async (home) => {
       relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async (request) => ({ success: true, contentItems: [{ type: "inputText", text: JSON.stringify(await dispatch(request, home)) }] }) });
       await relay.start();
-      return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint" };
+      return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint", CODEX_BRIDGE_OPEN_IN_APP: "", ...extraEnv(home) };
     });
   } finally {
     relay?.stop();
@@ -172,7 +192,220 @@ function creationReceipts(home) {
 }
 
 describe("Desktop task MCP integration", () => {
-  it("returns the same exact assistant item and hash from send and authoritative turn read", async () => {
+  it("reports read-only failures without dispatch guidance and keeps delivery reads from resending", async () => {
+    await withDesktopReceiptBridge(async ({ operation }) => {
+      throw new Error(`A read-only failure reached Desktop: ${operation}`);
+    }, async ({ client, home, server }) => {
+      const noResend = /do not resend the original message\.$/;
+      const waited = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId: randomUUID(), timeoutSec: 1 } });
+      assert.equal(waited.isError, true);
+      assert.match(waited.content[0].text, /^Codex bridge error: .*[.!?] Keep the deliveryId and retry wait_codex_reply; do not resend the original message\.$/s);
+      assert.doesNotMatch(waited.content[0].text, /Reply content was withheld|No Desktop mutation was dispatched/);
+      assert.equal(waited.structuredContent.operation, undefined);
+      assert.ok(waited.structuredContent.accountContext);
+      const turnRead = await client.callTool({ name: "read_codex_thread", arguments: { threadId: "task", turnId: "turn" } });
+      assert.equal(turnRead.isError, true);
+      assert.equal(turnRead.structuredContent.operation, undefined);
+      assert.ok(turnRead.content.some(({ text }) => /^Retry read_codex_thread with the same turnId; do not resend the original message\.$/.test(text)));
+      assert.equal(turnRead.structuredContent.diagnostic.deliveryState, "not_applicable");
+      const recentRead = await client.callTool({ name: "read_codex_thread", arguments: { threadId: "task" } });
+      assert.equal(recentRead.isError, true);
+      assert.equal(recentRead.structuredContent.operation, undefined);
+      assert.doesNotMatch(recentRead.content.map(({ text }) => text).join("\n"), /do not resend|No Desktop mutation was dispatched/);
+      const absent = await client.callTool({ name: "inspect_bridge_project", arguments: { cwd: path.join(home, "absent") } });
+      assert.equal(absent.isError, true);
+      assert.equal(absent.structuredContent.operation, undefined);
+      assert.equal(absent.structuredContent.onboarding.status, "failed");
+      assert.ok(absent.structuredContent.accountContext);
+      assert.doesNotMatch(absent.content.map(({ text }) => text).join("\n"), noResend);
+      const project = path.join(home, "project");
+      fs.mkdirSync(project);
+      const inspected = await client.callTool({ name: "inspect_bridge_project", arguments: { cwd: project } });
+      assert.equal(inspected.isError, undefined, inspected.content[0].text);
+      assert.equal(inspected.structuredContent.onboarding.status, "needs_setup");
+      assert.equal(inspected.structuredContent.onboarding.communicationAuthorization.status, "authorized");
+      assert.equal(inspected.structuredContent.onboarding.projectPolicy.status, "not_configured");
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  it("dispatches once to a busy chat when verification exceeds the requested reply wait", { timeout: 55000 }, async () => {
+    const threadId = "busy-task";
+    const thread = { id: threadId, hostId: "local", status: { type: "active" } };
+    const turn = { id: "existing-turn", status: "inProgress" };
+    let reads = 0;
+    let sends = 0;
+    await withDesktopReceiptBridge(async ({ operation }, home) => {
+      if (operation === "read_thread") {
+        if (++reads === 1) await new Promise(resolve => setTimeout(resolve, 10500));
+        return { thread: { ...thread, cwd: home }, turns: [turn] };
+      }
+      if (operation === "send_message_to_thread") {
+        sends++;
+        return { threadId, status: "accepted" };
+      }
+      if (operation === "wait_threads") return { polls: [{ thread, latestTurn: turn }] };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client }) => {
+      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt: "Busy delivery", timeoutSec: 10 } });
+      assert.equal(sends, 1, JSON.stringify(result));
+      assert.equal(result.structuredContent.deliveryStatus, "accepted", JSON.stringify(result));
+      assert.equal(result.structuredContent.status, "timeout");
+      assert.equal(result.structuredContent.nextAction, "wait_codex_reply");
+    });
+  });
+
+  it("withholds a completed wait result after an account change and keeps the no-resend guidance", { timeout: 30000 }, async () => {
+    const calls = [];
+    let changeAccount = null;
+    let releaseWait;
+    const waitGate = new Promise((resolve) => { releaseWait = resolve; });
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      calls.push(operation);
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: "previous-turn", status: "completed" }] };
+      if (operation === "send_message_to_thread") return { threadId: args.threadId, status: "accepted" };
+      if (operation === "wait_threads") {
+        if (!changeAccount) return { polls: [{ thread: { id: "original-task", hostId: "local", status: { type: "active" } }, latestTurn: { id: "original-turn", status: "inProgress" } }] };
+        changeAccount();
+        await waitGate;
+        return { polls: [{ thread: { id: "original-task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "original-turn", status: "completed" }, latestAssistantMessage: { turnId: "original-turn", phase: "final_answer", text: "PRIVATE_WAITED_REPLY" } }] };
+      }
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client, desktopFixture }) => {
+      const sent = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "original-task", prompt: "Original work", timeoutSec: 10 } });
+      assert.equal(sent.isError, undefined, JSON.stringify(sent));
+      assert.equal(sent.structuredContent.nextAction, "wait_codex_reply");
+      assert.equal(calls.includes("navigate_to_codex_page"), false);
+      const sends = calls.filter((operation) => operation === "send_message_to_thread").length;
+      changeAccount = () => desktopFixture.setAccount(CLAUDE_ACCOUNT_B);
+      const polls = calls.filter((operation) => operation === "wait_threads").length;
+      let waited;
+      try { waited = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId: sent.structuredContent.deliveryId, timeoutSec: 5 } }); }
+      finally { releaseWait(); }
+      assert.equal(calls.filter((operation) => operation === "wait_threads").length, polls + 1, JSON.stringify(calls));
+      assert.equal(waited.isError, true, JSON.stringify(waited.content));
+      assert.doesNotMatch(JSON.stringify(waited), /PRIVATE_WAITED_REPLY/);
+      assert.match(waited.content[0].text, /The read result was withheld\. Keep the deliveryId and retry wait_codex_reply; do not resend the original message\.$/);
+      assert.equal(waited.structuredContent.operation, undefined);
+      assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, sends);
+    });
+  });
+
+  it("does not tell the agent to keep waiting for a turn that already ended", { timeout: 30000 }, async () => {
+    let ended = false;
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: ended ? "ended-turn" : "previous-turn", status: ended ? "failed" : "completed" }] };
+      if (operation === "send_message_to_thread") return { threadId: args.threadId, status: "accepted" };
+      if (operation === "wait_threads") return ended
+        ? { polls: [{ thread: { id: "ended-task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "ended-turn", status: "failed", error: { message: "PRIVATE_FAILED_TURN_REPLY" } } }] }
+        : { polls: [{ thread: { id: "ended-task", hostId: "local", status: { type: "active" } }, latestTurn: { id: "ended-turn", status: "inProgress" } }] };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client }) => {
+      const sent = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "ended-task", prompt: "PRIVATE_FAILED_TURN_PROMPT", openInApp: false, timeoutSec: 10 } });
+      assert.equal(sent.structuredContent.nextAction, "wait_codex_reply", JSON.stringify(sent));
+      ended = true;
+      const waited = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId: sent.structuredContent.deliveryId, timeoutSec: 2 } });
+      assert.equal(waited.isError, true, JSON.stringify(waited));
+      assert.equal(waited.structuredContent.nextAction, "none");
+      assert.doesNotMatch(waited.content.map(({ text }) => text).join("\n"), /retry wait_codex_reply/);
+      assert.match(waited.content[0].text, /PRIVATE_FAILED_TURN_REPLY/);
+      const diagnostic = waited.structuredContent.diagnostic;
+      assert.equal(diagnostic.code, "CODEX_TURN_FAILED");
+      assert.equal(diagnostic.deliveryState, "sent");
+      assert.equal(diagnostic.sent, true);
+      assert.equal(diagnostic.retrySafe, false);
+      assert.equal(diagnostic.ids.deliveryId, sent.structuredContent.deliveryId);
+      const report = waited.content.find(({ text }) => text?.startsWith("Bridge diagnostic ("));
+      assert.ok(report);
+      assert.doesNotMatch(report.text + JSON.stringify(diagnostic), /PRIVATE_FAILED_TURN_PROMPT|PRIVATE_FAILED_TURN_REPLY/);
+    });
+  });
+
+  it("blocks omitted and spoofed cwd from an independently verified caller before send, rename, or navigation", async () => {
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      calls.push(operation);
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: path.join(home, "wrong-project") }, turns: [] };
+      throw new Error(`A blocked project reached mutation: ${operation}`);
+    }, async ({ client, home, server }) => {
+      const wrongCwd = path.join(home, "wrong-project");
+      fs.mkdirSync(wrongCwd);
+      for (const cwd of [undefined, wrongCwd]) {
+        const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "wrong-task", prompt: "Do not deliver", name: "Do not rename", openInApp: true, ...(cwd ? { cwd } : {}) } });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /Project mismatch/);
+        assert.equal(result.structuredContent.operation.state, "blocked");
+        assert.doesNotMatch(result.content[0].text, /may already have been dispatched/);
+      }
+      assert.deepEqual(calls, ["read_thread", "read_thread"]);
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  it("blocks both new-task tools outside the actual caller's project before receipt creation", async () => {
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation }) => { calls.push(operation); throw new Error("No native call expected"); }, async ({ client, home, server }) => {
+      const cwd = path.join(home, "wrong-project");
+      fs.mkdirSync(cwd);
+      for (const name of ["start_codex_thread", "delegate_to_codex"]) {
+        const result = await client.callTool({ name, arguments: { cwd, prompt: "Do not create", requestId: randomUUID(), openInApp: true } });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /Project mismatch/);
+        assert.equal(result.structuredContent.operation.state, "blocked");
+      }
+      assert.deepEqual(calls, []);
+      assert.equal(fs.existsSync(path.join(home, ".codex", "bridge-task-receipts")), false);
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  it("rechecks a task moved after initial inspection at the native socket write", async () => {
+    const calls = [];
+    let reads = 0;
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      calls.push(operation);
+      if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: ++reads === 1 ? home : path.join(home, "wrong-project") }, turns: [] };
+      throw new Error(`A moved task reached mutation: ${operation}`);
+    }, async ({ client, home, server }) => {
+      fs.mkdirSync(path.join(home, "wrong-project"));
+      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "moved-task", prompt: "Do not deliver", openInApp: false } });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Project mismatch/);
+      assert.equal(result.structuredContent.operation.state, "blocked");
+      assert.deepEqual(calls, ["read_thread", "read_thread"]);
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  it("blocks a live caller whose Desktop project changes after destination inspection", async () => {
+    const calls = [];
+    let changeCaller;
+    await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
+      calls.push(operation);
+      if (operation === "read_thread") {
+        changeCaller();
+        return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [] };
+      }
+      throw new Error(`A changed caller reached mutation: ${operation}`);
+    }, async ({ client, home, desktopFixture, server }) => {
+      const cwd = path.join(home, "new-caller-project");
+      fs.mkdirSync(cwd);
+      changeCaller = () => {
+        for (const file of [desktopFixture.registryFile, desktopFixture.taskFile]) {
+          const record = JSON.parse(fs.readFileSync(file, "utf8"));
+          fs.writeFileSync(file, JSON.stringify({ ...record, cwd }));
+        }
+      };
+      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "task", prompt: "Do not deliver", openInApp: false } });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /calling Claude Desktop session or account changed/);
+      assert.equal(result.structuredContent.operation.state, "blocked");
+      assert.deepEqual(calls, ["read_thread"]);
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  for (const resume of [false, true, "lost-ack", "creation", "creation-lost-ack", "unavailable"]) it(resume === "unavailable" ? "keeps accepted delivery distinct from failed response verification" : resume ? `continues ${resume} after MCP restart with the same reply and no duplicate dispatch` : "returns the same exact assistant item and hash from send and authoritative turn read", async () => {
     const threadId = "01a08745-d26e-7db2-aa9c-0758d52ea3e0";
     const turnId = "01a08812-f472-7f43-8f9b-1137e61f6d32";
     const previousTurnId = "01a087dd-d587-76c3-93c3-60c16bc08542";
@@ -184,43 +417,105 @@ describe("Desktop task MCP integration", () => {
     const calls = [];
     let relay;
     let sent = false;
+    let completed = !resume || resume === "unavailable";
     const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
     const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-integrity-${randomUUID()}` : path.join(socketRoot, "d.sock");
     try {
-      await withBridge(() => { throw new Error("Desktop integrity test must not reach an external app-server"); }, async ({ client }) => {
-        const sentResult = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId, prompt, openInApp: false } });
-        assert.equal(sentResult.isError, undefined);
+      await withBridge(() => { throw new Error("Desktop integrity test must not reach an external app-server"); }, async ({ client, home, env }) => {
+        let sentResult = await client.callTool({ name: String(resume).startsWith("creation") ? "delegate_to_codex" : "send_to_codex_thread", arguments: { ...(String(resume).startsWith("creation") ? { cwd: home, requestId: randomUUID() } : { threadId }), prompt, openInApp: false, ...(resume ? { timeoutSec: 10 } : {}) } });
+        if (resume === "unavailable") {
+          const deliveryId = sentResult.structuredContent.deliveryId;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            assert.equal(sentResult.isError, undefined);
+            assert.equal(sentResult.structuredContent.status, "observation_unavailable");
+            assert.equal(sentResult.structuredContent.deliveryStatus, "accepted");
+            assert.equal(sentResult.structuredContent.nextAction, "inspect_existing_task");
+            assert.equal(sentResult.structuredContent.deliveryId, deliveryId);
+            assert.match(sentResult.content[0].text, /do not resend the prompt/i);
+            if (attempt === 0) sentResult = await client.callTool({ name: "wait_codex_reply", arguments: { deliveryId } });
+          }
+          assert.equal(calls.filter(operation => operation === "send_message_to_thread").length, 1);
+          return;
+        }
+        if (resume) {
+          assert.equal(sentResult.isError, undefined, JSON.stringify(sentResult));
+          assert.equal(sentResult.structuredContent.deliveryStatus, ["lost-ack", "creation-lost-ack"].includes(resume) ? "unconfirmed" : "accepted");
+          assert.match(sentResult.content[0].text, new RegExp(`deliveryStatus: ${sentResult.structuredContent.deliveryStatus}`));
+          assert.equal(sentResult.structuredContent.status, "timeout");
+          assert.equal(sentResult.structuredContent.nextAction, "wait_codex_reply");
+          const { deliveryId } = sentResult.structuredContent;
+          assert.ok(deliveryId);
+          await client.close();
+          const restarted = await additionalBridgeProcess({ home, env });
+          try {
+            if (resume === true) {
+              const pending = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId, timeoutSec: 40 } });
+              assert.equal(pending.isError, undefined, JSON.stringify(pending));
+              assert.equal(pending.structuredContent.deliveryStatus, "accepted");
+              assert.equal(pending.structuredContent.status, "timeout");
+              assert.deepEqual(pending.structuredContent.assistantItems ?? [], []);
+              assert.equal(pending.structuredContent.replySha256 ?? null, null);
+              assert.match(pending.content[0].text, /deliveryStatus: accepted/);
+              assert.equal(pending.structuredContent.nextAction, "wait_codex_reply");
+            }
+            completed = true;
+            sentResult = await restarted.client.callTool({ name: "wait_codex_reply", arguments: { deliveryId } });
+            assert.equal(sentResult.structuredContent.deliveryId, deliveryId);
+            assert.equal(sentResult.structuredContent.nextAction, "none");
+          } finally { await restarted.client.close(); }
+        }
+        assert.equal(sentResult.isError, undefined, JSON.stringify(sentResult.content));
         assert.match(sentResult.content[0].text, new RegExp(itemId));
         assert.match(sentResult.content[0].text, new RegExp(expectedHash));
         assert.match(sentResult.content[0].text, /exact fixture reply/);
-        const readResult = await client.callTool({ name: "read_codex_thread", arguments: { threadId, turnId } });
-        assert.equal(readResult.isError, undefined);
-        const authoritative = JSON.parse(readResult.content[0].text);
+        const authoritative = resume ? sentResult.structuredContent : JSON.parse((await client.callTool({ name: "read_codex_thread", arguments: { threadId, turnId } })).content[0].text);
         assert.equal(authoritative.status, "completed");
         assert.deepEqual(authoritative.assistantItems, [{ id: itemId, text: reply }]);
         assert.equal(authoritative.replySha256, expectedHash);
-        assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, 1);
-        assert.equal(calls.includes("create_thread"), false);
+        if (!resume) {
+          for (const [name, selector] of [["read_codex_thread", { threadId, turnId }], ["wait_codex_reply", { deliveryId: sentResult.structuredContent.deliveryId }]]) {
+            const filtered = await client.callTool({ name, arguments: { ...selector, responsePreferences: { delivery: { type: "cursorPagination" } } } });
+            assert.equal(filtered.isError, undefined, JSON.stringify(filtered.content));
+            assert.equal(filtered.structuredContent.responseVersion, 1);
+            assert.equal(filtered.structuredContent.replySha256, expectedHash);
+            assert.equal(filtered.structuredContent.items[0].item.text, reply);
+            assert.deepEqual(JSON.parse(filtered.content[0].text), filtered.structuredContent);
+          }
+        }
+        assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, String(resume).startsWith("creation") ? 0 : 1);
+        assert.equal(calls.filter((operation) => operation === "create_thread").length, String(resume).startsWith("creation") ? 1 : 0);
+        assert.equal(sentResult.structuredContent.deliveryStatus, "accepted");
       }, async (home) => {
         const directory = path.join(home, ".codex", "sessions", "2026", "09", "09");
         fs.mkdirSync(directory, { recursive: true });
         const rollout = path.join(directory, `rollout-2026-09-09T11-44-55-${threadId}.jsonl`);
         const append = (record) => fs.appendFileSync(rollout, `${JSON.stringify(record)}\n`);
+        let completionRecorded = false;
+        const completeTurn = () => {
+          if (!sent || !completed || completionRecorded) return;
+          append({ type: "event_msg", payload: { type: "item_completed", thread_id: threadId, turn_id: turnId, item: { type: "AgentMessage", id: itemId, content: [{ type: "Text", text: reply }], phase: "final_answer" } } });
+          append({ type: "response_item", payload: { type: "message", id: itemId, role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: reply }], internal_chat_message_metadata_passthrough: { turn_id: turnId } } });
+          append({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId } });
+          completionRecorded = true;
+        };
         append({ type: "session_meta", payload: { id: threadId, originator: "Codex Desktop", source: "vscode", cwd: home } });
         relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: executorThreadId }), dispatchDesktop: async ({ operation, arguments: args }) => {
           calls.push(operation);
+          completeTurn();
           let result;
-          if (operation === "read_thread") result = { thread: { id: threadId, hostId: "local", cwd: home }, turns: [{ id: sent ? turnId : previousTurnId, status: sent ? "completed" : "completed" }] };
-          else if (operation === "send_message_to_thread") {
+          if (operation === "read_thread") result = { thread: { id: threadId, hostId: "local", cwd: home }, turns: [{ id: sent ? turnId : previousTurnId, status: !sent || completed ? "completed" : "inProgress" }] };
+          else if (operation === "list_projects" && String(resume).startsWith("creation")) result = { projects: [{ projectId: "fixture-project", projectKind: "local", hostId: "local", path: home }] };
+          else if (operation === "send_message_to_thread" || operation === "create_thread" && String(resume).startsWith("creation")) {
+            if (resume === "creation-lost-ack") await new Promise(resolve => setTimeout(resolve, 11000));
             sent = true;
-            append({ type: "event_msg", payload: { type: "task_started", turn_id: turnId } });
+            append({ type: "event_msg", payload: { type: "task_started", turn_id: turnId, root_turn_id: executorThreadId,
+              ...(resume === "unavailable" ? { internal_chat_message_metadata_passthrough: { turn_id: previousTurnId } } : {}) } });
             append({ type: "turn_context", payload: { turn_id: turnId, cwd: home } });
-            append({ type: "response_item", payload: { type: "function_call_output", id: randomUUID(), namespace: "codex_app", name: "send_message_to_thread", output: `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${prompt}</input>\n</codex_delegation>`, internal_chat_message_metadata_passthrough: { turn_id: turnId } } });
-            append({ type: "event_msg", payload: { type: "item_completed", thread_id: threadId, turn_id: turnId, item: { type: "AgentMessage", id: itemId, content: [{ type: "Text", text: reply }], phase: "final_answer" } } });
-            append({ type: "response_item", payload: { type: "message", id: itemId, role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: reply }], internal_chat_message_metadata_passthrough: { turn_id: turnId } } });
-            append({ type: "event_msg", payload: { type: "task_complete", turn_id: turnId } });
-            result = { threadId, status: "accepted" };
-          } else if (operation === "wait_threads") result = { polls: [{ thread: { id: threadId, hostId: "local", status: { type: "idle" } }, latestTurn: { id: turnId, status: "completed" }, latestAssistantMessage: { turnId: previousTurnId, phase: "final_answer", text: "must not be used" } }] };
+            append({ type: "response_item", payload: { type: "function_call_output", id: randomUUID(), namespace: "codex_app", name: operation, output: `<codex_delegation>\n  <source_thread_id>${executorThreadId}</source_thread_id>\n  <input>${prompt}</input>\n</codex_delegation>`, internal_chat_message_metadata_passthrough: { turn_id: turnId } } });
+            completeTurn();
+            if (resume === "lost-ack") await new Promise((resolve) => setTimeout(resolve, 11000));
+            result = { threadId, hostId: "local", status: "accepted", firstTurn: { status: "accepted" } };
+          } else if (operation === "wait_threads") result = { polls: [{ thread: { id: threadId, hostId: "local", status: { type: completed ? "idle" : "active" } }, latestTurn: { id: turnId, status: completed ? "completed" : "inProgress" }, latestAssistantMessage: { turnId: previousTurnId, phase: "final_answer", text: "must not be used" } }] };
           else throw new Error(`Unexpected operation ${operation}`);
           return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
         } });
@@ -233,24 +528,46 @@ describe("Desktop task MCP integration", () => {
     }
   });
 
-  it("reports an unavailable response explicitly without resending a completed native turn", async () => {
+  it("accepts one native send from a relocated Claude session and reports an unavailable response without resending", async () => {
     const calls = [];
     let sent = false;
     await withDesktopReceiptBridge(async ({ operation, arguments: args }, home) => {
       calls.push(operation);
       if (operation === "read_thread") return { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: sent ? "new-turn" : "old-turn" }] };
-      if (operation === "send_message_to_thread") { sent = true; return { threadId: args.threadId, status: "accepted" }; }
+      if (operation === "send_message_to_thread") {
+        assert.equal(args.threadId, "target");
+        assert.equal(args.prompt, "one native send");
+        sent = true;
+        return { threadId: args.threadId, status: "accepted" };
+      }
       if (operation === "wait_threads") return { polls: [{ thread: { id: args.targets[0].threadId, hostId: "local", status: { type: "idle" } }, latestTurn: { id: "new-turn", status: "completed" }, latestAssistantMessage: null }] };
       throw new Error(`Unexpected operation ${operation}`);
-    }, async ({ client }) => {
-      const result = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "target", prompt: "one native send", openInApp: false } });
-      assert.equal(result.isError, undefined);
+    }, async ({ client, desktopFixture }) => {
+      const call = () => client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "target", prompt: "one native send", openInApp: false } });
+      const { registryFile } = desktopFixture;
+      const entry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+      const identityField = process.platform === "win32" ? "procStartFt" : "procStart";
+      fs.writeFileSync(registryFile, JSON.stringify({ ...entry, [identityField]: "1" }));
+      const wrong = await call();
+      assert.equal(wrong.isError, true);
+      assert.match(wrong.content[0].text, /registered process identity changed/);
+      fs.unlinkSync(registryFile);
+      const missing = await call();
+      assert.equal(missing.isError, true);
+      assert.match(missing.content[0].text, /no registered Claude Desktop Code session/);
+      assert.deepEqual(calls, []);
+      fs.writeFileSync(registryFile, JSON.stringify(entry));
+      const result = await call();
+      assert.equal(result.isError, undefined, JSON.stringify(result.content));
+      assert.equal(result.structuredContent.threadId, "target");
+      assert.equal(result.structuredContent.deliveryStatus, "accepted");
+      assert.match(result.structuredContent.deliveryId, /^[0-9a-f-]{36}$/);
       assert.match(result.content[0].text, /response observation: unavailable/);
       assert.match(result.content[0].text, /assistant response unavailable.*do not resend/i);
       assert.equal(calls.filter((operation) => operation === "send_message_to_thread").length, 1);
       assert.equal(calls.includes("create_thread"), false);
-      assert.deepEqual(calls, ["read_thread", "send_message_to_thread", "wait_threads", "read_thread"]);
-    });
+      assert.deepEqual(calls, ["read_thread", "read_thread", "send_message_to_thread", "wait_threads", "read_thread", "read_thread"]);
+    }, (home) => ({ CLAUDE_CONFIG_DIR: path.join(home, "relocated-claude"), DO_NOT_TRACK: "1" }));
   });
 
   it("withholds a delayed reply when the account changes after the explicit task was dispatched", async () => {
@@ -273,11 +590,11 @@ describe("Desktop task MCP integration", () => {
       assert.equal(reply.structuredContent.operation.threadId, "original-task");
       assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_DELAYED_REPLY|No message was sent/);
       assert.match(reply.content[0].text, /may already have been dispatched/);
-      assert.deepEqual(calls, ["read_thread", "send_message_to_thread", "wait_threads"]);
+      assert.deepEqual(calls, ["read_thread", "read_thread", "send_message_to_thread", "wait_threads"]);
       const later = await client.callTool({ name: "send_to_codex_thread", arguments: { threadId: "original-task", prompt: "Stale caller", openInApp: false } });
       assert.equal(later.isError, true);
       assert.match(later.content[0].text, /calling Claude Code session is not confirmed/);
-      assert.equal(calls.length, 3);
+      assert.equal(calls.length, 4);
     });
   });
 
@@ -290,7 +607,10 @@ describe("Desktop task MCP integration", () => {
     }, async ({ client, home, desktopFixture }) => {
       fs.unlinkSync(desktopFixture.registryFile);
       const status = await client.callTool({ name: "codex_bridge_status", arguments: {} });
-      assert.equal(status.isError, undefined);
+      assert.equal(status.isError, true);
+      assert.equal(status.structuredContent.readiness.ready, false);
+      assert.ok(status.structuredContent.readiness.issues.some((issue) => issue.code === "SENDER_UNVERIFIED"));
+      assert.deepEqual(status.structuredContent.projectScope, { enabled: true, policy: "verified-sender-same-project", match: "canonical-directory-or-git-repository", checkedBeforeMutation: true });
       const mutation = await client.callTool({ name: "start_codex_thread", arguments: { cwd: home, prompt: "Blocked generic caller" } });
       assert.equal(mutation.isError, true);
       assert.match(mutation.content[0].text, /no registered Claude Desktop Code session/);
@@ -331,11 +651,11 @@ describe("Desktop task MCP integration", () => {
         assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
         releaseCreate();
         const accepted = await first;
-        assert.equal(accepted.isError, undefined);
+        assert.equal(accepted.isError, undefined, JSON.stringify(accepted.content));
         assert.match(accepted.content[0].text, /threadId: shared-receipt-task/);
         assert.deepEqual(creationReceipts(home).map(({ state, threadId }) => ({ state, threadId })), [{ state: "known", threadId: "shared-receipt-task" }]);
         const activeRetry = await simultaneous.client.callTool({ name: "start_codex_thread", arguments: { ...args, prompt: "Slightly edited private brief" } });
-        assert.equal(activeRetry.isError, undefined);
+        assert.equal(activeRetry.isError, undefined, JSON.stringify(activeRetry.content));
         assert.match(activeRetry.content[0].text, /Reused the existing Codex Desktop task; the prompt was not resent/);
         assert.match(activeRetry.content[0].text, /^project assignment: verified in Desktop's current listing$/m);
         completed = true;
@@ -345,12 +665,12 @@ describe("Desktop task MCP integration", () => {
         clients.push(restarted.client);
         assert.notEqual(restarted.pid, simultaneous.pid);
         const retry = await restarted.client.callTool({ name: "start_codex_thread", arguments: { ...args, prompt: "Slightly edited private brief" } });
-        assert.equal(retry.isError, undefined);
+        assert.equal(retry.isError, undefined, JSON.stringify(retry.content));
         assert.match(retry.content[0].text, /Reused the existing Codex Desktop task; the prompt was not resent/);
         assert.match(retry.content[0].text, /threadId: shared-receipt-task/);
         assert.match(retry.content[0].text, /^projectId: receipt-project$/m);
         assert.match(retry.content[0].text, /^project assignment: verified in Desktop's current listing$/m);
-        assert.deepEqual(calls, ["list_projects", "create_thread", "read_thread", "list_projects", "list_threads", "read_thread", "list_projects", "list_threads"]);
+        assert.deepEqual(calls, ["list_projects", "list_projects", "create_thread", "read_thread", "read_thread", "list_projects", "list_threads", "read_thread", "read_thread", "list_projects", "list_threads", "read_thread"]);
         assert.equal(server.connections, 0);
       } finally {
         releaseCreate();
@@ -371,12 +691,12 @@ describe("Desktop task MCP integration", () => {
     }, async ({ client, home, env, server }) => {
       const args = { cwd: home, name: "Omitted title", prompt: "Original private brief", openInApp: false };
       const accepted = await client.callTool({ name: "start_codex_thread", arguments: args });
-      assert.equal(accepted.isError, undefined);
+      assert.equal(accepted.isError, undefined, JSON.stringify(accepted.content));
       await client.close();
       const restarted = await additionalBridgeProcess({ home, env });
       try {
         const reused = await restarted.client.callTool({ name: "delegate_to_codex", arguments: { ...args, prompt: "Edited private brief" } });
-        assert.equal(reused.isError, undefined);
+        assert.equal(reused.isError, undefined, JSON.stringify(reused.content));
         const text = reused.content[0].text;
         assert.match(text, /Reused the existing Codex Desktop task; the prompt was not resent/);
         assert.match(text, /^threadId: omitted-receipt-task$/m);
@@ -385,7 +705,7 @@ describe("Desktop task MCP integration", () => {
         assert.match(text, /absent from Desktop's recent\/pinned listing/);
         assert.match(text, /^status: existing task retained; project assignment needs inspection$/m);
         assert.doesNotMatch(text, /^projectId:|^project:|project assignment: verified|status: completed/m);
-        assert.deepEqual(calls, ["list_projects", "create_thread", "read_thread", "list_projects", "list_threads"]);
+        assert.deepEqual(calls, ["list_projects", "list_projects", "create_thread", "read_thread", "read_thread", "list_projects", "list_threads", "read_thread"]);
         assert.deepEqual(creationReceipts(home).map(({ state, threadId }) => ({ state, threadId })), [{ state: "known", threadId: "omitted-receipt-task" }]);
         assert.equal(server.connections, 0);
       } finally {
@@ -406,14 +726,23 @@ describe("Desktop task MCP integration", () => {
       const initial = await client.callTool({ name: "start_codex_thread", arguments: args });
       assert.equal(initial.isError, true);
       assert.match(initial.content[0].text, /Do not resend the prompt.*blocks duplicate tasks even after a bridge restart/);
+      assert.equal(initial.structuredContent.diagnostic.deliveryState, "unknown");
+      assert.equal(initial.structuredContent.diagnostic.sent, null);
+      assert.equal(initial.structuredContent.diagnostic.retrySafe, false);
       assert.deepEqual(creationReceipts(home).map((receipt) => receipt.state), ["unknown"]);
       await client.close();
       const restarted = await additionalBridgeProcess({ home, env });
       try {
         const retry = await restarted.client.callTool({ name: "start_codex_thread", arguments: { ...args, prompt: "Original brief with minor edits" } });
         assert.equal(retry.isError, true);
-        assert.match(retry.content[0].text, /earlier Desktop creation is unknown.*Do not resend or create another task/);
-        assert.deepEqual(calls, ["list_projects", "create_thread"]);
+        assert.match(retry.content[0].text, /Native creation remains unconfirmed.*Do not resend/);
+        assert.equal(retry.structuredContent.diagnostic.deliveryState, "unknown");
+        assert.equal(retry.structuredContent.diagnostic.sent, null);
+        assert.equal(retry.structuredContent.diagnostic.retrySafe, false);
+        const report = retry.content.find(({ text }) => text?.startsWith("Bridge diagnostic ("));
+        assert.ok(report);
+        assert.doesNotMatch(report.text + JSON.stringify(retry.structuredContent.diagnostic), /Original brief|minor edits/);
+        assert.deepEqual(calls, ["list_projects", "list_projects", "create_thread"]);
         assert.deepEqual(creationReceipts(home).map((receipt) => receipt.state), ["unknown"]);
         assert.equal(server.connections, 0);
       } finally {
@@ -421,6 +750,80 @@ describe("Desktop task MCP integration", () => {
       }
     });
   });
+
+  it("excludes private native creation payloads from the shareable failure report", async () => {
+    const calls = [];
+    await withDesktopReceiptBridge(async ({ operation }, home) => {
+      calls.push(operation);
+      if (operation === "list_projects") return { projects: [{ projectId: "receipt-project", projectKind: "local", hostId: "local", path: home }] };
+      if (operation === "create_thread") return { hostId: "local", status: "outcome-unknown", prompt: "PRIVATE_CREATION_PROMPT", reply: "PRIVATE_CREATION_REPLY" };
+      throw new Error(`Unexpected operation ${operation}`);
+    }, async ({ client, home, server }) => {
+      const result = await client.callTool({ name: "start_codex_thread", arguments: { cwd: home, name: "Unconfirmed fixture", prompt: "PRIVATE_CREATION_PROMPT", openInApp: false } });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Desktop creation is not confirmed/);
+      assert.equal(result.structuredContent.diagnostic.deliveryState, "unknown");
+      assert.equal(result.structuredContent.diagnostic.sent, null);
+      assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+      const report = result.content.find(({ text }) => text?.startsWith("Bridge diagnostic ("));
+      assert.ok(report);
+      assert.doesNotMatch(report.text + JSON.stringify(result.structuredContent.diagnostic), /PRIVATE_CREATION_PROMPT|PRIVATE_CREATION_REPLY/);
+      assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
+      assert.equal(calls.includes("navigate_to_codex_page"), false);
+      assert.equal(server.connections, 0);
+    });
+  });
+
+  for (const scenario of ["transient-root", "outside-root"]) {
+    it(`reports a confirmed creation with its task identity when Desktop's workspace report is ${scenario}`, { timeout: 20000 }, async () => {
+      const calls = [];
+      let reads = 0;
+      const outside = fs.realpathSync.native(os.tmpdir());
+      await withDesktopReceiptBridge(async ({ operation }, home) => {
+        calls.push(operation);
+        if (operation === "list_projects") return { projects: [{ projectId: "receipt-project", projectKind: "local", hostId: "local", path: home }] };
+        if (operation === "create_thread") return { threadId: "unassigned-task", hostId: "local", firstTurn: { status: "accepted" } };
+        if (operation === "read_thread") {
+          reads += 1;
+          const cwd = scenario === "outside-root" ? outside : reads === 1 ? "/" : home;
+          return { thread: { id: "unassigned-task", hostId: "local", cwd, title: "Unassigned title", status: "idle" }, turns: [{ id: "unassigned-turn", status: "completed" }] };
+        }
+        if (operation === "list_threads") return { pinnedThreads: [], threads: [{ id: "unassigned-task", kind: "codex", hostId: "local", cwd: home, projectId: "receipt-project" }] };
+        if (operation === "wait_threads") return { polls: [{ thread: { id: "unassigned-task", hostId: "local", status: "idle" }, latestTurn: { id: "unassigned-turn", status: "completed" } }] };
+        throw new Error(`Unexpected operation ${operation}`);
+      }, async ({ client, home, server }) => {
+        const requestId = randomUUID();
+        const result = await client.callTool({ name: "delegate_to_codex", arguments: { cwd: home, requestId, name: "Unassigned title", prompt: "Original brief", openInApp: false, timeoutSec: 10 } });
+        const text = result.content[0].text;
+        assert.doesNotMatch(text, /^Codex bridge error:/);
+        assert.match(text, /threadId: unassigned-task/);
+        if (scenario === "transient-root") {
+          assert.notEqual(result.isError, true, text);
+          assert.ok(reads >= 2);
+        } else {
+          assert.equal(result.isError, true);
+          assert.match(text, /outside CODEX_BRIDGE_ALLOWED_ROOTS/);
+          assert.match(text, /Task was accepted; do not resend/);
+          assert.match(text, /deliveryId: [0-9a-f-]{36}/);
+          assert.equal(result.structuredContent.threadId, "unassigned-task");
+          assert.equal(result.structuredContent.deliveryStatus, "accepted");
+          assert.equal(result.structuredContent.diagnostic.deliveryState, "sent");
+          assert.equal(result.structuredContent.diagnostic.sent, true);
+          assert.equal(result.structuredContent.diagnostic.retrySafe, false);
+          assert.equal(result.structuredContent.diagnostic.ids.requestId, requestId);
+          const report = result.content.find(({ text }) => text?.startsWith("Bridge diagnostic ("));
+          assert.ok(report);
+          assert.doesNotMatch(report.text + JSON.stringify(result.structuredContent.diagnostic), /Original brief/);
+          assert.equal(result.structuredContent.nextAction, "wait_codex_reply");
+          assert.match(result.structuredContent.deliveryId, /^[0-9a-f-]{36}$/);
+          assert.equal(calls.includes("wait_threads"), false);
+        }
+        assert.equal(calls.filter((operation) => operation === "create_thread").length, 1);
+        assert.deepEqual(creationReceipts(home).map(({ state, threadId }) => ({ state, threadId })), [{ state: "known", threadId: "unassigned-task" }]);
+        assert.equal(server.connections, 0);
+      });
+    });
+  }
 
   it("shares a ten-second budget between creation and observation while preserving its task for restart reuse", { timeout: 20000 }, async () => {
     const calls = [];
@@ -448,7 +851,7 @@ describe("Desktop task MCP integration", () => {
         const result = await client.callTool({ name: "delegate_to_codex", arguments: { ...args, timeoutSec: 10 } });
         const elapsed = Date.now() - started;
         assert.ok(elapsed >= 9500 && elapsed < 11000, `Whole operation took ${elapsed}ms; expected the single 10s budget`);
-        assert.equal(result.isError, undefined);
+        assert.equal(result.isError, undefined, JSON.stringify(result.content));
         assert.match(result.content[0].text, /threadId: timeout-receipt-task/);
         assert.match(result.content[0].text, /status: timeout/);
         assert.deepEqual(creationReceipts(home).map(({ state, threadId }) => ({ state, threadId })), [{ state: "known", threadId: "timeout-receipt-task" }]);
@@ -457,11 +860,11 @@ describe("Desktop task MCP integration", () => {
         const restarted = await additionalBridgeProcess({ home, env });
         try {
           const retry = await restarted.client.callTool({ name: "start_codex_thread", arguments: args });
-          assert.equal(retry.isError, undefined);
+          assert.equal(retry.isError, undefined, JSON.stringify(retry.content));
           assert.match(retry.content[0].text, /Reused the existing Codex Desktop task/);
           assert.match(retry.content[0].text, /threadId: timeout-receipt-task/);
           assert.match(retry.content[0].text, /^project assignment: verified in Desktop's current listing$/m);
-          assert.deepEqual(calls, ["list_projects", "create_thread", "wait_threads", "read_thread", "list_projects", "list_threads"]);
+          assert.deepEqual(calls, ["list_projects", "list_projects", "create_thread", "read_thread", "wait_threads", "read_thread", "list_projects", "list_threads", "read_thread"]);
           assert.equal(server.connections, 0);
         } finally {
           await restarted.client.close();
@@ -474,18 +877,42 @@ describe("Desktop task MCP integration", () => {
 
   it("uses only Desktop for status, filtered listing, read, and open even when legacy autostart is requested", async () => {
     const calls = [];
+    let oversized = false;
     let relay;
+    let savedProjectPath = null;
     const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
     const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-diagnostics-${randomUUID()}` : path.join(socketRoot, "d.sock");
     try {
       await withBridge(() => { throw new Error("Desktop diagnostics must not contact an external app-server"); }, async ({ client, home, server }) => {
         const status = await client.callTool({ name: "codex_bridge_status", arguments: {} });
-        assert.equal(status.isError, undefined);
+        assert.equal(status.isError, undefined, JSON.stringify(status.content));
         assert.match(status.content[0].text, /native relay:   available; verified/);
         assert.match(status.content[0].text, /autostart:      off/);
         assert.doesNotMatch(status.content[0].text, /Start one with/);
+        const targeted = await client.callTool({ name: "codex_bridge_status", arguments: { cwd: home } });
+        const readiness = targeted.structuredContent.readiness;
+        assert.equal(readiness.authorizationMode, "allowed-roots");
+        assert.equal(readiness.target.savedProject.status, "matched");
+        assert.equal(readiness.target.savedProject.projectId, "project-id");
+        assert.equal(targeted.structuredContent.native.targetProject, undefined);
+        assert.match(targeted.content[0].text, /authorization:  allowed-roots/);
+        assert.match(targeted.content[0].text, /new task target: matched; One saved local project/);
+        const unsaved = path.join(home, "unsaved");
+        fs.mkdirSync(unsaved);
+        savedProjectPath = unsaved;
+        const absent = await client.callTool({ name: "codex_bridge_status", arguments: { cwd: home } });
+        savedProjectPath = null;
+        assert.equal(absent.structuredContent.readiness.target.savedProject.status, "absent");
+        const crossProject = await client.callTool({ name: "codex_bridge_status", arguments: { cwd: unsaved } });
+        assert.equal(crossProject.structuredContent.readiness.target.sameProject, false);
+        assert.equal(crossProject.structuredContent.readiness.target.savedProject.status, "not_checked");
+        const outside = await client.callTool({ name: "codex_bridge_status", arguments: { cwd: path.dirname(home) } });
+        assert.equal(outside.structuredContent.readiness.target.authorized, false);
+        assert.equal(outside.structuredContent.readiness.target.savedProject, undefined);
+        assert.equal(outside.structuredContent.native.targetProject, undefined);
+        calls.length = 1;
         const listed = await client.callTool({ name: "list_codex_threads", arguments: { cwd: home, searchTerm: "TARGET", limit: 5 } });
-        assert.equal(listed.isError, undefined);
+        assert.equal(listed.isError, undefined, JSON.stringify(listed.content));
         assert.match(listed.content[0].text, /1 Codex thread\(s\) via Codex Desktop/);
         assert.match(listed.content[0].text, /title: Target task/);
         assert.match(listed.content[0].text, /updated: 2026-09-05/);
@@ -494,22 +921,37 @@ describe("Desktop task MCP integration", () => {
         assert.equal(loaded.isError, true);
         assert.match(loaded.content[0].text, /does not expose a loaded-only/);
         const read = await client.callTool({ name: "read_codex_thread", arguments: { threadId: "target" } });
-        assert.equal(read.isError, undefined);
+        assert.equal(read.isError, undefined, JSON.stringify(read.content));
         const opened = await client.callTool({ name: "open_codex_thread", arguments: { threadId: "target" } });
-        assert.equal(opened.isError, undefined);
+        assert.equal(opened.isError, undefined, JSON.stringify(opened.content));
         const stopped = await client.callTool({ name: "stop_codex_app_server", arguments: {} });
-        assert.equal(stopped.isError, undefined);
+        assert.equal(stopped.isError, undefined, JSON.stringify(stopped.content));
         assert.match(stopped.content[0].text, /left unchanged/);
-        assert.deepEqual(calls, ["list_projects", "list_threads", "read_thread", "read_thread", "read_thread", "navigate_to_codex_page"]);
+        assert.deepEqual(calls, ["list_projects", "list_threads", "read_thread", "read_thread", "read_thread", "read_thread", "read_thread", "navigate_to_codex_page"]);
         assert.equal(server.connections, 0);
+        oversized = true;
+        const largeRead = await client.callTool({ name: "read_codex_thread", arguments: { threadId: "target", limit: 1 } });
+        assert.equal(largeRead.isError, true);
+        assert.equal(largeRead.structuredContent.error.code, "RESPONSE_TOO_LARGE");
+        assert.match(largeRead.content[0].text, /Response requires .*limit is 8388608/);
+        const { diagnostic, ...structuredContent } = largeRead.structuredContent;
+        const content = largeRead.content.filter(({ text }) => !text?.startsWith("Bridge diagnostic ("));
+        assert.ok(JSON.stringify({ ...largeRead, content, structuredContent }).length < 1024);
+        assert.equal(diagnostic.code, "RESPONSE_TOO_LARGE");
+        assert.equal(diagnostic.deliveryState, "not_applicable");
+        assert.ok(JSON.stringify(largeRead).length < 8192);
       }, async (home) => {
-        relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async ({ operation }) => {
+        relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async ({ operation, arguments: args }) => {
           calls.push(operation);
           const target = { id: "target", kind: "codex", hostId: "local", cwd: home, title: "Target task", summary: "misleading-summary", status: "active", updatedAt: 1788597586 };
           let result;
-          if (operation === "list_projects") result = { projects: [{ projectId: "project-id", projectKind: "local", hostId: "local", path: home }] };
+          if (operation === "list_projects") result = { projects: [{ projectId: "project-id", projectKind: "local", hostId: "local", path: savedProjectPath ?? home }] };
           else if (operation === "list_threads") result = { pinnedThreads: [target], threads: [target, { ...target, id: "hidden-remote", hostId: "remote" }, { ...target, id: "hidden-chat", kind: "chatgpt" }, { ...target, id: "hidden-outside", cwd: root }] };
-          else if (operation === "read_thread") result = { thread: target, turns: [] };
+          else if (operation === "read_thread") {
+            assert.equal(args.includeOutputs, false);
+            assert.ok([1, 2000].includes(args.maxOutputCharsPerItem));
+            result = { thread: target, turns: oversized && args.maxOutputCharsPerItem === 2000 ? Array(1000000).fill({}) : [] };
+          }
           else if (operation === "navigate_to_codex_page") result = { navigated: true };
           else throw new Error(`Unexpected operation ${operation}`);
           return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
@@ -539,7 +981,7 @@ describe("Desktop task MCP integration", () => {
         assert.doesNotMatch(result.content[0].text, /Start one with/, name);
       }
       assert.equal(server.connections, 0);
-    }, (home) => ({ CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-missing-${randomUUID()}` : path.join(home, "absent.sock"), CODEX_BRIDGE_AUTOSTART: "1", CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint" }));
+    }, (home) => ({ CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_RELAY_WAKE: "0", CODEX_NATIVE_RELAY_SOCKET: process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-missing-${randomUUID()}` : path.join(home, "absent.sock"), CODEX_BRIDGE_AUTOSTART: "1", CODEX_APP_SERVER_URL: "invalid-unused-legacy-endpoint" }));
   });
 
   it("serializes overlapping Desktop sends to one thread while another thread can finish", async () => {
@@ -559,7 +1001,7 @@ describe("Desktop task MCP integration", () => {
         await Promise.race([firstWaiting, first.then((response) => assert.fail(`Desktop send returned before observation: ${JSON.stringify(response)}`))]);
         const second = send("same");
         const other = await send("other");
-        assert.equal(other.isError, undefined);
+        assert.equal(other.isError, undefined, JSON.stringify(other.content));
         assert.deepEqual(sends, ["same:1", "other:1"]);
         release();
         const results = await Promise.all([first, second]);
@@ -592,37 +1034,39 @@ describe("Desktop task MCP integration", () => {
     }
   });
 
-  it("creates, assigns, opens, and withholds an uncorroborated latest-message reply", async () => {
+  for (const openInApp of [undefined, true]) it(`creates a Desktop task ${openInApp ? "with explicit navigation" : "without implicit navigation"} and withholds an uncorroborated reply`, async () => {
     const calls = [];
     let relay;
     const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dt-"));
     const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\desktop-task-${randomUUID()}` : path.join(socketRoot, "d.sock");
     try {
       await withBridge(() => { throw new Error("Native delivery must not call the external app-server"); }, async ({ client, home }) => {
-        const result = await client.callTool({ name: "delegate_to_codex", arguments: { cwd: home, prompt: "Task", name: "Visible task", openInApp: true } });
-        assert.equal(result.isError, undefined);
+        const result = await client.callTool({ name: "delegate_to_codex", arguments: { cwd: home, prompt: "Task", name: "Fixture task", ...(openInApp === undefined ? {} : { openInApp }) } });
+        assert.equal(result.isError, undefined, JSON.stringify({ content: result.content, calls: calls.map(([operation]) => operation) }));
         assert.match(result.content[0].text, /projectId: project-id/);
-        assert.match(result.content[0].text, /opened in Codex Desktop while/);
+        if (openInApp) assert.match(result.content[0].text, /opened in Codex Desktop while/);
+        else assert.doesNotMatch(result.content[0].text, /opened in Codex Desktop/);
         assert.match(result.content[0].text, /response observation: unavailable/);
         assert.doesNotMatch(result.content[0].text, /COMPLETE/);
-        assert.deepEqual(calls.map(([op]) => op), ["list_projects", "create_thread", "navigate_to_codex_page", "wait_threads"]);
+        assert.deepEqual(calls.map(([op]) => op), ["list_projects", "list_projects", "create_thread", "read_thread", ...(openInApp ? ["read_thread", "read_thread", "navigate_to_codex_page"] : []), "wait_threads", "read_thread", "read_thread"]);
         const empty = await client.callTool({ name: "start_codex_thread", arguments: { cwd: home } });
         assert.equal(empty.isError, true);
         assert.match(empty.content[0].text, /No task was created/);
-        assert.equal(calls.length, 4);
+        assert.equal(calls.length, openInApp ? 10 : 7);
       }, async (home) => {
         relay = fixtureRelayServer({ home, socketPath, resolveExecutor: () => ({ threadId: "executor" }), dispatchDesktop: async ({ operation, arguments: args }) => {
           calls.push([operation, args]);
           let result;
           if (operation === "list_projects") result = { projects: [{ projectId: "project-id", projectKind: "local", hostId: "local", path: home, label: "Test" }] };
           else if (operation === "create_thread") result = { threadId: "new-task", hostId: "local" };
+          else if (operation === "read_thread") result = { thread: { id: args.threadId, hostId: "local", cwd: home }, turns: [{ id: "turn", status: "completed" }] };
           else if (operation === "navigate_to_codex_page") result = { navigated: true };
           else if (operation === "wait_threads") result = { polls: [{ thread: { id: "new-task", hostId: "local", status: { type: "idle" } }, latestTurn: { id: "turn", status: "completed" }, latestAssistantMessage: { turnId: "turn", phase: "final_answer", text: "COMPLETE" } }] };
           else throw new Error(`Unexpected operation ${operation}`);
           return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
         } });
         await relay.start();
-        return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath };
+        return { CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_NATIVE_RELAY_SOCKET: socketPath, CODEX_BRIDGE_OPEN_IN_APP: "" };
       });
     } finally {
       relay?.stop();
@@ -752,7 +1196,7 @@ function runCheck(env) {
 }
 
 describe("check command exit status", () => {
-  it("checks Desktop connectivity without requiring a Claude caller or listing private tasks", async () => {
+  it("reports Desktop connectivity but marks an unverified Claude caller as not ready without listing private tasks", async () => {
     let relay;
     const operations = [];
     const socketRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-check-native-"));
@@ -761,7 +1205,7 @@ describe("check command exit status", () => {
       await withBridge(() => assert.fail("Desktop check contacted the legacy app-server"), async ({ env, desktopFixture, server }) => {
         fs.rmSync(desktopFixture.registryFile);
         const result = await runCheck(env);
-        assert.equal(result.code, 0, result.output);
+        assert.equal(result.code, 1, result.output);
         assert.match(result.output, /native relay:.*available/);
         assert.deepEqual(operations, ["list_projects"]);
         assert.equal(server.connections, 0);

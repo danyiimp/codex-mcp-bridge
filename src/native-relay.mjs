@@ -39,13 +39,10 @@ export const NATIVE_DISPATCH_METHOD = "tools/call";
 export const RELAY_PROTOCOL_VERSION = 1;
 export const ACCOUNT_RELAY_PROTOCOL_VERSION = 2;
 
-/**
- * A relay frame carries one chat message, so a megabyte-scale line is either a
- * bug or something trying to make the companion buffer without limit. The cap
- * is applied on both halves: the client refuses to send an oversized message,
- * and the companion refuses to accumulate one.
- */
-export const MAX_FRAME_BYTES = 128 * 1024;
+// Requests carry commands; responses may contain a long Desktop history.
+export const MAX_REQUEST_FRAME_BYTES = 128 * 1024;
+export const MAX_RESPONSE_FRAME_BYTES = 8 * 1024 * 1024;
+export const MAX_FRAME_BYTES = MAX_REQUEST_FRAME_BYTES;
 // Desktop read responses can include inline generated images. Accept them only
 // on the native response leg; the companion compacts thread reads before relay.
 // Outbound requests and the local relay remain capped by MAX_FRAME_BYTES.
@@ -57,12 +54,19 @@ const WINDOWS_RELAY_SOCKET = "\\\\.\\pipe\\LOCAL\\codex-native-relay";
 const RELAY_CONFIG_NAME = "native-relay.json";
 
 export class NativeRelayError extends Error {
-  constructor(message, code, { reachedCompanion = false } = {}) {
+  constructor(message, code, { reachedCompanion = false, boundary, bytes, limit } = {}) {
     super(message);
     this.name = "NativeRelayError";
     this.code = code;
     this.reachedCompanion = reachedCompanion;
+    if (boundary !== undefined) this.boundary = boundary;
+    if (bytes !== undefined) this.bytes = bytes;
+    if (limit !== undefined) this.limit = limit;
   }
+}
+
+export function responseTooLargeError(boundary, bytes, limit = MAX_RESPONSE_FRAME_BYTES) {
+  return new NativeRelayError(`Response at ${boundary} exceeds ${limit} bytes (${bytes} bytes received or required); reduce the requested turns or outputs`, "RESPONSE_TOO_LARGE", { boundary, bytes, limit, reachedCompanion: true });
 }
 
 export function codexHome(env = process.env) {
@@ -83,14 +87,15 @@ export function accountRelaySocketPath(env = process.env) {
 
 export function relayAccountContext(value) {
   if (value === undefined) return undefined;
-  if (!exactObject(value, ["claude", "codex"]) || Object.keys(value).length !== 2 || [value.claude, value.codex].some((item) => typeof item !== "string" || !/^[a-f0-9]{64}$/.test(item))) {
-    throw beforeWriteError(new NativeRelayError("A bound relay request requires exact Claude and Codex account fingerprints", "RELAY_BAD_REQUEST"));
+  const keys = value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value) : [];
+  if (!exactObject(value, ["claude", "codex"]) || !keys.includes("codex") || keys.some((key) => typeof value[key] !== "string" || !/^[a-f0-9]{64}$/.test(value[key]))) {
+    throw beforeWriteError(new NativeRelayError("A bound relay request requires an exact Codex account fingerprint and, when present, an exact Claude account fingerprint", "RELAY_BAD_REQUEST"));
   }
-  return Object.freeze({ claude: value.claude, codex: value.codex });
+  return Object.freeze(keys.includes("claude") ? { claude: value.claude, codex: value.codex } : { codex: value.codex });
 }
 
 function beforeWriteError(error) {
-  const failure = new NativeRelayError(error?.message ?? "Relay preflight failed before dispatch", typeof error?.code === "string" ? error.code : "RELAY_PREFLIGHT_FAILED", { reachedCompanion: false });
+  const failure = new NativeRelayError(error?.message ?? "Relay preflight failed before dispatch", typeof error?.code === "string" ? error.code : "RELAY_PREFLIGHT_FAILED", { ...error, reachedCompanion: false });
   failure.sent = false;
   return failure;
 }
@@ -181,6 +186,8 @@ export function nativeDispatchParams({ executorThreadId, targetThreadId, message
   };
 }
 
+import { creationIdValid } from "./native-creation-receipts.mjs";
+
 const DESKTOP_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 
 function exactObject(value, keys) {
@@ -205,6 +212,9 @@ export function validateDesktopOperation(operation, args) {
   const modelSettings = () => optionalText(args.model) &&
     (args.thinking === undefined || DESKTOP_EFFORTS.has(args.thinking));
   switch (operation) {
+    case "get_creation_receipt":
+      valid = exactObject(args, ["receiptId", "requestHash"]) && creationIdValid(args.receiptId) && /^[a-f0-9]{64}$/.test(args.requestHash);
+      break;
     case "list_projects":
       valid = exactObject(args, []);
       break;
@@ -223,9 +233,10 @@ export function validateDesktopOperation(operation, args) {
         nonempty(args.threadId) && nonempty(args.prompt) && modelSettings();
       break;
     case "read_thread":
-      valid = exactObject(args, ["threadId", "hostId", "cursor", "turnLimit", "includeOutputs", "maxOutputCharsPerItem"]) &&
+      valid = exactObject(args, ["threadId", "hostId", "cursor", "turnLimit", "includeTurns", "includeOutputs", "maxOutputCharsPerItem"]) &&
         nonempty(args.threadId) && (args.hostId === undefined || args.hostId === "local") &&
         optionalText(args.cursor) && optionalInteger(args.turnLimit, 1, 10) &&
+        (args.includeTurns === undefined || typeof args.includeTurns === "boolean") &&
         (args.includeOutputs === undefined || typeof args.includeOutputs === "boolean") &&
         optionalInteger(args.maxOutputCharsPerItem, 1, 16000);
       break;
@@ -249,6 +260,9 @@ export function validateDesktopOperation(operation, args) {
 
 export function nativeDesktopOperationParams({ executorThreadId, operation, arguments: args }) {
   validateDesktopOperation(operation, args);
+  if (operation === "navigate_to_codex_page" && args.threadId === executorThreadId) {
+    throw new NativeRelayError("The internal relay executor has no user conversation to open", "RELAY_BAD_REQUEST");
+  }
   return {
     arguments: args,
     callerSource: "codex",
@@ -427,7 +441,7 @@ async function readParentCommandLine(parentPid, platform) {
 
 export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentPid, localAppData = process.env.LOCALAPPDATA } = {}) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0 || !Array.isArray(snapshot?.ancestors)
-      || snapshot.ancestors.length < 2 || snapshot.ancestors.length > 4 || !Array.isArray(snapshot.pipes)) return null;
+      || snapshot.ancestors.length < 2 || snapshot.ancestors.length > 5 || !Array.isArray(snapshot.pipes)) return null;
   const ancestors = snapshot.ancestors;
   let expectedPid = parentPid;
   const visited = new Set();
@@ -437,11 +451,15 @@ export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentP
     visited.add(ancestor.pid);
     expectedPid = ancestor.parentPid;
   }
-  const desktop = ancestors.at(-1);
-  const appServer = ancestors.at(-2);
-  const desktopPath = path.win32.normalize(desktop.executablePath);
+  const isDesktop = (ancestor) => path.win32.basename(ancestor.executablePath).toLowerCase() === "chatgpt.exe";
+  const firstDesktop = ancestors.findIndex(isDesktop);
+  if (firstDesktop < 1) return null;
+  const desktops = ancestors.slice(firstDesktop);
+  const desktopPath = path.win32.normalize(desktops[0].executablePath);
+  if (desktops.length > 2 || desktops.some((desktop) => path.win32.normalize(desktop.executablePath).toLowerCase() !== desktopPath.toLowerCase())) return null;
   if (!/^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i.test(desktopPath)) return null;
-  if (ancestors.slice(0, -2).some((ancestor) => path.win32.basename(ancestor.executablePath).toLowerCase() !== "node.exe")) return null;
+  const appServer = ancestors[firstDesktop - 1];
+  if (ancestors.slice(0, firstDesktop - 1).some((ancestor) => path.win32.basename(ancestor.executablePath).toLowerCase() !== "node.exe")) return null;
   const serverPath = path.win32.normalize(appServer.executablePath);
   const bundledServer = path.win32.join(path.win32.dirname(desktopPath), "resources", "codex.exe");
   const downloadedRoot = localAppData ? path.win32.join(localAppData, "OpenAI", "Codex", "bin") : null;
@@ -456,8 +474,9 @@ export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentP
     else if (!args[index].startsWith("-")) { command = args[index]; break; }
   }
   if (command !== "app-server") return null;
-  const candidates = snapshot.pipes.filter((pipe) => pipe?.serverPid === desktop.pid
-    && typeof pipe.path === "string" && /^\\\\\.\\pipe\\codex-browser-use-[a-z0-9-]+$/i.test(pipe.path));
+  const desktopPids = new Set(desktops.map((desktop) => desktop.pid));
+  const candidates = snapshot.pipes.filter((pipe) => desktopPids.has(pipe?.serverPid)
+    && typeof pipe.path === "string" && /^\\\\\.\\pipe\\codex-(?:app-tools|browser-use)-[a-z0-9-]+$/i.test(pipe.path));
   const paths = [...new Set(candidates.map((pipe) => pipe.path))].sort();
   return paths;
 }
@@ -469,16 +488,20 @@ async function readWindowsNativePipeSnapshot(parentPid) {
 $ErrorActionPreference = 'Stop'
 $ancestors = @()
 $nextProcessId = ${parentPid}
-for ($depth = 0; $depth -lt 4; $depth++) {
+$desktopPids = @()
+for ($depth = 0; $depth -lt 5; $depth++) {
   $ancestor = Get-CimInstance Win32_Process -Filter "ProcessId=$nextProcessId"
   if (!$ancestor) { break }
+  if ($desktopPids.Count -gt 0 -and ($ancestor.Name -ine 'ChatGPT.exe' -or $ancestor.ExecutablePath -ine $ancestors[-1].executablePath)) { break }
   $ancestors += @{ pid = [int]$ancestor.ProcessId; parentPid = [int]$ancestor.ParentProcessId; executablePath = $ancestor.ExecutablePath; commandLine = $ancestor.CommandLine }
-  if ($ancestor.Name -ieq 'ChatGPT.exe') { break }
-  if ($ancestor.Name -ine 'node.exe' -and $ancestor.Name -ine 'codex.exe') { break }
+  if ($ancestor.Name -ieq 'ChatGPT.exe') {
+    $desktopPids += [int]$ancestor.ProcessId
+    if ($desktopPids.Count -ge 2) { break }
+  } elseif ($ancestor.Name -ine 'node.exe' -and $ancestor.Name -ine 'codex.exe') { break }
   $nextProcessId = [int]$ancestor.ParentProcessId
 }
 $pipes = @()
-if ($ancestors.Count -ge 2 -and $ancestor.Name -ieq 'ChatGPT.exe') {
+if ($ancestors.Count -ge 2 -and $desktopPids.Count -gt 0) {
   Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -488,14 +511,14 @@ public static class CodexNativePipeOwner {
   public static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
 }
 '@
-  $names = @([System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -match '^\\\\\.\\pipe\\codex-browser-use-[a-zA-Z0-9-]+$' } | Sort-Object | Select-Object -First 128)
+  $names = @([System.IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -match '^\\\\\.\\pipe\\codex-(?:app-tools|browser-use)-[a-zA-Z0-9-]+$' } | Sort-Object | Select-Object -First 128)
   foreach ($pipePath in $names) {
       $client = $null
       try {
         $client = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipePath.Substring(9), [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
         $client.Connect(30)
         $serverProcessId = [uint32]0
-        if ([CodexNativePipeOwner]::GetNamedPipeServerProcessId($client.SafePipeHandle, [ref]$serverProcessId) -and $serverProcessId -eq $ancestor.ProcessId) {
+        if ([CodexNativePipeOwner]::GetNamedPipeServerProcessId($client.SafePipeHandle, [ref]$serverProcessId) -and $desktopPids -contains [int]$serverProcessId) {
           $pipes += @{ path = $pipePath; serverPid = [int]$serverProcessId }
         }
       } catch {} finally { if ($client) { $client.Dispose() } }
@@ -580,7 +603,7 @@ export async function resolveNativeToolsPipePath({
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
         try {
-          if (await probeWindowsPipe(candidate, { env, timeoutMs: Math.min(750, remaining) })) return candidate;
+          if (await probeWindowsPipe(candidate, { env, timeoutMs: Math.min(3000, remaining) })) return candidate;
         } catch {}
       }
       return null;
@@ -609,9 +632,9 @@ export async function resolveNativeToolsPipePath({
 }
 
 export class NativeToolsClient {
-  constructor({ env = process.env, socketPath = env.CODEX_APP_TOOLS_PIPE_PATH, timeoutMs = DEFAULT_TIMEOUT_MS, resolveSocketPath = () => resolveNativeToolsPipePath({ env }), assertAccount = assertAccountIdentity } = {}) {
+  constructor({ env = process.env, socketPath, timeoutMs = DEFAULT_TIMEOUT_MS, resolveSocketPath = () => resolveNativeToolsPipePath({ env: { ...env, CODEX_APP_TOOLS_PIPE_PATH: undefined } }), assertAccount = assertAccountIdentity } = {}) {
     this.env = env;
-    this.socketPath = socketPath;
+    this.socketPath = socketPath ?? env.CODEX_APP_TOOLS_PIPE_PATH;
     this.explicitSocketPath = socketPath || null;
     this.hasDiscoveredSocket = false;
     this.timeoutMs = timeoutMs;
@@ -630,7 +653,7 @@ export class NativeToolsClient {
     if (this.socket && !this.socket.destroyed) return;
     const generation = this.connectionGeneration;
     this.connecting = (async () => {
-      const socketPath = this.socketPath || await this.resolveSocketPath();
+      const socketPath = this.socketPath || await this.resolveSocketPath() || this.env.CODEX_APP_TOOLS_PIPE_PATH;
       if (generation !== this.connectionGeneration) {
         throw new NativeRelayError("Native tools client closed while discovering the Desktop pipe", "NATIVE_PIPE_UNAVAILABLE");
       }
@@ -642,7 +665,10 @@ export class NativeToolsClient {
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });
       this.connectingSocket = socket;
-      let buffer = Buffer.alloc(0);
+      const header = Buffer.alloc(4);
+      let headerBytes = 0;
+      let bodyBytes = 0;
+      let parts = [];
       let connected = false;
       let failed = false;
       const timer = globalThis.setTimeout(() => {
@@ -653,8 +679,10 @@ export class NativeToolsClient {
         failed = true;
         globalThis.clearTimeout(timer);
         if (!connected) reject(err);
-        if (this.socket === socket) this.socket = null;
-        if (!this.explicitSocketPath && this.connectionGeneration === generation) this.socketPath = null;
+        if (this.socket === socket || this.connectingSocket === socket) {
+          if (this.socket === socket) this.socket = null;
+          if (!this.explicitSocketPath && this.connectionGeneration === generation) this.socketPath = null;
+        }
         for (const pending of this.pending.values()) {
           if (pending.socket === socket) pending.reject(err);
         }
@@ -667,22 +695,37 @@ export class NativeToolsClient {
         resolve();
       });
       socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        while (buffer.length >= 4) {
-          const length = buffer.readUInt32LE(0);
-          if (!length || length > MAX_NATIVE_RESPONSE_BYTES) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (headerBytes < 4) {
+            const count = chunk.copy(header, headerBytes, offset, offset + 4 - headerBytes);
+            headerBytes += count;
+            offset += count;
+            if (headerBytes < 4) return;
+          }
+          const length = header.readUInt32LE(0);
+          if (length > MAX_NATIVE_RESPONSE_BYTES) {
+            fail(responseTooLargeError("native-pipe", length, MAX_NATIVE_RESPONSE_BYTES));
+            return;
+          }
+          if (!length) {
             fail(new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
             return;
           }
-          if (buffer.length < length + 4) return;
+          const take = Math.min(length - bodyBytes, chunk.length - offset);
+          if (take) parts.push(chunk.subarray(offset, offset + take));
+          offset += take;
+          bodyBytes += take;
+          if (bodyBytes < length) return;
           let response;
           try {
-            response = JSON.parse(buffer.subarray(4, length + 4).toString("utf8"));
+            response = JSON.parse(Buffer.concat(parts, length).toString("utf8"));
           } catch {
             fail(new NativeRelayError("Malformed Codex Desktop native response", "NATIVE_BAD_RESPONSE"));
             return;
           }
-          buffer = buffer.subarray(length + 4);
+          headerBytes = bodyBytes = 0;
+          parts = [];
           if (!response || typeof response !== "object" || response.jsonrpc !== "2.0") {
             fail(new NativeRelayError("Invalid Codex Desktop JSON-RPC response", "NATIVE_BAD_RESPONSE"));
             return;
@@ -715,10 +758,19 @@ export class NativeToolsClient {
   }
 
   async dispatchDesktop(args, options) {
-    return this.#request(nativeDesktopOperationParams(args), options);
+    const params = nativeDesktopOperationParams(args);
+    if (!this.socket || !["list_projects", "read_thread"].includes(args.operation)) return this.#request(params, options);
+    const generation = this.connectionGeneration;
+    const deadline = Date.now() + this.timeoutMs;
+    try {
+      return await this.#request(params, options, { deadline, retryRead: true });
+    } catch (error) {
+      if (error.code !== "NATIVE_READ_TIMEOUT" || generation !== this.connectionGeneration || Date.now() >= deadline) throw error;
+      return this.#request(nativeDesktopOperationParams(args), options, { deadline });
+    }
   }
 
-  async #request(params, { beforeSend, accountContext } = {}) {
+  async #request(params, { beforeSend, accountContext } = {}, { deadline, retryRead = false } = {}) {
     validateBeforeSend(beforeSend);
     const accounts = relayAccountContext(accountContext);
     const id = this.nextId++;
@@ -728,7 +780,7 @@ export class NativeToolsClient {
       method: this.env.CODEX_NATIVE_RELAY_METHOD ?? NATIVE_DISPATCH_METHOD,
       params,
     }));
-    if (payload.length > MAX_FRAME_BYTES) {
+    if (payload.length > MAX_REQUEST_FRAME_BYTES) {
       throw new NativeRelayError("Native dispatch exceeds the frame limit", "RELAY_MESSAGE_TOO_LARGE");
     }
     try {
@@ -736,6 +788,8 @@ export class NativeToolsClient {
     } catch (error) {
       throw beforeWriteError(error);
     }
+    const remaining = deadline === undefined ? this.timeoutMs : deadline - Date.now();
+    if (remaining <= 0) throw beforeWriteError(new NativeRelayError("Native Desktop read deadline elapsed before dispatch", "NATIVE_PIPE_UNAVAILABLE"));
     const header = Buffer.alloc(4);
     header.writeUInt32LE(payload.length);
     return new Promise((resolve, reject) => {
@@ -744,13 +798,22 @@ export class NativeToolsClient {
       const finish = (fn, value) => {
         if (!this.pending.delete(id)) return;
         globalThis.clearTimeout(timer);
+        if (socket && socket !== this.socket && ![...this.pending.values()].some((entry) => entry.socket === socket)) socket.destroy();
         fn(value);
       };
       const timer = globalThis.setTimeout(() => {
+        if (dispatched && this.socket === socket) {
+          this.socket = null;
+          if (!this.explicitSocketPath) this.socketPath = null;
+        }
+        if (dispatched && retryRead) {
+          finish(reject, new NativeRelayError("Codex Desktop metadata read timed out on the existing connection", "NATIVE_READ_TIMEOUT"));
+          return;
+        }
         finish(reject, dispatched
           ? new NativeRelayError("Codex Desktop native dispatch timed out; delivery may have occurred", "NATIVE_DELIVERY_UNCONFIRMED")
           : beforeWriteError(new NativeRelayError("Codex Desktop native send deadline elapsed before dispatch", "NATIVE_PIPE_UNAVAILABLE")));
-      }, this.timeoutMs);
+      }, retryRead ? Math.max(1, Math.floor(remaining / 3)) : remaining);
       this.pending.set(id, {
         socket,
         resolve: (value) => finish(resolve, value),
@@ -819,7 +882,8 @@ export function nativeRelayStatus(env = process.env) {
       enabled: false,
       mode,
       socketPath,
-      reason: `no companion socket at ${socketPath} - is the native relay installed and Codex Desktop running?`,
+      code: "RELAY_UNREACHABLE",
+      reason: `The native relay endpoint is unavailable at ${socketPath}. Codex Desktop may be closed or still starting, the background relay service may not be running, or on macOS no Codex conversation may be loaded; socket absence alone cannot distinguish these causes. Do not open or create chats to load the relay; include the bridge diagnostic in a report.`,
     };
   }
   return { enabled: true, mode, socketPath, reason: null };
@@ -862,24 +926,25 @@ export class NativeDesktopRelay {
     return this.#request(request, timeoutMs, beforeSend);
   }
 
-  async requestDesktop(operation, args, { timeoutMs = this.timeoutMs, beforeSend, accountContext } = {}) {
+  async requestDesktop(operation, args, { timeoutMs = this.timeoutMs, ackTimeoutMs, beforeSend, beforeWrite, accountContext, creationReceiptId } = {}) {
     validateDesktopOperation(operation, args);
     const accounts = relayAccountContext(accountContext);
     if (hardenedBridgeEnabled(this.env) && !accounts) throw beforeWriteError(new NativeRelayError("Hardened relay requires protocol 2 account context", "RELAY_BAD_REQUEST"));
-    return this.#request({ v: accounts ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, operation, arguments: args, ...(accounts ? { accountContext: accounts } : {}) }, timeoutMs, beforeSend);
+    if (creationReceiptId !== undefined && (operation !== "create_thread" || !accounts || !creationIdValid(creationReceiptId))) throw beforeWriteError(new NativeRelayError("Invalid creation receipt binding", "RELAY_BAD_REQUEST"));
+    return this.#request({ v: accounts ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, operation, arguments: args, ...(accounts ? { accountContext: accounts } : {}), ...(creationReceiptId ? { creationReceiptId } : {}) }, timeoutMs, beforeSend, beforeWrite, ackTimeoutMs);
   }
 
-  async #request(request, timeoutMs, beforeSend) {
+  async #request(request, timeoutMs, beforeSend, beforeWrite, ackTimeoutMs) {
     validateBeforeSend(beforeSend);
     const line = `${JSON.stringify(request)}\n`;
-    if (Buffer.byteLength(line, "utf8") > MAX_FRAME_BYTES) {
+    if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_FRAME_BYTES) {
       throw new NativeRelayError(
-        `Relay message is larger than ${MAX_FRAME_BYTES} bytes; shorten it before relaying.`,
+        `Relay message is larger than ${MAX_REQUEST_FRAME_BYTES} bytes; shorten it before relaying.`,
         "RELAY_MESSAGE_TOO_LARGE",
       );
     }
 
-    const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath);
+    const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);
     if (response?.ok === true && response.v === request.v) {
       if (request.operation && response.operation !== request.operation) throw new NativeRelayError("The relay answered a different Desktop operation; do not retry this request", "RELAY_BAD_RESPONSE", { reachedCompanion: true });
       return response;
@@ -887,23 +952,25 @@ export class NativeDesktopRelay {
     const error = new NativeRelayError(
       response?.error?.message ?? "the Codex Desktop relay refused the message",
       response?.error?.code ?? "NATIVE_DISPATCH_FAILED",
-      { reachedCompanion: response?.error?.sent !== false },
+      { boundary: response?.error?.boundary, bytes: response?.error?.bytes, limit: response?.error?.limit, reachedCompanion: response?.error?.sent !== false },
     );
     if (response?.error?.sent === false) error.sent = false;
     throw error;
   }
 
-  #roundTrip(line, timeoutMs, beforeSend, socketPath) {
+  #roundTrip(line, timeoutMs, beforeSend, socketPath, beforeWrite, ackTimeoutMs) {
     return new Promise((resolve, reject) => {
       let buffer = Buffer.alloc(0);
       let settled = false;
       let dispatched = false;
+      let ackTimer;
       const socket = net.connect({ path: socketPath });
 
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(timer);
+        globalThis.clearTimeout(ackTimer);
         socket.destroy();
         fn(value);
       };
@@ -929,24 +996,29 @@ export class NativeDesktopRelay {
             if (checked && typeof checked.then === "function") await checked;
             if (settled) return;
             if (socket.destroyed) throw new NativeRelayError("The relay socket closed before dispatch", "RELAY_UNREACHABLE");
+            beforeWrite?.();
             dispatched = true;
             socket.write(line);
+            if (ackTimeoutMs < timeoutMs) {
+              ackTimer = globalThis.setTimeout(() => finish(reject, new NativeRelayError(
+                `The Codex Desktop relay did not acknowledge the dispatch within ${ackTimeoutMs}ms`,
+                "RELAY_TIMEOUT", { reachedCompanion: true },
+              )), ackTimeoutMs);
+            }
           } catch (error) {
             finish(reject, dispatched ? new NativeRelayError(`Relay write failed: ${error.message}`, "RELAY_DELIVERY_UNCONFIRMED", { reachedCompanion: true }) : beforeWriteError(error));
           }
         })();
       });
       socket.on("data", (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        if (buffer.length > MAX_FRAME_BYTES) {
-          finish(
-            reject,
-            new NativeRelayError("The Codex Desktop relay answered with an oversized frame", "RELAY_BAD_RESPONSE", {
-              reachedCompanion: true,
-            }),
-          );
+        if (settled) return;
+        const newline = chunk.indexOf(10);
+        const frameChunk = newline < 0 ? chunk : chunk.subarray(0, newline + 1);
+        if (buffer.length + frameChunk.length > MAX_RESPONSE_FRAME_BYTES) {
+          finish(reject, responseTooLargeError("companion-to-bridge", buffer.length + frameChunk.length));
           return;
         }
+        buffer = Buffer.concat([buffer, frameChunk]);
         const index = buffer.indexOf(10);
         if (index < 0) return;
         try {
@@ -984,7 +1056,7 @@ export class NativeDesktopRelay {
   }
 }
 
-export async function bootstrapRelayThread(client, { cwd = homeDir(), env = process.env, name = "Native Relay" } = {}) {
+export async function bootstrapRelayThread(client, { cwd = homeDir(), env = process.env, name = "Native Relay (internal executor, do not open)" } = {}) {
   const res = await client.call("thread/start", {
     cwd,
     approvalPolicy: "never",

@@ -9,10 +9,12 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { hermeticTestEnv } from "../scripts/run-tests.mjs";
 
 import {
   MAX_FRAME_BYTES,
   MAX_NATIVE_RESPONSE_BYTES,
+  MAX_RESPONSE_FRAME_BYTES,
   ACCOUNT_RELAY_PROTOCOL_VERSION,
   NATIVE_DISPATCH_METHOD,
   NativeToolsClient,
@@ -37,7 +39,7 @@ import {
   accountRelaySocketPath,
 } from "../src/native-relay.mjs";
 import { RelaySocketServer, handleRelayRequest, startRelayWhenAvailable } from "../src/native-relay-companion.mjs";
-import { APP_SERVER_BACKEND, NATIVE_BACKEND, createThreadDelivery, DesktopTaskDelivery, matchDesktopProject } from "../src/thread-delivery.mjs";
+import { APP_SERVER_BACKEND, NATIVE_BACKEND, createThreadDelivery, DesktopTaskDelivery, matchDesktopProject, savedProjectStatus } from "../src/thread-delivery.mjs";
 import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
 import { DesktopTaskReceipts } from "../src/desktop-task-receipts.mjs";
 
@@ -100,6 +102,38 @@ describe("Desktop project task delivery", () => {
     assert.throws(() => matchDesktopProject([exact, { ...exact, projectId: "duplicate" }], "C:\\PCC4SH", options), /Multiple/);
   });
 
+  it("explains an unmatched saved project without exposing other projects", () => {
+    const options = { canonicalize: (value) => { if (value.includes("gone")) throw new Error("ENOENT"); return value; }, paths: path.posix };
+    const exact = { projectId: "exact-id", projectKind: "local", hostId: "local", path: "/work/app", label: "Exact" };
+    const unrelated = { projectId: "secret-id", projectKind: "local", hostId: "local", path: "/private/other", label: "Secret label" };
+    const fails = (projects) => { try { matchDesktopProject(projects, "/work/app", options); } catch (error) { return error; } assert.fail("expected no match"); };
+
+    const absent = fails([unrelated]);
+    assert.match(absent.message, /No saved local.*No saved project has this exact path\..*will not create a project/);
+    assert.equal(absent.code, "DESKTOP_PROJECT_UNMATCHED");
+    assert.deepEqual(absent.projectMatch, { status: "absent", reasons: [], uncomparable: 0 });
+    assert.doesNotMatch(absent.message, /secret|\/private\/other/i);
+
+    assert.match(fails([{ ...exact, hostId: "remote" }]).message, /not eligible: its host is not local\./);
+    assert.match(fails([{ ...exact, projectKind: "worktree" }]).message, /not eligible: its project kind is not local\./);
+    assert.match(fails([{ ...exact, projectId: "" }]).message, /not eligible: its project ID is missing\./);
+    assert.deepEqual(fails([{ ...exact, hostId: undefined, projectId: undefined }]).projectMatch.reasons, ["host", "metadata"]);
+
+    const stale = fails([{ ...unrelated, path: "/private/gone" }, { ...unrelated, path: undefined }]);
+    assert.match(stale.message, /2 saved projects were not compared/);
+    assert.doesNotMatch(stale.message, /gone/);
+    assert.equal(fails([{ ...exact, hostId: "remote", path: "/remote/gone" }]).projectMatch.uncomparable, 0);
+    assert.deepEqual(fails([{ ...exact, hostId: "remote", path: "/work/app" }]).projectMatch.reasons, ["host"]);
+
+    assert.equal(savedProjectStatus([exact, unrelated], "/work/app", options).projectId, "exact-id");
+    const matched = savedProjectStatus([exact, unrelated], "/work/app", options);
+    assert.equal(matched.status, "matched");
+    assert.equal(matched.project, undefined);
+    assert.equal(savedProjectStatus([exact, { ...exact, projectId: "two" }], "/work/app", options).status, "ambiguous");
+    assert.equal(savedProjectStatus([unrelated], "/work/app", options).status, "absent");
+    assert.equal(savedProjectStatus([exact], "/work/gone", options).status, "unresolved");
+  });
+
   it("rejects arbitrary proxy operations, remote targets, unsupported worktrees, and extra arguments", async () => {
     const requests = [
       ["delete_project", {}], ["list_projects", { injected: true }],
@@ -143,6 +177,10 @@ describe("Desktop project task delivery", () => {
     assert.equal(result.ok, false);
     const invalid = await handleRelayRequest({ v: 1, operation: "list_projects", arguments: {}, targetThreadId: "other" }, options);
     assert.equal(invalid.ok, false);
+    const navigation = await handleRelayRequest({ v: 1, operation: "navigate_to_codex_page", arguments: { threadId: "relay-thread" } }, options);
+    assert.equal(navigation.ok, false);
+    assert.match(navigation.error.message, /internal relay executor/);
+    assert.throws(() => nativeDesktopOperationParams({ executorThreadId: "relay-thread", operation: "navigate_to_codex_page", arguments: { threadId: "relay-thread" } }), /internal relay executor/);
     assert.equal(count, 0);
   });
 
@@ -632,22 +670,94 @@ describe("relay socket round trip", () => {
     );
   });
 
-  it("retains the smaller response limit on the local relay socket", async () => {
+  it("bounds responses on the local relay socket", async () => {
     const server = new RelaySocketServer({
       socketPath: tempSocket(), resolveExecutor: stubExecutor,
-      dispatch: async () => ({ success: true, detail: "x".repeat(MAX_FRAME_BYTES) }),
+      dispatch: async () => ({ success: true, detail: "x".repeat(MAX_RESPONSE_FRAME_BYTES) }),
     });
     await server.start();
     try {
       const relay = new NativeDesktopRelay({ socketPath: server.socketPath });
       await assert.rejects(() => relay.sendMessage("target", "hello"), (error) => {
-        assert.equal(error.code, "RELAY_BAD_RESPONSE");
+        assert.equal(error.code, "RESPONSE_TOO_LARGE");
         assert.equal(error.reachedCompanion, true);
         return true;
       });
     } finally {
       server.stop();
       await server.closed;
+    }
+  });
+
+  it("carries large Desktop read and observation results across both relay hops", async () => {
+    const text = "Chào sếp 👋".repeat(20000);
+    const native = await nativePipe((request, socket) => {
+      socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: {
+        success: true, structuredContent: { text, operation: request.params.tool },
+      } }));
+    });
+    const client = new NativeToolsClient({ env: {}, socketPath: native.socketPath });
+    const server = new RelaySocketServer({
+      socketPath: tempSocket(), resolveExecutor: stubExecutor,
+      dispatchDesktop: (args, options) => client.dispatchDesktop(args, options),
+    });
+    await server.start();
+    try {
+      assert.ok(Buffer.byteLength(text) > MAX_FRAME_BYTES);
+      const relay = new NativeDesktopRelay({ socketPath: server.socketPath, env: {} });
+      for (const [operation, args] of [
+        ["read_thread", { threadId: "task" }],
+        ["wait_threads", { targets: [{ threadId: "task" }], timeoutMs: 0 }],
+      ]) {
+        const response = await relay.requestDesktop(operation, args);
+        assert.deepEqual(response.result, { text, operation });
+      }
+    } finally {
+      server.stop();
+      client.close();
+      await native.close();
+    }
+  });
+
+  it("bounds companion responses and preserves uncertain delivery for oversized results", async () => {
+    let dispatches = 0;
+    const server = new RelaySocketServer({
+      socketPath: tempSocket(), resolveExecutor: stubExecutor,
+      dispatchDesktop: async () => {
+        dispatches += 1;
+        return { success: true, structuredContent: { text: "ế".repeat(MAX_RESPONSE_FRAME_BYTES / 3) } };
+      },
+    });
+    await server.start();
+    try {
+      const relay = new NativeDesktopRelay({ socketPath: server.socketPath, env: {} });
+      await assert.rejects(() => relay.requestDesktop("read_thread", { threadId: "task" }), (error) => {
+        assert.equal(error.code, "RESPONSE_TOO_LARGE");
+        assert.equal(error.reachedCompanion, true);
+        assert.notEqual(error.sent, false);
+        assert.match(error.message, /reduce the requested turns or outputs/);
+        return true;
+      });
+      assert.equal(dispatches, 1);
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("rejects oversized unfinished responses from a companion", async () => {
+    const socketPath = tempSocket();
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => socket.end(Buffer.alloc(MAX_RESPONSE_FRAME_BYTES + 1, 120)));
+    });
+    await new Promise((resolve) => server.listen(socketPath, resolve));
+    try {
+      const relay = new NativeDesktopRelay({ socketPath, env: {} });
+      await assert.rejects(() => relay.requestDesktop("read_thread", { threadId: "task" }), {
+        code: "RESPONSE_TOO_LARGE", reachedCompanion: true,
+      });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
     }
   });
 
@@ -1081,6 +1191,17 @@ function nativeFrame(response) {
   return Buffer.concat([header, payload]);
 }
 
+function desktop26924Response(request, result = { success: true }) {
+  const params = request.params;
+  const keys = ["arguments", "callerSource", "callId", "namespace", "threadId", "tool", "turnId"];
+  const valid = request.jsonrpc === "2.0" && request.method === "tools/call" &&
+    params !== null && typeof params === "object" && !Array.isArray(params) &&
+    Object.keys(params).length === keys.length && keys.every((key) => Object.hasOwn(params, key)) &&
+    ["codex", "chatgpt"].includes(params.callerSource) && params.namespace === "codex_app" &&
+    ["callId", "threadId", "tool", "turnId"].every((key) => typeof params[key] === "string" && params[key].trim().length > 0);
+  return { jsonrpc: "2.0", id: request.id, ...(valid ? { result } : { error: { code: -32602, message: "Invalid app tool request" } }) };
+}
+
 async function nativePipe(onRequest, socketPath = tempSocket()) {
   const sockets = new Set();
   let connectionCount = 0;
@@ -1145,6 +1266,7 @@ describe("account-bound relay dispatch", () => {
 
   it("never writes after an asynchronous first-leg guard exceeds its deadline", async () => {
     let calls = 0;
+    let writes = 0;
     let release;
     let guardFinished;
     const gate = new Promise((resolve) => { release = resolve; });
@@ -1153,13 +1275,47 @@ describe("account-bound relay dispatch", () => {
     await server.start();
     const relay = new NativeDesktopRelay({ socketPath: server.socketPath, timeoutMs: 30 });
     try {
-      await assert.rejects(() => relay.requestDesktop("list_projects", {}, { beforeSend: async () => { await gate; guardFinished(); } }), (error) => error.sent === false && error.reachedCompanion === false);
+      await assert.rejects(() => relay.requestDesktop("list_projects", {}, {
+        beforeSend: async () => { await gate; guardFinished(); },
+        beforeWrite: () => { writes++; },
+      }), (error) => error.sent === false && error.reachedCompanion === false);
       release();
       await guarded;
       await new Promise((resolve) => setImmediate(resolve));
       assert.equal(calls, 0);
+      assert.equal(writes, 0);
     } finally {
       release();
+      server.stop();
+    }
+  });
+
+  for (const preflightMs of [30, 90]) it(`starts the acknowledgement timer at the write and keeps the total deadline after ${preflightMs}ms of checks`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const received = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const server = new RelaySocketServer({
+      socketPath: tempSocket(), resolveExecutor: stubExecutor,
+      dispatchDesktop: () => { received.resolve(); return reply.promise; },
+    });
+    await server.start();
+    try {
+      const relay = new NativeDesktopRelay({ socketPath: server.socketPath, timeoutMs: 100 });
+      const result = relay.requestDesktop("list_projects", {}, {
+        ackTimeoutMs: 20, beforeSend: () => { entered.resolve(); return release.promise; },
+      });
+      const rejected = assert.rejects(result, error => error.code === "RELAY_TIMEOUT" && error.reachedCompanion === true);
+      await entered.promise;
+      t.mock.timers.tick(preflightMs);
+      release.resolve();
+      await received.promise;
+      t.mock.timers.tick(Math.min(20, 100 - preflightMs));
+      await rejected;
+    } finally {
+      release.resolve();
+      reply.resolve({ projects: [] });
       server.stop();
     }
   });
@@ -1479,7 +1635,7 @@ describe("native tools pipe discovery", () => {
       readParentCommandLine: async () => null, readWindowsSnapshot: async () => snapshot,
       probeWindowsPipe: async (pipe, { timeoutMs }) => {
         probes.push(pipe);
-        assert.ok(timeoutMs > 0 && timeoutMs <= 750);
+        assert.ok(timeoutMs > 0 && timeoutMs <= 3000);
         if (pipe === modernPipe) throw new Error("No handler registered for method: tools/call");
         return true;
       },
@@ -1496,7 +1652,7 @@ describe("native tools pipe discovery", () => {
     }
   });
 
-  it("probes owned endpoints using only framed read-only list_projects with the existing executor", { skip: !IS_WINDOWS }, async () => {
+  it("discovers a cold owned endpoint exceeding 750ms using only read-only list_projects", { skip: !IS_WINDOWS }, async () => {
     const requests = [];
     const prefix = String.raw`\\.\pipe\codex-browser-use-test-${process.pid}-${Date.now()}`;
     const browser = await nativePipe((request, socket) => {
@@ -1505,7 +1661,7 @@ describe("native tools pipe discovery", () => {
     }, `${prefix}-a`);
     const native = await nativePipe((request, socket) => {
       requests.push(request);
-      socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ projects: [] }) }] } }));
+      setTimeout(() => socket.write(nativeFrame(desktop26924Response(request, { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ projects: [] }) }] }))), 1100);
     }, `${prefix}-b`);
     try {
       const snapshot = modernSnapshot();
@@ -1516,6 +1672,7 @@ describe("native tools pipe discovery", () => {
       assert.equal(requests.length, 2);
       for (const request of requests) {
         assert.equal(request.method, "tools/call");
+        assert.equal(request.params.callerSource, "codex");
         assert.equal(request.params.tool, "list_projects");
         assert.equal(request.params.threadId, "existing-executor");
         assert.deepEqual(request.params.arguments, {});
@@ -1555,6 +1712,36 @@ describe("native tools pipe discovery", () => {
     }
   });
 
+  it("accepts the Desktop 26.1120 helper process between the app-server and the pipe owner", () => {
+    const nested = () => {
+      const snapshot = modernSnapshot();
+      snapshot.ancestors[2].parentPid = 50;
+      snapshot.ancestors.push({ pid: 50, parentPid: 60, executablePath: desktopPath, commandLine: windowsCommandLine([desktopPath]) });
+      snapshot.pipes = [{ path: modernPipe, serverPid: 50 }];
+      return snapshot;
+    };
+    assert.deepEqual(nativeToolsPipeCandidatesFromWindowsSnapshot(nested(), { parentPid: 10, localAppData }), [modernPipe]);
+    const helperOwned = nested();
+    helperOwned.pipes = [{ path: modernPipe, serverPid: 30 }];
+    assert.deepEqual(nativeToolsPipeCandidatesFromWindowsSnapshot(helperOwned, { parentPid: 10, localAppData }), [modernPipe]);
+    const unrelated = nested();
+    unrelated.pipes = [{ path: modernPipe, serverPid: 60 }, { path: `${modernPipe}-x`, serverPid: 20 }];
+    assert.deepEqual(nativeToolsPipeCandidatesFromWindowsSnapshot(unrelated, { parentPid: 10, localAppData }), []);
+    const otherPackage = nested();
+    otherPackage.ancestors[3].executablePath = desktopPath.replace("2p2nqsd0c76g0", "otherpublisher");
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(otherPackage, { parentPid: 10, localAppData }), null);
+    const otherVersion = nested();
+    otherVersion.ancestors[3].executablePath = desktopPath.replace(/_[0-9.]+_/, "_99.1.1.0_");
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(otherVersion, { parentPid: 10, localAppData }), null);
+    const tooDeep = nested();
+    tooDeep.ancestors[3].parentPid = 70;
+    tooDeep.ancestors.push({ pid: 70, parentPid: 80, executablePath: desktopPath, commandLine: windowsCommandLine([desktopPath]) });
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(tooDeep, { parentPid: 10, localAppData }), null);
+    const nodeAboveDesktop = nested();
+    nodeAboveDesktop.ancestors[3].executablePath = String.raw`C:\Program Files\nodejs\node.exe`;
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(nodeAboveDesktop, { parentPid: 10, localAppData }), null);
+  });
+
   it("selects a local browser-use pipe owned by the exact Desktop ancestor", () => {
     const snapshot = modernSnapshot();
     snapshot.pipes.unshift({ path: `${modernPipe}-other`, serverPid: 99 });
@@ -1562,7 +1749,8 @@ describe("native tools pipe discovery", () => {
     for (const pipes of [
       [{ path: modernPipe, serverPid: 99 }],
       [{ path: modernPipe, serverPid: 20 }],
-      [{ path: modernPipe.replace("codex-browser-use-", "codex-app-tools-"), serverPid: 30 }],
+      [{ path: modernPipe.replace("codex-browser-use-", "codex-other-"), serverPid: 30 }],
+      [{ path: modernPipe.replace("codex-browser-use-", "codex-app-tools-"), serverPid: 99 }],
       [{ path: modernPipe.replace("\\\\.\\", "\\\\remote\\"), serverPid: 30 }],
     ]) {
       snapshot.pipes = pipes;
@@ -1570,6 +1758,21 @@ describe("native tools pipe discovery", () => {
     }
     snapshot.pipes = [{ path: `${modernPipe}-second`, serverPid: 30 }, { path: modernPipe, serverPid: 30 }];
     assert.deepEqual(nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentPid: 10, localAppData }), [modernPipe, `${modernPipe}-second`]);
+  });
+
+  it("discovers the Desktop 26.1013 app-tools pipe ahead of browser-only pipes", async () => {
+    const appToolsPipe = String.raw`\\.\pipe\codex-app-tools-d1c7d26e-dc74-4758`;
+    const snapshot = modernSnapshot();
+    snapshot.ancestors[2].executablePath = desktopPath.replace("26.908.4834.0", "26.1013.4894.0");
+    snapshot.pipes = [{ path: modernPipe, serverPid: 30 }, { path: appToolsPipe, serverPid: 30 }];
+    assert.deepEqual(nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentPid: 10, localAppData }), [appToolsPipe, modernPipe]);
+    const probes = [];
+    const resolved = await resolveNativeToolsPipePath({ env: { LOCALAPPDATA: localAppData }, parentPid: 10, platform: "win32",
+      readParentCommandLine: async () => null, readWindowsSnapshot: async () => snapshot,
+      probeWindowsPipe: async (pipe) => { probes.push(pipe); return pipe === appToolsPipe; },
+    });
+    assert.equal(resolved, appToolsPipe);
+    assert.deepEqual(probes, [appToolsPipe]);
   });
 
   it("keeps inherited and legacy pipe precedence and never probes Windows ancestors on Unix", async () => {
@@ -1592,6 +1795,44 @@ describe("native tools pipe discovery", () => {
 });
 
 describe("native tools pipe protocol", () => {
+  it("satisfies Desktop 26.924 caller context for messages and project queries while rejecting legacy requests", async () => {
+    const requests = [];
+    const native = await nativePipe((request, socket) => {
+      requests.push(request);
+      socket.write(nativeFrame(desktop26924Response(request)));
+    });
+    const client = new NativeToolsClient({ env: {}, socketPath: native.socketPath });
+    try {
+      const params = nativeDispatchParams({ executorThreadId: "executor", targetThreadId: "target", message: "hello" });
+      delete params.callerSource;
+      const rejected = await new Promise((resolve, reject) => {
+        let buffer = Buffer.alloc(0);
+        const socket = net.connect(native.socketPath, () => socket.write(nativeFrame({ jsonrpc: "2.0", id: "legacy", method: "tools/call", params })));
+        socket.setTimeout(1000, () => socket.destroy(new Error("Legacy protocol response timed out")));
+        socket.on("error", reject);
+        socket.on("data", (chunk) => {
+          buffer = Buffer.concat([buffer, chunk]);
+          if (buffer.length < 4 || buffer.length < buffer.readUInt32LE(0) + 4) return;
+          socket.destroy();
+          resolve(JSON.parse(buffer.subarray(4).toString("utf8")));
+        });
+      });
+      assert.deepEqual(rejected.error, { code: -32602, message: "Invalid app tool request" });
+      assert.deepEqual(await client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "hello" }), { success: true });
+      assert.deepEqual(await client.dispatchDesktop({ executorThreadId: "executor", operation: "list_projects", arguments: {} }), { success: true });
+      assert.equal(requests.length, 3);
+      assert.deepEqual(requests.slice(1).map((request) => request.params.callerSource), ["codex", "codex"]);
+      assert.deepEqual(requests.slice(1).map((request) => request.params.threadId), ["executor", "executor"]);
+      assert.deepEqual(requests[1].params.arguments, { threadId: "target", prompt: "hello" });
+      assert.equal(requests[2].params.tool, "list_projects");
+      assert.deepEqual(requests[2].params.arguments, {});
+      assert.equal(client.pending.size, 0);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
   it("discovers a native socket and completes a dispatch without an inherited pipe", async () => {
     const requests = [];
     let discoveries = 0;
@@ -1632,7 +1873,7 @@ describe("native tools pipe protocol", () => {
           assert.equal(client.socketPath, native.socketPath);
         } finally {
           client.close();
-          assert.equal(client.socketPath, native.socketPath);
+          assert.equal(client.socketPath, options.socketPath ?? null);
         }
       }
     } finally {
@@ -1649,6 +1890,132 @@ describe("native tools pipe protocol", () => {
       await client.connect();
       assert.equal(discoveries, 2);
       assert.equal(client.socketPath, native.socketPath);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
+  it("discards a stale inherited pipe before discovering a replacement", async () => {
+    let discoveries = 0;
+    const stale = tempSocket();
+    const native = await nativePipe((request, socket) => socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true } })));
+    const client = new NativeToolsClient({
+      env: { CODEX_APP_TOOLS_PIPE_PATH: stale },
+      resolveSocketPath: async () => { discoveries += 1; return native.socketPath; },
+    });
+    try {
+      await assert.rejects(() => client.connect(), { code: "NATIVE_PIPE_UNAVAILABLE" });
+      assert.equal(discoveries, 0);
+      assert.equal(client.socketPath, null);
+      assert.deepEqual(await client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "later request" }), { success: true });
+      assert.equal(discoveries, 1);
+      assert.equal(client.socketPath, native.socketPath);
+      assert.equal(client.env.CODEX_APP_TOOLS_PIPE_PATH, stale);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
+  it("does not redirect an explicitly pinned pipe after its connection fails", async () => {
+    const stale = tempSocket();
+    const native = await nativePipe(() => assert.fail("an explicitly pinned client must not use a replacement"));
+    const client = new NativeToolsClient({
+      socketPath: stale,
+      env: { CODEX_APP_TOOLS_PIPE_PATH: native.socketPath },
+      resolveSocketPath: async () => assert.fail("an explicitly pinned client must not rediscover"),
+    });
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(() => client.connect(), { code: "NATIVE_PIPE_UNAVAILABLE" });
+        assert.equal(client.socketPath, stale);
+      }
+      assert.equal(native.connectionCount, 0);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
+  it("recovers an inherited connection without replaying an unconfirmed dispatch", async () => {
+    const originalMessages = [];
+    const replacementMessages = [];
+    const first = await nativePipe((request, socket) => {
+      originalMessages.push(request.params.arguments.prompt);
+      socket.destroy();
+    });
+    const second = await nativePipe((request, socket) => {
+      replacementMessages.push(request.params.arguments.prompt);
+      socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true } }));
+    });
+    let discoveries = 0;
+    const client = new NativeToolsClient({
+      env: { CODEX_APP_TOOLS_PIPE_PATH: first.socketPath },
+      resolveSocketPath: async () => { discoveries += 1; return second.socketPath; },
+    });
+    try {
+      await assert.rejects(() => client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "uncertain original" }), { code: "NATIVE_DELIVERY_UNCONFIRMED" });
+      assert.equal(client.socketPath, null);
+      assert.equal(discoveries, 0);
+      assert.deepEqual(replacementMessages, []);
+      await client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "separate later message" });
+      assert.deepEqual(originalMessages, ["uncertain original"]);
+      assert.deepEqual(replacementMessages, ["separate later message"]);
+      assert.equal(discoveries, 1);
+      assert.equal(first.connectionCount, 1);
+      assert.equal(second.connectionCount, 1);
+      assert.equal(client.pending.size, 0);
+    } finally {
+      client.close();
+      await first.close();
+      await second.close();
+    }
+  });
+
+  it("recovers a follow-up metadata check from a silent connection while an earlier send finishes once", async () => {
+    const reply = (socket, id) => socket.write(nativeFrame({ jsonrpc: "2.0", id, result: { success: true } }));
+    let finishMessage;
+    const original = [];
+    const first = await nativePipe((request, socket) => {
+      original.push(request.params.tool);
+      if (original.length === 1) reply(socket, request.id);
+      if (request.params.tool === "send_message_to_thread") finishMessage = () => reply(socket, request.id);
+    });
+    const replacement = [];
+    const second = await nativePipe((request, socket) => {
+      replacement.push(request.params.tool);
+      reply(socket, request.id);
+      finishMessage();
+    });
+    const client = new NativeToolsClient({ env: { CODEX_APP_TOOLS_PIPE_PATH: first.socketPath }, timeoutMs: 1500, resolveSocketPath: async () => second.socketPath });
+    const list = () => client.dispatchDesktop({ executorThreadId: "executor", operation: "list_projects", arguments: {} });
+    try {
+      await list();
+      await Promise.all([client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "first turn" }), list()]);
+      assert.deepEqual(original, ["list_projects", "send_message_to_thread", "list_projects"]);
+      assert.deepEqual(replacement, ["list_projects"]);
+      assert.equal(client.socketPath, second.socketPath);
+      assert.equal(client.pending.size, 0);
+    } finally {
+      client.close();
+      await first.close();
+      await second.close();
+    }
+  });
+
+  it("reconnects a pinned pipe after a silent send without replaying the message", async () => {
+    const calls = [];
+    const native = await nativePipe((request, socket) => {
+      calls.push(request.params.tool);
+      if (request.params.tool === "read_thread") socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true } }));
+    });
+    const client = new NativeToolsClient({ socketPath: native.socketPath, timeoutMs: 300, resolveSocketPath: () => assert.fail("pinned pipe") });
+    try {
+      await assert.rejects(client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "uncertain" }), { code: "NATIVE_DELIVERY_UNCONFIRMED" });
+      await client.dispatchDesktop({ executorThreadId: "executor", operation: "read_thread", arguments: { threadId: "target", turnLimit: 1 } });
+      assert.deepEqual(calls, ["send_message_to_thread", "read_thread"]);
+      assert.equal(native.connectionCount, 2);
     } finally {
       client.close();
       await native.close();
@@ -1807,11 +2174,50 @@ describe("native tools pipe protocol", () => {
     }
   });
 
+  it("accepts large responses through both hops with fragmented native UTF-8", async () => {
+    const text = "ế👋".repeat(40000);
+    const native = await nativePipe((request, socket) => {
+      const frame = nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ text }) }] } });
+      const split = frame.indexOf(Buffer.from("ế")) + 1;
+      socket.write(frame.subarray(0, split));
+      setTimeout(() => socket.write(frame.subarray(split)), 5);
+    });
+    const client = new NativeToolsClient({ socketPath: native.socketPath, env: {} });
+    const server = new RelaySocketServer({ socketPath: tempSocket(), resolveExecutor: stubExecutor, dispatchDesktop: (args) => client.dispatchDesktop(args) });
+    await server.start();
+    try {
+      const response = await new NativeDesktopRelay({ socketPath: server.socketPath, env: {} }).requestDesktop("read_thread", { threadId: "target" });
+      assert.equal(response.result.text, text);
+      assert.equal(client.pending.size, 0);
+    } finally { server.stop(); client.close(); await native.close(); }
+  });
+
+  it("reports native response overflow precisely and clears all pending requests without replay", async () => {
+    let requests = 0;
+    const native = await nativePipe((_request, socket) => {
+      if (++requests !== 2) return;
+      const header = Buffer.alloc(4);
+      header.writeUInt32LE(MAX_NATIVE_RESPONSE_BYTES + 1);
+      socket.write(header);
+    });
+    const client = new NativeToolsClient({ socketPath: native.socketPath, env: {} });
+    try {
+      const results = await Promise.allSettled(["first", "second"].map((message) => client.dispatch({ executorThreadId: "e", targetThreadId: "t", message })));
+      for (const result of results) {
+        assert.equal(result.status, "rejected");
+        assert.equal(result.reason.code, "RESPONSE_TOO_LARGE");
+        assert.equal(result.reason.boundary, "native-pipe");
+        assert.equal(result.reason.bytes, MAX_NATIVE_RESPONSE_BYTES + 1);
+        assert.equal(result.reason.limit, MAX_NATIVE_RESPONSE_BYTES);
+      }
+      assert.equal(client.pending.size, 0);
+      assert.equal(requests, 2);
+    } finally { client.close(); await native.close(); }
+  });
+
   it("rejects malformed native frames and clears every pending request", async () => {
-    const oversized = Buffer.alloc(4);
-    oversized.writeUInt32LE(MAX_NATIVE_RESPONSE_BYTES + 1);
     const malformed = Buffer.concat([Buffer.from([1, 0, 0, 0]), Buffer.from("{")]);
-    for (const response of [oversized, Buffer.alloc(4), malformed, nativeFrame({ id: 1, result: {} })]) {
+    for (const response of [Buffer.alloc(4), malformed, nativeFrame({ id: 1, result: {} })]) {
       const native = await nativePipe((_request, socket) => socket.write(response));
       const client = new NativeToolsClient({ socketPath: native.socketPath, timeoutMs: 500 });
       try {
@@ -1821,6 +2227,47 @@ describe("native tools pipe protocol", () => {
         client.close();
         await native.close();
       }
+    }
+  });
+
+  it("rejects oversized native response headers before receiving their body", async () => {
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(MAX_NATIVE_RESPONSE_BYTES + 1);
+    const requests = [];
+    const native = await nativePipe((request, socket) => {
+      requests.push(request);
+      if (requests.length === 2) socket.write(header);
+    });
+    const client = new NativeToolsClient({ env: {}, socketPath: native.socketPath });
+    try {
+      await Promise.all(["first", "second"].map((targetThreadId) => assert.rejects(
+        () => client.dispatch({ executorThreadId: "executor", targetThreadId, message: "hello" }),
+        { code: "RESPONSE_TOO_LARGE" },
+      )));
+      assert.equal(client.pending.size, 0);
+      assert.equal(requests.length, 2);
+      assert.equal(native.connectionCount, 1);
+    } finally {
+      client.close();
+      await native.close();
+    }
+  });
+
+  it("accepts a native response at the bounded response limit", async () => {
+    const native = await nativePipe((request, socket) => {
+      const response = { jsonrpc: "2.0", id: request.id, result: { success: true, text: "" } };
+      response.result.text = "x".repeat(MAX_NATIVE_RESPONSE_BYTES - Buffer.byteLength(JSON.stringify(response)));
+      socket.write(nativeFrame(response));
+    });
+    const client = new NativeToolsClient({ env: {}, socketPath: native.socketPath });
+    try {
+      const result = await client.dispatchDesktop({ executorThreadId: "executor", operation: "read_thread", arguments: { threadId: "task" } });
+      assert.equal(result.success, true);
+      assert.ok(result.text.length > MAX_FRAME_BYTES);
+      assert.equal(client.pending.size, 0);
+    } finally {
+      client.close();
+      await native.close();
     }
   });
 
@@ -2042,7 +2489,7 @@ describe("companion under a real MCP client", () => {
       command: process.execPath,
       args: [path.join(root, "src", "native-relay-companion.mjs")],
       env: {
-        PATH: process.env.PATH ?? "",
+        ...hermeticTestEnv(),
         HOME: codexHome,
         USERPROFILE: codexHome,
         CODEX_HOME: codexHome,
@@ -2050,23 +2497,33 @@ describe("companion under a real MCP client", () => {
         CODEX_APP_TOOLS_PIPE_PATH: nativeSocket,
         CODEX_NATIVE_RELAY_SOCKET: relaySocket,
       },
-      stderr: "ignore",
+      stderr: "pipe",
     });
+    let stderr = "";
+    transport.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-12000); });
     let native;
-    let nativeRequests = 0;
+    const nativeRequests = [];
     try {
       await client.connect(transport);
+      const catalog = await client.listTools();
+      assert.ok(catalog.tools.some((tool) => tool.name === "remote_codex"));
       const unavailable = await client.callTool({ name: "native_relay_status", arguments: {} });
       assert.match(unavailable.content[0].text, /not listening/);
-      native = await nativePipe(() => { nativeRequests += 1; }, nativeSocket);
+      native = await nativePipe((request, socket) => {
+        nativeRequests.push(request.params.tool);
+        assert.equal(request.params.tool, "list_projects", "startup status must only read project metadata");
+        socket.write(nativeFrame({ jsonrpc: "2.0", id: request.id, result: { success: true, structuredContent: { projects: [] } } }));
+      }, nativeSocket);
       let status;
-      const deadline = Date.now() + 3000;
+      const deadline = Date.now() + (process.platform === "win32" ? 30000 : 3000);
       do {
         await new Promise((resolve) => globalThis.setTimeout(resolve, 50));
         status = await client.callTool({ name: "native_relay_status", arguments: {} });
       } while (status.content[0].text.includes("not listening") && Date.now() < deadline);
-      assert.doesNotMatch(status.content[0].text, /not listening/);
-      assert.equal(nativeRequests, 0, "startup recovery must not dispatch a user message");
+      assert.doesNotMatch(status.content[0].text, /not listening/, stderr);
+      assert.ok(nativeRequests.length > 0);
+      assert.ok(nativeRequests.every((operation) => operation === "list_projects"), "startup recovery must not dispatch a user message");
+      assert.equal(status.structuredContent.nativeDispatch.ready, true);
     } finally {
       await client.close();
       await native?.close();
@@ -2141,4 +2598,13 @@ describe("companion under a real MCP client", () => {
       await native.close();
     }
   });
+});
+
+it("relay account context accepts Codex-only bindings and rejects Claude-only ones", async () => {
+  const { relayAccountContext } = await import("../src/native-relay.mjs");
+  assert.deepEqual(relayAccountContext({ codex: "a".repeat(64) }), { codex: "a".repeat(64) });
+  assert.deepEqual(relayAccountContext({ claude: "b".repeat(64), codex: "a".repeat(64) }), { claude: "b".repeat(64), codex: "a".repeat(64) });
+  for (const bad of [{ claude: "b".repeat(64) }, {}, { codex: "x" }, { codex: "a".repeat(64), extra: "a".repeat(64) }, null, []]) {
+    assert.throws(() => relayAccountContext(bad), (error) => error.code === "RELAY_BAD_REQUEST" && error.sent === false);
+  }
 });

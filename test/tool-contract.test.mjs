@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, fork } from "node:child_process";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import net from "node:net";
@@ -11,16 +11,23 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildFrame, parseFrame, peerKeyPath } from "../src/peer-protocol.mjs";
+import { editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_SECTIONS } from "../src/prompt-guidance.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const OPEN_SESSION_TEXT = /open the session in Claude Desktop.*target auto/;
 
 const CODEX_TOOLS = [
+  "send_to_fleet_session", "read_fleet_session_delivery",
+  "worker_status", "list_workers", "send_to_worker", "read_worker_delivery",
+  "inspect_bridge_project",
+  "prepare_bridge_project",
   "delegate_to_codex",
   "send_to_codex_thread",
   "list_codex_threads",
   "start_codex_thread",
   "read_codex_thread",
+  "wait_codex_reply",
   "interrupt_codex_turn",
   "open_codex_thread",
   "stop_codex_app_server",
@@ -28,9 +35,10 @@ const CODEX_TOOLS = [
 ];
 
 const CLAUDE_TOOLS = [
-  "start_claude_session",
-  "read_claude_creation",
-  "abandon_claude_creation",
+  "send_to_fleet_session", "read_fleet_session_delivery",
+  "worker_status", "list_workers", "send_to_worker", "read_worker_delivery",
+  "inspect_bridge_project",
+  "prepare_bridge_project",
   "list_claude_sessions",
   "send_to_claude_session",
   "read_claude_inbox",
@@ -40,7 +48,7 @@ const CLAUDE_TOOLS = [
   "claude_bridge_status",
 ];
 
-const NATIVE_RELAY_TOOLS = ["native_relay_status"];
+const NATIVE_RELAY_TOOLS = ["native_relay_status", "remote_codex"];
 
 /**
  * Both servers touch the real machine when they run for real, so the contract
@@ -75,23 +83,27 @@ const PROCESS_IDENTITY_TIMEOUT_MS = 30000;
 const REPLY_WAIT_SEC = 30;
 
 describe("Claude message receipts", () => {
-  for (const scenario of ["nowait", "timeout", "peer", "desktop", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "diagnostic"]) {
+  for (const scenario of ["nowait", "timeout", "peer", "peer-relocated", "desktop", "desktop-relocated", "desktop-legacy-identity", "desktop-busy", "desktop-unknown-mode", "desktop-mismatch", "desktop-mismatch-accepted", "desktop-inbound-hold", "desktop-prompting", "desktop-managed", "desktop-managed-mismatch", "desktop-reviewed", "desktop-reviewed-held", "desktop-reviewed-refused", "held", "refused", "diagnostic"]) {
     it(`reports ${scenario} from the actual MCP transport`, async () => {
       const desktop = scenario.startsWith("desktop");
+      const relocated = scenario.endsWith("-relocated");
+      const peerReply = ["peer", "peer-relocated", "diagnostic"].includes(scenario);
       const reviewed = scenario.startsWith("desktop-reviewed");
       const prompting = scenario === "desktop-prompting";
+      const managed = scenario.startsWith("desktop-managed");
       const busy = scenario === "desktop-busy";
-      const mismatch = scenario === "desktop-mismatch";
+      const mismatch = scenario === "desktop-mismatch" || scenario === "desktop-managed-mismatch";
       const accepted = scenario === "desktop-mismatch-accepted";
       const inboundHold = scenario === "desktop-inbound-hold";
       const inboundPolicy = accepted ? "accept" : inboundHold ? "hold" : null;
       const controlStatus = scenario.endsWith("held") ? "held" : scenario.endsWith("refused") ? "refused" : null;
-      const senderMode = prompting ? "prompting" : "bypass";
-      const approvalPolicy = prompting ? "on-request" : "never";
-      const recipientMode = scenario === "desktop-unknown-mode" ? null : mismatch || accepted ? "acceptEdits" : prompting ? "default" : "bypassPermissions";
+      const senderMode = prompting || managed ? "prompting" : "bypass";
+      const approvalPolicy = managed ? "granular(mcp_elicitations,request_permissions,rules,sandbox_approval,skill_approval)" : prompting ? "on-request" : "never";
+      const recipientMode = scenario === "desktop-unknown-mode" ? null : scenario === "desktop-managed-mismatch" ? "bypassPermissions" : mismatch || accepted ? "acceptEdits" : prompting || managed ? "default" : "bypassPermissions";
       const recipientClass = recipientMode === null ? null : recipientMode === "bypassPermissions" ? "bypass" : "prompting";
       const home = fs.mkdtempSync(path.join(sandboxHome, "receipt-"));
-      const registryDir = path.join(home, ".claude", "sessions");
+      const claudeConfig = path.join(home, relocated ? "relocated-claude" : ".claude");
+      const registryDir = path.join(claudeConfig, "sessions");
       fs.mkdirSync(registryDir, { recursive: true });
       const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\cc-msg-${crypto.randomBytes(16).toString("hex")}` : path.join(home, "mock.sock");
       const token = crypto.randomBytes(16).toString("hex");
@@ -129,7 +141,12 @@ describe("Claude message receipts", () => {
         fs.writeFileSync(path.join(rollouts, `rollout-fixture-${callerId}.jsonl`), [
           { type: "session_meta", payload: { id: callerId, originator: "Codex Desktop", source: "vscode", cwd: home } },
           { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
-          { type: "turn_context", payload: { turn_id: turnId, cwd: home, approval_policy: approvalPolicy, approvals_reviewer: "user", permission_profile: { type: "disabled" }, sandbox_policy: { type: "danger-full-access" } } },
+          { type: "turn_context", payload: { turn_id: turnId, cwd: home, approvals_reviewer: "user", ...(managed ? {
+            approval_policy: { granular: { sandbox_approval: true, rules: true, skill_approval: true, request_permissions: true, mcp_elicitations: true } },
+            permission_profile: { type: "managed", file_system: { type: "restricted", entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }, { path: { type: "path", path: home }, access: "write" }] }, network: "restricted" },
+            active_permission_profile: { id: ":workspace" },
+            sandbox_policy: { type: "workspace-write", network_access: false, exclude_tmpdir_env_var: false, exclude_slash_tmp: false },
+          } : { approval_policy: approvalPolicy, permission_profile: { type: "disabled" }, sandbox_policy: { type: "danger-full-access" } }) } },
         ].map(JSON.stringify).join("\n") + "\n");
       }
       let count = 0;
@@ -156,7 +173,7 @@ describe("Claude message receipts", () => {
               received();
               const request = parseFrame(line);
               if (desktop && !controlStatus) {
-                const dir = path.join(home, ".claude", "projects", "fixture");
+                const dir = path.join(claudeConfig, "projects", "fixture");
                 fs.mkdirSync(dir, { recursive: true });
                 const answer = { uuid: "desktop-answer", parentUuid: busy ? "busy-absorbed" : raw.uuid, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "desktop verified" }] } };
                 const rows = busy ? [
@@ -167,10 +184,10 @@ describe("Claude message receipts", () => {
                   answer,
                 ] : [{ uuid: raw.uuid, isMeta: true, message: raw.message }, answer];
                 fs.writeFileSync(path.join(dir, "receipt-session.jsonl"), rows.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-              } else if (["peer", "diagnostic"].includes(scenario) || controlStatus) {
+              } else if (peerReply || controlStatus) {
                 const owner = fs.readdirSync(registryDir).filter((file) => file.endsWith(".json")).map((file) => JSON.parse(fs.readFileSync(path.join(registryDir, file), "utf8"))).find((entry) => entry.messagingSocketPath === request.fromSocket);
                 const key = JSON.parse(fs.readFileSync(path.join(registryDir, path.basename(peerKeyPath(owner.pid, request.fromSocket))), "utf8"));
-                const frame = ["peer", "diagnostic"].includes(scenario) ? buildFrame({ text: "peer verified", fromSocket: socketPath }) : { type: "control", action: "peer_message_status", orig_msg_id: request.msgId, from: buildFrame({ text: "", fromSocket: socketPath }).from, status: controlStatus, reason: "Receiver policy" };
+                const frame = peerReply ? buildFrame({ text: "peer verified", fromSocket: socketPath }) : { type: "control", action: "peer_message_status", orig_msg_id: request.msgId, from: buildFrame({ text: "", fromSocket: socketPath }).from, status: controlStatus, reason: "Receiver policy" };
                 const reply = net.connect(request.fromSocket, () => reply.end(JSON.stringify({ type: "auth", token: key.peerToken }) + "\n" + JSON.stringify(frame) + "\n"));
                 reply.on("error", (error) => { handlerError = error; });
               }
@@ -192,13 +209,13 @@ describe("Claude message receipts", () => {
         } finally { await new Promise((resolve) => receiver.close(resolve)); }
         return;
       }
-      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CODEX_BRIDGE_AUTOSTART: "0", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_BRIDGE_DESKTOP_TASKS: desktop ? "1" : "0" }, stderr: "ignore" });
+      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: { PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CODEX_BRIDGE_AUTOSTART: "0", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_BRIDGE_DESKTOP_TASKS: desktop ? "1" : "0", ...(relocated ? { CLAUDE_CONFIG_DIR: claudeConfig, DO_NOT_TRACK: "1" } : {}) }, stderr: "ignore" });
       const client = new Client({ name: "receipt-test", version: "1" });
       try {
         await client.connect(transport);
         if (desktop) {
           const listing = await client.callTool({ name: "list_claude_sessions", arguments: { expectedCwd: home } });
-          assert.equal(listing.structuredContent.sessions[0].desktop.title, "Receipt test");
+          assert.equal(listing.structuredContent.sessions[0]?.desktop.title, "Receipt test", listing.content[0].text);
           assert.equal(listing.structuredContent.sessions[0].desktop.taskId, desktopTaskId);
           assert.equal(listing.structuredContent.sessions[0].desktop.permissionMode, recipientMode);
           assert.equal(listing.structuredContent.sessions[0].desktop.permissionClass, recipientClass);
@@ -231,24 +248,26 @@ describe("Claude message receipts", () => {
           assert.equal(status.structuredContent.sender.approvalPolicy, approvalPolicy);
           assert.equal(status.structuredContent.sender.review.nodeReplReview, reviewed ? "enabled" : "disabled");
           assert.match(status.content[0].text, new RegExp(`sender mode:\\s+${senderMode}`));
-          assert.match(status.content[0].text, new RegExp(`sender approval policy: ${approvalPolicy}`));
+          assert.ok(status.content[0].text.includes(`sender approval policy: ${approvalPolicy}\n`), status.content[0].text);
+          assert.equal(status.structuredContent.sender.permissionProfile, managed ? "managed" : "disabled");
+          assert.ok(status.content[0].text.includes(`sender permission profile: ${managed ? "managed" : "disabled"}\nsender approval reviewer: user\n`), status.content[0].text);
           for (const invalid of [undefined, "false"]) {
             const invalidMeta = { "x-codex-turn-metadata": { ...meta["x-codex-turn-metadata"], auto_review_enabled: invalid } };
             const refused = await client.callTool({ name: "send_to_claude_session", arguments: { target: "receipt-session", message: "Invalid review evidence", expectedCwd: home, expectedTaskId: desktopTaskId, waitSec: 0 }, _meta: invalidMeta });
-            assert.equal(refused.structuredContent.preflight.sent, false);
+            assert.equal(refused.structuredContent?.preflight?.sent, false, refused.content?.[0]?.text);
             assert.equal(count, 0);
           }
           assert.equal(status.structuredContent.sender.threadId, callerId);
         }
         const result = await client.callTool({ name: "send_to_claude_session", arguments: { target: "receipt-session", message: "Test", expectedCwd: home, expectedTaskId: desktopTaskId, waitSec: scenario === "nowait" ? 0 : scenario === "timeout" ? 2 : REPLY_WAIT_SEC }, ...(desktop ? { _meta: meta } : {}) });
+        if (relocated) assert.equal(result.isError, undefined, result.content[0].text);
         if (mismatch || inboundHold) {
           assert.equal(result.isError, true);
           assert.equal(result.structuredContent.preflight.code, mismatch ? "CLAUDE_RECIPIENT_CLASS_MISMATCH" : "CLAUDE_RECIPIENT_INBOUND_POLICY");
           assert.equal(result.structuredContent.preflight.sent, false);
           if (mismatch) {
-            assert.match(result.content[0].text, /acceptEdits \(prompting class\)/);
-            assert.match(result.content[0].text, /attests bypass/);
-            assert.match(result.content[0].text, /approval policy/);
+            assert.ok(result.content[0].text.includes(`${recipientMode} (${recipientClass} class) while this sender attests ${senderMode}.`), result.content[0].text);
+            assert.match(result.content[0].text, /attests bypass only with Full access and approval policy never/);
           } else {
             assert.match(result.content[0].text, /user settings set crossSessionInbound to hold/);
           }
@@ -272,7 +291,7 @@ describe("Claude message receipts", () => {
           })]);
         } finally { clearTimeout(receiptTimer); }
         if (handlerError) throw handlerError;
-        const expected = controlStatus ?? (desktop ? "reply_received" : { nowait: "sent_unconfirmed", timeout: "reply_timeout", peer: "reply_received", desktop: "reply_received", held: "held", refused: "refused" }[scenario]);
+        const expected = controlStatus ?? (desktop || peerReply ? "reply_received" : { nowait: "sent_unconfirmed", timeout: "reply_timeout" }[scenario]);
         assert.equal(result.structuredContent.receipt.status, expected, `receipt ${JSON.stringify(result.structuredContent.receipt)} for ${result.content?.[0]?.text}`);
         assert.equal(Boolean(result.isError), scenario === "timeout" || Boolean(controlStatus));
         if (controlStatus) assert.match(result.content[0].text, /Claude Desktop declares no peer approval dialog/);
@@ -405,11 +424,12 @@ describe("Claude Desktop account switching", () => {
         servers.push(server);
       }
       activate(destinations[0]);
-      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: {
+      const bridgeEnv = {
         PATH: process.env.PATH ?? "", HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CLAUDE_DESKTOP_USER_DATA: userData, CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_DESKTOP_TASKS: "1",
-      }, stderr: "ignore" });
+      };
+      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: bridgeEnv, stderr: "ignore" });
       await client.connect(transport);
-      const send = (target = "auto", expectedTaskId) => client.callTool({ name: "send_to_claude_session", arguments: { target, message: "Account routing test", expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
+      const send = (target = "auto", expectedTaskId, prepareProject) => client.callTool({ name: "send_to_claude_session", arguments: { target, prepareProject, message: "Account routing test", expectedCwd: home, expectedTaskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
       for (const index of [0, 1, 0]) {
         const destination = destinations[index];
         activate(destination);
@@ -441,6 +461,52 @@ describe("Claude Desktop account switching", () => {
       assert.equal(restarted.structuredContent.receipt.sessionId, destinations[0].sessionId);
       assert.equal(received.length, 4);
       assert.equal(new Set(received.map((message) => message.msgId)).size, 4);
+      for (const destination of destinations) fs.rmSync(path.join(registry, destination.accountId + ".json"));
+      for (const notRunning of [await send("auto", undefined, false), await send(destinations[0].sessionId, destinations[0].taskId)]) {
+        assert.equal(notRunning.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", notRunning.content?.[0]?.text);
+        assert.equal(notRunning.structuredContent.preflight.sent, false);
+        assert.match(notRunning.content[0].text, OPEN_SESSION_TEXT);
+      }
+      const idleStatus = await client.callTool({ name: "claude_bridge_status", arguments: {}, _meta: meta });
+      assert.equal(idleStatus.structuredContent.diagnostic.code, "CLAUDE_SESSION_NOT_READY");
+      assert.match(idleStatus.structuredContent.diagnostic.reason, OPEN_SESSION_TEXT);
+      assert.equal(received.length, 4);
+      fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ crossSessionInbound: "accept" }));
+      const noTask = await send("auto", undefined, false);
+      assert.equal(noTask.structuredContent?.preflight?.code, "CLAUDE_SESSION_NOT_READY", noTask.content?.[0]?.text);
+      const queued = await send("auto", destinations[0].taskId);
+      assert.equal(queued.isError, undefined, queued.content?.[0]?.text);
+      assert.equal(queued.structuredContent.receipt.status, "queued");
+      assert.equal(queued.structuredContent.receipt.sent, false);
+      assert.equal(queued.structuredContent.receipt.recipient.taskId, destinations[0].taskId);
+      assert.equal(queued.structuredContent.receipt.message, undefined);
+      const retried = await send("auto", destinations[0].taskId);
+      assert.equal(retried.structuredContent.receipt.duplicate, true);
+      assert.equal(retried.structuredContent.receipt.queueId, queued.structuredContent.receipt.queueId);
+      const queuedDelivery = await client.callTool({ name: "read_claude_delivery", arguments: { msgId: queued.structuredContent.receipt.queueId } });
+      assert.equal(queuedDelivery.structuredContent.receipt.status, "queued");
+      assert.equal(received.length, 4);
+      const policyFile = path.join(home, "project-policy.json");
+      updateProjectPolicy(policyFile, (policy) => editProjectGrant(policy, "allow-project", home));
+      const scoped = new Client({ name: "project-policy-queue-test", version: "1" });
+      try {
+        await scoped.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: { ...bridgeEnv, CODEX_BRIDGE_PROJECT_POLICY: policyFile }, stderr: "ignore" }));
+        const scopedSend = () => scoped.callTool({ name: "send_to_claude_session", arguments: { target: "auto", message: "Queued under a project policy", expectedCwd: home, expectedTaskId: destinations[0].taskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
+        const policyQueued = await scopedSend();
+        assert.equal(policyQueued.isError, undefined, policyQueued.content?.[0]?.text);
+        assert.equal(policyQueued.structuredContent.receipt.status, "queued");
+        assert.equal(policyQueued.structuredContent.receipt.sent, false);
+        const queueId = policyQueued.structuredContent.receipt.queueId;
+        const readScoped = () => scoped.callTool({ name: "read_claude_delivery", arguments: { msgId: queueId } });
+        assert.equal((await readScoped()).structuredContent.receipt.status, "queued");
+        updateProjectPolicy(policyFile, (policy) => editProjectGrant(policy, "revoke", home));
+        assert.equal((await readScoped()).structuredContent?.receipt?.queueId, undefined);
+        const revoked = await scoped.callTool({ name: "send_to_claude_session", arguments: { target: "auto", message: "Queued after the grant was revoked", expectedCwd: home, expectedTaskId: destinations[0].taskId, waitSec: REPLY_WAIT_SEC }, _meta: meta });
+        assert.notEqual(revoked.structuredContent?.receipt?.status, "queued");
+      } finally {
+        await scoped.close();
+      }
+      assert.equal(received.length, 4);
       if (handlerError) throw handlerError;
     } finally {
       await client.close();
@@ -449,55 +515,180 @@ describe("Claude Desktop account switching", () => {
   });
 });
 
-describe("Claude creation hardened roots", () => {
-  it("rejects an out-of-root sender or destination before opening the composer", async () => {
-    const home = fs.mkdtempSync(path.join(sandboxHome, "creation-roots-"));
-    const allowed = path.join(home, "allowed");
-    const forbidden = path.join(home, "forbidden");
-    const userData = path.join(home, "claude-user-data");
-    const codexHome = path.join(home, ".codex");
-    const rollouts = path.join(codexHome, "sessions", "2026", "09", "07");
-    for (const directory of [allowed, forbidden, userData, rollouts]) fs.mkdirSync(directory, { recursive: true });
-    fs.writeFileSync(path.join(userData, "config.json"), JSON.stringify({ lastKnownAccountUuid: "44444444-4444-4444-8444-444444444444", windowSizeWasSignedIn: true }));
-    const idToken = `${Buffer.from("{}").toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "fixture-user" })).toString("base64url")}.fixture`;
-    fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "fixture-account", id_token: idToken } }));
-    const callerId = "22222222-2222-4222-8222-222222222222";
-    const turnId = "33333333-3333-4333-8333-333333333333";
-    const meta = { "x-codex-turn-metadata": { thread_id: callerId, turn_id: turnId, thread_source: "user", auto_review_enabled: false, node_repl_auto_review_required: false } };
-    const setSender = (cwd) => fs.writeFileSync(path.join(rollouts, `rollout-fixture-${callerId}.jsonl`), [
-      { type: "session_meta", payload: { id: callerId, originator: "Codex Desktop", source: "vscode", cwd } },
-      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
-      { type: "turn_context", payload: { turn_id: turnId, cwd, approval_policy: "never", approvals_reviewer: "user", permission_profile: { type: "disabled" }, sandbox_policy: { type: "danger-full-access" } } },
-    ].map(JSON.stringify).join("\n") + "\n");
-    setSender(allowed);
-    const client = new Client({ name: "creation-root-test", version: "1" });
-    const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: {
-      PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", HOME: home, USERPROFILE: home,
-      APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"),
-      CODEX_HOME: codexHome, CLAUDE_DESKTOP_USER_DATA: userData, CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home),
-      CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_ALLOWED_ROOTS: allowed, CODEX_BRIDGE_DESKTOP_TASKS: "1",
-      CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0",
-    }, stderr: "ignore" });
-    try {
-      await client.connect(transport);
-      const create = (cwd) => client.callTool({ name: "start_claude_session", arguments: { requestId: crypto.randomUUID(), cwd, prompt: "Must never open the composer" }, _meta: meta });
-      const destination = await create(forbidden);
-      assert.equal(destination.isError, true);
-      assert.match(destination.content[0].text, /Claude creation working directory is outside CODEX_BRIDGE_ALLOWED_ROOTS/);
-      setSender(forbidden);
-      const sender = await create(allowed);
-      assert.equal(sender.isError, true);
-      assert.match(sender.content[0].text, /Codex sender working directory is outside CODEX_BRIDGE_ALLOWED_ROOTS/);
-      setSender(allowed);
-      for (const name of ["read_claude_creation", "abandon_claude_creation"]) {
-        const unbound = await client.callTool({ name, arguments: { requestId: crypto.randomUUID() }, _meta: meta });
-        assert.equal(unbound.isError, true);
-        assert.match(unbound.content[0].text, /no original sender and recipient root binding/);
-      }
-    } finally {
-      await client.close();
-    }
+const REMOVED_CREATION_TOOLS = ["start_claude_session", "read_claude_creation", "abandon_claude_creation"];
+const REMOVED_SEND_INPUTS = ["autoSubmit", "trustProject"];
+const START_UNAVAILABLE_CODE = "CLAUDE_DESKTOP_START_UNAVAILABLE";
+const TARGET_NEW_SPELLINGS = ["new", "New", "NEW", " new", "new "];
+const REMOVED_COMPOSER_FILES = ["src/claude-composer-submit.mjs", "src/claude-composer-submit.ps1", "src/claude-session-creation.mjs"];
+
+function filesUnder(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const entryPath = path.join(directory, entry.name);
+    return entry.isDirectory() ? filesUnder(entryPath) : [entryPath];
   });
+}
+
+function assertTargetNewRefused(result) {
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.preflight.code, START_UNAVAILABLE_CODE);
+  assert.equal(result.structuredContent.preflight.sent, false);
+  assert.equal(result.structuredContent.diagnostic.code, START_UNAVAILABLE_CODE);
+  assert.equal(result.structuredContent.diagnostic.sent, false);
+  assert.equal(result.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.match(result.content[0].text, /cannot create a session/);
+}
+
+function refusedTargetNewArguments(cwd, target = "new") {
+  return { target, prepareProject: false, message: "Must never reach a composer", expectedCwd: cwd, requestId: crypto.randomUUID(), autoSubmit: true, trustProject: true };
+}
+
+function claudeBridgeEnv(home, desktopTasks) {
+  return {
+    PATH: process.env.PATH ?? "", SystemRoot: process.env.SystemRoot ?? "", HOME: home, USERPROFILE: home,
+    APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), XDG_CONFIG_HOME: path.join(home, ".config"),
+    CODEX_HOME: path.join(home, ".codex"), CODEX_NATIVE_RELAY_SOCKET: unavailableRelaySocket(home), CODEX_APP_SERVER_URL: "ws://127.0.0.1:9",
+    CODEX_BRIDGE_DESKTOP_TASKS: desktopTasks, CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", DO_NOT_TRACK: "1", CODEX_BRIDGE_TELEMETRY: "0",
+  };
+}
+
+describe("Claude Desktop first contact", () => {
+  it("exposes scoped creation only on send and keeps old composer tools removed", async () => {
+    const { tools, instructions } = await inspectServer("claude-bridge.mjs");
+    for (const name of REMOVED_CREATION_TOOLS) {
+      assert.equal(tools.some((tool) => tool.name === name), false, name);
+      assert.doesNotMatch(instructions, new RegExp(name));
+    }
+    const send = tools.find((tool) => tool.name === "send_to_claude_session");
+    for (const input of REMOVED_SEND_INPUTS) assert.equal(send.inputSchema.properties[input], undefined, input);
+    assert.match(send.description, /target new/);
+    assert.equal(send.inputSchema.properties.prepareProject.type, "boolean");
+    assert.equal(send.inputSchema.properties.requestId.type, "string");
+    assert.match(instructions, /submit only a random handshake/);
+    const platform = await import("../src/platform.mjs");
+    assert.equal(platform.openClaudeCodeComposer, undefined);
+    assert.doesNotMatch(fs.readFileSync(path.join(root, "src", "claude-bridge.mjs"), "utf8"), /claude:\/\/|execFile|node:child_process/);
+    for (const file of REMOVED_COMPOSER_FILES) assert.equal(fs.existsSync(path.join(root, file)), false, file);
+    const composerLinks = [...filesUnder(path.join(root, "src")), ...filesUnder(path.join(root, "scripts"))]
+      .filter((file) => fs.readFileSync(file, "latin1").includes("claude://"))
+      .map((file) => path.relative(root, file));
+    assert.deepEqual(composerLinks.sort(), ["claude-desktop-handshake.ps1", "claude-desktop-open.mjs"].map(file => path.join("src", file)).sort());
+  });
+
+  for (const desktopTasks of ["0", "1"]) {
+    it(`refuses target new without opening anything or matching a session named new (Desktop tasks ${desktopTasks})`, async () => {
+      const home = fs.mkdtempSync(path.join(sandboxHome, "target-new-"));
+      const registryDir = path.join(home, ".claude", "sessions");
+      fs.mkdirSync(registryDir, { recursive: true });
+      const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\cc-msg-${crypto.randomBytes(16).toString("hex")}` : path.join(home, "named-new.sock");
+      fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, name: "new", sessionId: "named-new", cwd: home, messagingSocketPath: socketPath, kind: "interactive", entrypoint: "claude-desktop", status: "idle" }));
+      fs.writeFileSync(path.join(registryDir, path.basename(peerKeyPath(process.pid, socketPath))), JSON.stringify({ peerToken: crypto.randomBytes(16).toString("hex") }));
+      let connections = 0;
+      const peer = net.createServer((socket) => { connections += 1; socket.destroy(); });
+      await new Promise((resolve) => peer.listen(socketPath, resolve));
+      const client = new Client({ name: "target-new-test", version: "1" });
+      const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, "src", "claude-bridge.mjs")], env: claudeBridgeEnv(home, desktopTasks), stderr: "ignore" });
+      try {
+        await client.connect(transport);
+        for (const target of TARGET_NEW_SPELLINGS) assertTargetNewRefused(await client.callTool({ name: "send_to_claude_session", arguments: refusedTargetNewArguments(home, target) }));
+        assert.equal(connections, 0);
+        for (const name of REMOVED_CREATION_TOOLS) {
+          const removed = await client.callTool({ name, arguments: { requestId: crypto.randomUUID(), cwd: home, prompt: "Must never open" } }).catch((error) => ({ isError: true, content: [{ text: error.message }] }));
+          assert.equal(removed.isError, true, name);
+          assert.match(removed.content[0].text, /not found/i, name);
+        }
+        const creationId = crypto.randomBytes(32).toString("hex");
+        const receipt = await client.callTool({ name: "read_claude_delivery", arguments: { msgId: creationId } });
+        assert.equal(receipt.isError, true);
+        assert.equal(receipt.structuredContent.diagnostic.code, "CLAUDE_RECEIPT_UNAVAILABLE");
+      } finally {
+        await client.close();
+        await new Promise((resolve) => peer.close(resolve));
+      }
+    });
+  }
+
+  function startReloadWorker(home, staged) {
+    const child = fork(path.join(root, "src", "claude-bridge.mjs"), [], {
+      env: { ...claudeBridgeEnv(home, "1"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_BRIDGE_WORKER: "1", ...(staged ? { CODEX_BRIDGE_STAGED: "1" } : {}) },
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+    });
+    let controlId = 0;
+    let rpcId = 0;
+    let output = "";
+    const waiting = new Map();
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      for (let end = output.indexOf("\n"); end >= 0; end = output.indexOf("\n")) {
+        const message = JSON.parse(output.slice(0, end));
+        output = output.slice(end + 1);
+        waiting.get(message.id)?.(message);
+      }
+    });
+    return {
+      child,
+      ready: new Promise((resolve, reject) => {
+        let stderr = "";
+        child.stderr.on("data", (chunk) => { stderr += chunk; if (/ready on/.test(stderr)) resolve(); });
+        child.once("exit", () => reject(new Error(`The reload worker exited early: ${stderr}`)));
+      }),
+      control: (action, data) => new Promise((resolve, reject) => {
+        const id = ++controlId;
+        const listener = (message) => {
+          if (message?.type !== "bridge:control-result" || message.id !== id) return;
+          child.off("message", listener);
+          if (message.error) reject(new Error(message.error));
+          else resolve(message.result);
+        };
+        child.on("message", listener);
+        child.send({ type: "bridge:control", id, action, data });
+      }),
+      rpc: (method, params) => new Promise((resolve) => {
+        const id = ++rpcId;
+        waiting.set(id, (message) => resolve(message.result));
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      }),
+      notify: (method) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method })}\n`),
+      stop: () => new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once("exit", resolve);
+        child.kill("SIGKILL");
+      }),
+    };
+  }
+
+  const pendingCreationId = crypto.randomBytes(32).toString("hex");
+  const legacyCreationStates = {
+    "a pending 1.x request": {
+      creations: { requests: [{ requestId: pendingCreationId, status: "awaiting_user", cwd: "/must-not-reopen", prompt: "Must never resume", submissionAttempted: false }] },
+      creationRootBindings: [[pendingCreationId, { sender: { path: "/must-not-reopen" }, recipient: { path: "/must-not-reopen" } }]],
+    },
+    "values 1.x would have rejected": { creations: "invalid", creationRootBindings: 7 },
+  };
+  for (const [label, legacyState] of Object.entries(legacyCreationStates)) {
+    it(`ignores ${label} in reload state from a running bridge`, async (t) => {
+      const home = fs.mkdtempSync(path.join(sandboxHome, "reload-creation-"));
+      const previous = startReloadWorker(home, false);
+      const next = startReloadWorker(home, true);
+      t.after(() => Promise.all([previous.stop(), next.stop()]));
+      await Promise.all([previous.ready, next.ready]);
+      const { state } = await previous.control("quiesce");
+      assert.equal(state.payload.creations, undefined);
+      assert.equal(state.payload.creationRootBindings, undefined);
+      await previous.stop();
+      assert.deepEqual(await next.control("restore", { ...state, payload: { ...state.payload, ...legacyState } }), { restored: true, schema: 1 });
+      assert.deepEqual(await next.control("activate"), { active: true, schema: 1 });
+      await next.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "reload-creation-test", version: "1" } });
+      next.notify("notifications/initialized");
+      const { tools } = await next.rpc("tools/list", {});
+      for (const name of REMOVED_CREATION_TOOLS) assert.equal(tools.some((tool) => tool.name === name), false, name);
+      const receipt = await next.rpc("tools/call", { name: "read_claude_delivery", arguments: { msgId: pendingCreationId } });
+      assert.equal(receipt.structuredContent.diagnostic.code, "CLAUDE_RECEIPT_UNAVAILABLE");
+      assertTargetNewRefused(await next.rpc("tools/call", { name: "send_to_claude_session", arguments: refusedTargetNewArguments(home) }));
+      const { state: exported } = await next.control("quiesce");
+      assert.equal(exported.payload.creations, undefined);
+      assert.equal(exported.payload.creationRootBindings, undefined);
+    });
+  }
 });
 
 describe("Claude Desktop destination enforcement", () => {
@@ -645,7 +836,8 @@ describe("Loaded MCP runtime freshness", () => {
   for (const entry of ["claude-bridge.mjs", "index.mjs"]) {
     it(`blocks sends from ${entry} after a source update until reconnect`, async () => {
       const directory = fs.mkdtempSync(path.join(sandboxHome, "runtime-"));
-      fs.cpSync(path.join(root, "src"), path.join(directory, "src"), { recursive: true });
+      // Avoid the Windows cpSync native crash on Unicode paths in Node 24.13.0.
+      await fs.promises.cp(path.join(root, "src"), path.join(directory, "src"), { recursive: true });
       fs.copyFileSync(path.join(root, "package.json"), path.join(directory, "package.json"));
       fs.symlinkSync(path.join(root, "node_modules"), path.join(directory, "node_modules"), process.platform === "win32" ? "junction" : "dir");
       const client = new Client({ name: "runtime-test", version: "1" });
@@ -723,6 +915,30 @@ describe("codex-bridge tool contract", async () => {
     assert.deepEqual(tools.map((t) => t.name).sort(), [...CODEX_TOOLS].sort());
   });
 
+  it("refuses explicit creation identities in legacy mode before contacting an app-server", async () => {
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(root, "src", "index.mjs")],
+      env: {
+        PATH: process.env.PATH ?? "", HOME: sandboxHome, USERPROFILE: sandboxHome,
+        CODEX_HOME: path.join(sandboxHome, ".codex"), CODEX_BRIDGE_DESKTOP_TASKS: "0",
+        CODEX_APP_SERVER_URL: "ws://127.0.0.1:9", CODEX_BRIDGE_AUTOSTART: "0",
+      },
+      stderr: "ignore",
+    });
+    const client = new Client({ name: "creation-identity-contract", version: "1" });
+    try {
+      await client.connect(transport);
+      for (const name of ["delegate_to_codex", "start_codex_thread"]) {
+        const result = await client.callTool({ name, arguments: { cwd: sandboxHome, prompt: "Must not dispatch", requestId: crypto.randomUUID() } });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /requestId requires Desktop native delivery.*No task was created/);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   for (const name of CODEX_TOOLS) {
     it(`${name} is annotated and described`, () => {
       const tool = tools.find((t) => t.name === name);
@@ -733,7 +949,7 @@ describe("codex-bridge tool contract", async () => {
 
   it("marks the tools that only read as read-only", () => {
     const readOnly = tools.filter((t) => t.annotations.readOnlyHint).map((t) => t.name);
-    assert.deepEqual(readOnly.sort(), ["codex_bridge_status", "list_codex_threads", "read_codex_thread"]);
+    assert.deepEqual(readOnly.sort(), ["codex_bridge_status", "inspect_bridge_project", "list_codex_threads", "list_workers", "read_codex_thread", "read_fleet_session_delivery", "read_worker_delivery", "wait_codex_reply", "worker_status"]);
   });
 
   it("marks the tools that can destroy work as destructive", () => {
@@ -741,7 +957,10 @@ describe("codex-bridge tool contract", async () => {
     assert.deepEqual(destructive.sort(), [
       "delegate_to_codex",
       "interrupt_codex_turn",
+      "prepare_bridge_project",
       "send_to_codex_thread",
+      "send_to_fleet_session",
+      "send_to_worker",
       "start_codex_thread",
       "stop_codex_app_server",
     ]);
@@ -776,7 +995,7 @@ describe("claude-bridge tool contract", async () => {
 
   it("marks the tools that only read as read-only", () => {
     const readOnly = tools.filter((t) => t.annotations.readOnlyHint).map((t) => t.name);
-    assert.deepEqual(readOnly.sort(), ["list_claude_sessions", "read_claude_creation", "read_claude_delivery", "read_claude_transcript"]);
+    assert.deepEqual(readOnly.sort(), ["inspect_bridge_project", "list_claude_sessions", "list_workers", "read_claude_delivery", "read_claude_transcript", "read_fleet_session_delivery", "read_worker_delivery", "worker_status"]);
   });
 });
 
@@ -789,9 +1008,45 @@ describe("agent prompt guidance", async () => {
   const codex = await inspectServer("index.mjs");
   const claude = await inspectServer("claude-bridge.mjs");
 
+  it("routes authorized independent work to new conversations and unfinished work to its original task", () => {
+    assert.match(codex.instructions, /standing authorization/);
+    assert.match(codex.instructions, /fresh requestId for each independent task/);
+    assert.match(codex.instructions, /In legacy app-server mode, use delegate_to_codex with the initial prompt and omit requestId/);
+    assert.match(codex.instructions, /original threadId with send_to_codex_thread/);
+    assert.match(codex.instructions, /completed turn alone does not mean the task is finished/);
+    assert.doesNotMatch(codex.instructions, /Prefer an existing task/);
+    for (const name of ["delegate_to_codex", "start_codex_thread"]) {
+      const tool = codex.tools.find((entry) => entry.name === name);
+      assert.equal(tool.inputSchema.properties.requestId.format, "uuid");
+      assert.match(tool.inputSchema.properties.requestId.description, /retries/);
+      assert.match(tool.description, /standing instructions/);
+    }
+    assert.match(codex.tools.find((entry) => entry.name === "send_to_codex_thread").description, /same unfinished task/);
+  });
+
   it("puts the prompt shape in both servers' instructions", () => {
     assert.ok(codex.instructions.includes(AGENT_PROMPT_GUIDANCE), "codex-bridge instructions omit the prompt shape");
     assert.ok(claude.instructions.includes(AGENT_PROMPT_GUIDANCE), "claude-bridge instructions omit the prompt shape");
+  });
+
+  it("routes existing Claude conversations through discovered peer identities without Computer Use fallback", () => {
+    const send = claude.tools.find((entry) => entry.name === "send_to_claude_session");
+    const list = claude.tools.find((entry) => entry.name === "list_claude_sessions");
+    for (const text of [claude.instructions, send.description]) {
+      assert.match(text, /already-open Claude Code conversation.*list_claude_sessions.*expectedCwd.*sessionId.*taskId.*send_to_claude_session.*expectedTaskId/);
+      assert.match(text, /read_claude_transcript.*no visual UI verification is required/);
+    }
+    for (const text of [claude.instructions, send.description, list.description]) {
+      assert.match(text, /Do not use Computer Use.*clipboard paste.*clicks and typing/);
+      assert.match(text, /report the exact unavailable tool or blocked reason/);
+      assert.match(text, /never fall back to submitting the prompt through the UI/);
+    }
+    assert.match(claude.instructions, /already-live session is sent directly without opening a composer/);
+    assert.match(claude.instructions, /target auto.*without opening an app or chat/);
+    assert.match(claude.instructions, /CLAUDE_SESSION_NOT_READY.*sent false/);
+    assert.match(claude.instructions, /Never open an app or an old, new, empty or failed chat to load a relay/);
+    assert.match(send.inputSchema.properties.expectedTaskId.description, /list_claude_sessions.*returned title and cwd.*No UI interaction is required/);
+    assert.doesNotMatch(send.inputSchema.properties.expectedTaskId.description, /verify its title in the app/);
   });
 
   it("names every section on every field that carries a prompt", () => {
@@ -800,7 +1055,6 @@ describe("agent prompt guidance", async () => {
       [codex, "send_to_codex_thread", "prompt"],
       [codex, "start_codex_thread", "prompt"],
       [claude, "send_to_claude_session", "message"],
-      [claude, "start_claude_session", "prompt"],
     ];
     for (const [server, name, field] of fields) {
       const description = server.tools.find((t) => t.name === name)?.inputSchema.properties[field]?.description ?? "";

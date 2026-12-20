@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createProjectScope } from "./project-policy.mjs";
 
 const enabled = (env) => env.CODEX_BRIDGE_HARDENED === "1";
 
@@ -39,6 +40,10 @@ function assertStrictProfile(env) {
 
 /** The deployment profile deliberately has no permissive default. */
 export function createHardenedRootPolicy(env = process.env) {
+  if (env.CODEX_BRIDGE_PROJECT_POLICY) {
+    if (enabled(env)) throw new Error("CODEX_BRIDGE_PROJECT_POLICY cannot replace a CODEX_BRIDGE_HARDENED profile; keep its explicit pinned roots");
+    return createProjectScope(env.CODEX_BRIDGE_PROJECT_POLICY, { env });
+  }
   if (!enabled(env)) return {
     enabled: false,
     assert: (candidate) => candidate,
@@ -93,3 +98,9 @@ export function createHardenedRootPolicy(env = process.env) {
 }
 
 export function hardenedBridgeEnabled(env = process.env) { return enabled(env); }
+
+export function rootPolicyAccessScope(policy, cwd) {
+  if (policy.mode === "project-policy") return { mode: "project-policy", authorized: policy.allows(cwd) };
+  if (policy.enabled) return { mode: "pinned-roots", authorized: policy.allows(cwd) };
+  return null;
+}

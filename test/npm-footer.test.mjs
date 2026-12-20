@@ -27,10 +27,10 @@ for (const arg of args) {
 if (!dry && process.env.BRIDGE_AFTER) {
   fs.writeFileSync(process.env.BRIDGE_MANIFEST, process.env.BRIDGE_CORRUPT ? "broken" : JSON.stringify({name: "${packageName}", version: process.env.BRIDGE_AFTER}));
 }
-console.log("npm finished");
+console.log(process.env.BRIDGE_NATIVE_STDOUT || "npm finished");
 `;
 
-function run(shell, { before, beforeMetadata, after = "1.2.3", args = ["install", "-g", `${packageName}@latest`], env = {}, strict = false } = {}) {
+function run(shell, { before, beforeMetadata, after = "1.2.3", args = ["install", "-g", `${packageName}@latest`], env = {}, strict = false, snapshot = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bridge footer "));
   try {
     const bin = path.join(directory, "bin");
@@ -44,7 +44,8 @@ function run(shell, { before, beforeMetadata, after = "1.2.3", args = ["install"
     if (beforeMetadata !== undefined) fs.writeFileSync(manifest, beforeMetadata);
     else if (before) fs.writeFileSync(manifest, JSON.stringify({ name: packageName, version: before }));
     const options = shell === "bash" ? ["--noprofile", "--norc"] : ["-f"];
-    const command = `${strict ? "set -eu; set -o pipefail; " : ""}source "$1"; shift; npm "$@"`;
+    const load = snapshot ? 'eval "$(source "$1"; typeset -f npm)"' : 'source "$1"';
+    const command = `${strict ? "set -eu; set -o pipefail; " : ""}${load}; shift; npm "$@"`;
     const result = spawnSync(shell, [...options, "-c", command, "footer-test", wrapper, ...args], {
       encoding: "utf8", timeout: 10000,
       env: { PATH: `${bin}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}`, BRIDGE_ROOT: root, BRIDGE_MANIFEST: manifest, BRIDGE_CALLS: callsFile, BRIDGE_AFTER: after, ...env },
@@ -74,9 +75,14 @@ for (const shell of ["bash", "zsh"]) {
       const result = run(shell, { before: "1.2.2" });
       assert.match(result.stdout, /Successfully updated: .* v1\.2\.2 -> v1\.2\.3\n$/);
     });
+    it("reports an upgrade when only the npm function survives a shell snapshot", () => {
+      const result = run(shell, { before: "1.2.2", snapshot: true });
+      assert.match(result.stdout, /Successfully updated: .* v1\.2\.2 -> v1\.2\.3\n$/);
+      assert.equal(result.stderr, "");
+    });
     it("reports an unchanged version on repeated installation", () => {
       const result = run(shell, { before: "1.2.3" });
-      assert.match(result.stdout, /Already up to date: .* v1\.2\.3\n$/);
+      assert.match(result.stdout, /Installation completed: .* v1\.2\.3 \(version unchanged\)\n$/);
       assert.equal(result.calls.filter((args) => args[0] === "install").length, 1);
     });
     it("preserves npm failure output and the exact exit code", () => {
@@ -88,8 +94,18 @@ for (const shell of ["bash", "zsh"]) {
     it("reports unchanged versions with nounset, errexit, and pipefail enabled", () => {
       const result = run(shell, { before: "1.2.3", strict: true });
       assert.equal(result.status, 0);
-      assert.equal(result.stdout, `npm finished\nAlready up to date: ${packageName} v1.2.3\n`);
+      assert.equal(result.stdout, `npm finished\nInstallation completed: ${packageName} v1.2.3 (version unchanged)\n`);
       assert.equal(result.stderr, "");
+    });
+    it("reports completion when npm replaces packages without changing the pinned version", () => {
+      const result = run(shell, {
+        before: "1.2.3",
+        args: ["install", "-g", `${packageName}@1.2.3`],
+        env: { BRIDGE_NATIVE_STDOUT: "changed 95 packages in 4s" },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `changed 95 packages in 4s\nInstallation completed: ${packageName} v1.2.3 (version unchanged)\n`);
+      assert.doesNotMatch(result.stdout, /Already up to date|Successfully updated/);
     });
     it("preserves npm's failure status with strict shell options enabled", () => {
       const result = run(shell, { strict: true, env: { BRIDGE_FAILURE: "1" } });

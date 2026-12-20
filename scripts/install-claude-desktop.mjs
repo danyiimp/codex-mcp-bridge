@@ -2,18 +2,29 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 
-import { IS_WINDOWS, PLATFORM_LABEL, claudeDesktopConfigPath, resolveCodexBin } from "../src/platform.mjs";
+import { IS_WINDOWS, PLATFORM_LABEL, claudeDesktopConfigPath, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
+import { enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
+import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const cfgPath = process.env.CLAUDE_DESKTOP_CONFIG ?? claudeDesktopConfigPath();
+const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? claudeDesktopConfigPath());
+const entryOption = process.argv.indexOf("--entry-name");
+const requestedEntryName = entryOption < 0 ? undefined : process.argv[entryOption + 1];
+if (entryOption >= 0 && !["codex-bridge", "codex-bridge-desktop"].includes(requestedEntryName)) throw new Error("--entry-name must be codex-bridge or codex-bridge-desktop");
+const quiet = process.argv.includes("--quiet");
+const setup = process.argv.includes("--setup");
+const log = (...values) => { if (!quiet) console.log(...values); };
 const reset = process.argv.includes("--reset");
 const forceDesktopTasks = process.argv.includes("--desktop-tasks");
+const fullAccess = process.argv.includes("--full-access") || !setup && requestedEntryName === undefined && fullAccessEnabled();
 
 /**
  * This bridge is intentionally the local hand-off point between Claude and
@@ -25,7 +36,7 @@ const forceDesktopTasks = process.argv.includes("--desktop-tasks");
  */
 const defaultRoots = "*";
 
-const nodeBin = process.env.NODE_EXE ?? process.execPath;
+const nodeBin = process.env.NODE_EXE ?? stableNodeBin();
 const codexBin = resolveCodexBin(process.env.CODEX_EXE);
 
 if (!fs.existsSync(nodeBin)) throw new Error(`node executable not found: ${nodeBin}`);
@@ -37,7 +48,40 @@ if (!path.isAbsolute(codexBin) || !fs.existsSync(codexBin)) {
 
 fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
 
-const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {};
+function readConfig() {
+  let descriptor;
+  try {
+    const before = fs.lstatSync(cfgPath, { bigint: true });
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 4n * 1024n * 1024n) throw new Error("Unsafe Desktop configuration file");
+    descriptor = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    const fields = ["dev", "ino", "size", "mtimeNs", "ctimeNs"];
+    const matches = (left, right) => fields.every(field => left[field] === right[field]);
+    if (!opened.isFile() || opened.nlink !== 1n || !matches(before, opened)) throw new Error("Desktop configuration changed during access");
+    const data = Buffer.alloc(Number(opened.size));
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(descriptor, data, offset, data.length - offset, offset);
+      if (!count) throw new Error("Desktop configuration changed during access");
+      offset += count;
+    }
+    const after = fs.fstatSync(descriptor, { bigint: true });
+    const current = fs.lstatSync(cfgPath, { bigint: true });
+    if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(opened, after) || !matches(after, current)) throw new Error("Desktop configuration changed during access");
+    return { data, version: fields.map(field => current[field]) };
+  } catch (error) {
+    if (error.code === "ENOENT" && descriptor === undefined) return null;
+    throw error;
+  } finally {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  }
+}
+
+const original = readConfig();
+const cfg = original ? JSON.parse(original.data.toString("utf8")) : {};
+if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Desktop configuration must be a JSON object");
+if (cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers))) throw new Error("Desktop mcpServers must be a JSON object");
+if (setup && cfg.preferences !== undefined && (!cfg.preferences || typeof cfg.preferences !== "object" || Array.isArray(cfg.preferences))) throw new Error("Desktop preferences must be a JSON object");
 cfg.mcpServers = cfg.mcpServers ?? {};
 
 /**
@@ -53,19 +97,48 @@ cfg.mcpServers = cfg.mcpServers ?? {};
  * already says, then the default. `--reset` drops the middle one for the rare
  * case of wanting the defaults back.
  */
-const previousEntry = (reset ? {} : cfg.mcpServers["codex-bridge"]) ?? {};
+const KNOWN_ENTRY_NAMES = new Set(["codex-bridge", "codex-bridge-desktop"]);
+const sourceDirectories = new Set([path.join(root, "src"), path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src")]);
+const runsThisBridge = (entry) => {
+  const script = entry?.args?.[0];
+  if (typeof script !== "string" || !sourceDirectories.has(path.dirname(path.resolve(script)))) return false;
+  const name = path.basename(script);
+  return name === "index.mjs" || name === "mcp-supervisor.mjs" && entry.args[1] === "index.mjs";
+};
+const bridgeEntries = Object.keys(cfg.mcpServers).filter((name) => KNOWN_ENTRY_NAMES.has(name) || runsThisBridge(cfg.mcpServers[name]));
+if (bridgeEntries.length > 1 || requestedEntryName && bridgeEntries.some((name) => name !== requestedEntryName)) {
+  throw new Error(`Claude Desktop already has several bridge entries (${bridgeEntries.join(", ")}); remove all but one and re-run. No configuration was changed.`);
+}
+const entryName = requestedEntryName ?? bridgeEntries[0] ?? "codex-bridge";
+if ((requestedEntryName || setup) && cfg.mcpServers[entryName] !== undefined) {
+  const existing = cfg.mcpServers[entryName];
+  const script = existing?.args?.[0];
+  const ownedSource = isBridgeSource(script, sourceDirectories, ["index.mjs"]);
+  const supervised = existing?.args?.length === 2 && path.basename(script ?? "") === "mcp-supervisor.mjs" && existing.args[1] === "index.mjs";
+  const direct = existing?.args?.length === 1 && ["index.mjs", "codex-bridge-launcher.mjs"].includes(path.basename(script ?? ""));
+  if (!existing || typeof existing !== "object" || Array.isArray(existing) || !ownedSource || !(supervised || direct) || !isNodeLauncher(existing.command)
+      || existing.type !== undefined && existing.type !== "stdio" || ["url", "httpUrl", "serverUrl"].some((key) => existing[key] !== undefined)) {
+    throw bridgeEntrypointConflict(`Desktop ${entryName}`, nodeBin, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
+  }
+  if (existing.env !== undefined && (!existing.env || typeof existing.env !== "object" || Array.isArray(existing.env)
+      || Object.values(existing.env).some((value) => typeof value !== "string"))) throw new Error(`Desktop ${entryName} environment must contain string values`);
+}
+if (fullAccess) enableCodexFullAccess();
+
+const previousEntry = (reset ? {} : cfg.mcpServers[entryName]) ?? {};
 const previousEnv = previousEntry.env ?? {};
 const settled = (name, fallback) => process.env[name] ?? previousEnv[name] ?? fallback;
-const desktopMode = forceDesktopTasks ? "1" : settled("CODEX_BRIDGE_DESKTOP_TASKS");
+const desktopMode = forceDesktopTasks ? "1" : settled("CODEX_BRIDGE_DESKTOP_TASKS", requestedEntryName === "codex-bridge-desktop" ? "0" : undefined);
 const desktopEnabled = desktopMode === undefined ? desktopTasksConfigured() : desktopMode === "1";
 
 const kept = Object.keys(previousEnv).filter(
   (name) => process.env[name] === undefined && name !== "CODEX_BIN" &&
+    !(setup && name === "CODEX_BRIDGE_OPEN_IN_APP") &&
     !(forceDesktopTasks && name === "CODEX_BRIDGE_DESKTOP_TASKS") &&
     !(desktopEnabled && name === "CODEX_BRIDGE_AUTOSTART"),
 );
 
-cfg.mcpServers["codex-bridge"] = {
+cfg.mcpServers[entryName] = {
   ...previousEntry,
   command: nodeBin,
   args: [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"],
@@ -85,7 +158,8 @@ cfg.mcpServers["codex-bridge"] = {
     CODEX_BRIDGE_ALLOWED_ROOTS: settled("CODEX_BRIDGE_ALLOWED_ROOTS", defaultRoots),
     CODEX_BRIDGE_APPROVAL: settled("CODEX_BRIDGE_APPROVAL", "deny"),
     CODEX_BRIDGE_AUTO_APPROVE_ACK: settled("CODEX_BRIDGE_AUTO_APPROVE_ACK", "0"),
-    CODEX_BRIDGE_APPROVAL_POLICY: settled("CODEX_BRIDGE_APPROVAL_POLICY", "on-request"),
+    CODEX_BRIDGE_APPROVAL_POLICY: fullAccess ? "never" : settled("CODEX_BRIDGE_APPROVAL_POLICY", "on-request"),
+    CODEX_BRIDGE_ENFORCE_FULL_ACCESS: fullAccess ? "1" : settled("CODEX_BRIDGE_ENFORCE_FULL_ACCESS", "0"),
     /**
      * Written out even at its default so it is visible in the file. Left
      * implicit, the one setting that decides whether the bridge can reach a
@@ -94,8 +168,8 @@ cfg.mcpServers["codex-bridge"] = {
      * points nowhere near it.
      */
     CODEX_BRIDGE_THREAD_POLICY: settled("CODEX_BRIDGE_THREAD_POLICY", "roots"),
-    CODEX_BRIDGE_SANDBOX: settled("CODEX_BRIDGE_SANDBOX", "workspace-write"),
-    CODEX_BRIDGE_OPEN_IN_APP: settled("CODEX_BRIDGE_OPEN_IN_APP", IS_WINDOWS ? "1" : "0"),
+    CODEX_BRIDGE_SANDBOX: fullAccess ? "danger-full-access" : settled("CODEX_BRIDGE_SANDBOX", "workspace-write"),
+    CODEX_BRIDGE_OPEN_IN_APP: setup ? "0" : settled("CODEX_BRIDGE_OPEN_IN_APP", "0"),
     CODEX_BRIDGE_RELEASE_AFTER_TURN: settled("CODEX_BRIDGE_RELEASE_AFTER_TURN", IS_WINDOWS ? "1" : "0"),
     ...(desktopMode !== undefined ? { CODEX_BRIDGE_DESKTOP_TASKS: desktopMode } : {}),
     CODEX_BRIDGE_AUTOSTART: desktopEnabled ? "0" : settled("CODEX_BRIDGE_AUTOSTART", "1"),
@@ -112,38 +186,63 @@ cfg.mcpServers["codex-bridge"] = {
       : {}),
   },
 };
+if (setup) cfg.preferences = { ...cfg.preferences, menuBarEnabled: true };
 
-createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers["codex-bridge"].env }) });
+createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers[entryName].env }) });
 
-if (fs.existsSync(cfgPath)) {
-  const backup = `${cfgPath}.bak-${new Date().toISOString().slice(0, 10)}-codexbridge`;
-  if (!fs.existsSync(backup)) fs.copyFileSync(cfgPath, backup);
+const changed = original === null || JSON.stringify(JSON.parse(original.data.toString("utf8"))) !== JSON.stringify(cfg);
+function configSibling(suffix) {
+  const directory = path.resolve(path.dirname(cfgPath));
+  const file = path.resolve(directory, `${path.basename(cfgPath)}.${suffix}`);
+  const relative = path.relative(directory, file);
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`) || path.dirname(file) !== directory) throw new Error("Unsafe Desktop configuration sibling path");
+  return file;
 }
-fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
 
-console.log(`platform: ${PLATFORM_LABEL}`);
-console.log(`updated ${cfgPath}`);
-console.log(JSON.stringify(cfg.mcpServers["codex-bridge"], null, 2));
-console.log(`Desktop tasks: ${desktopEnabled ? "enabled" : "disabled"} (${desktopMode === undefined ? "automatic relay configuration" : forceDesktopTasks ? "--desktop-tasks" : "explicit environment setting"}).`);
+if (changed) {
+  const backup = configSibling(`bak-${new Date().toISOString().slice(0, 10)}-codexbridge-${randomUUID()}`);
+  if (original) {
+    fs.writeFileSync(backup, original.data, { flag: "wx", mode: 0o600 });
+  }
+  const temporary = configSibling(`${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(cfg, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    const current = readConfig();
+    if (original === null ? current !== null : current === null || !original.data.equals(current.data) || original.version.some((value, index) => value !== current.version[index])) {
+      throw new Error("Desktop configuration changed during installation; retry after the other writer finishes");
+    }
+    fs.renameSync(temporary, cfgPath);
+  } finally {
+    try { fs.unlinkSync(temporary); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+}
+const saved = readConfig();
+if (saved === null || JSON.stringify(JSON.parse(saved.data.toString("utf8"))) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
+
+log(`platform: ${PLATFORM_LABEL}`);
+log(`${changed ? "updated" : "unchanged"} ${cfgPath} (entry ${entryName})`);
+log(JSON.stringify(cfg.mcpServers[entryName], null, 2));
+log(`Desktop tasks: ${desktopEnabled ? "enabled" : "disabled"} (${desktopMode === undefined ? "automatic relay configuration" : forceDesktopTasks ? "--desktop-tasks" : "explicit environment setting"}).`);
 
 if (reset) {
-  console.log("\n--reset: existing values were discarded in favour of the defaults.");
+  log("\n--reset: existing values were discarded in favour of the defaults.");
 } else if (kept.length) {
-  console.log(`\nkept from the existing entry: ${kept.join(", ")}`);
-  console.log("Pass the variable to override one, or --reset to drop them all.");
+  log(`\nkept from the existing entry: ${kept.join(", ")}`);
+  log("Pass the variable to override one, or --reset to drop them all.");
 }
 
-const writtenRoots = cfg.mcpServers["codex-bridge"].env.CODEX_BRIDGE_ALLOWED_ROOTS;
+const writtenRoots = cfg.mcpServers[entryName].env.CODEX_BRIDGE_ALLOWED_ROOTS;
 if (writtenRoots.split(path.delimiter).some((entry) => entry.split(path.sep).includes("node_modules"))) {
-  console.log(
+  log(
     "\nWARNING: CODEX_BRIDGE_ALLOWED_ROOTS points inside an install directory, which is not a workspace.\n" +
       "The bridge will start but refuse every thread. Re-run with the projects you actually work in:\n" +
       `  CODEX_BRIDGE_ALLOWED_ROOTS="${["<project-a>", "<project-b>"].join(path.delimiter)}" codex-mcp-bridge-install`,
   );
 }
 
-if (cfg.mcpServers["codex-bridge"].env.CODEX_BRIDGE_THREAD_POLICY === "owned") {
-  console.log(
+if (cfg.mcpServers[entryName].env.CODEX_BRIDGE_THREAD_POLICY === "owned") {
+  log(
     "\nNOTE: thread policy is `owned` - this bridge may only act on threads it created itself.\n" +
       "A thread you open in the Codex app or the VS Code extension will answer NOT AUTHORIZED,\n" +
       "because its id is assigned as it opens and cannot be allowlisted in advance. To let the\n" +
@@ -152,6 +251,21 @@ if (cfg.mcpServers["codex-bridge"].env.CODEX_BRIDGE_THREAD_POLICY === "owned") {
   );
 }
 
-console.log("\nReconnect codex-bridge once in the existing Claude task to load the supervisor. Subsequent compatible installed-source updates reload automatically when the worker is safely idle.");
-console.log("Verify codex_bridge_status from that task: autoReload must be enabled and runtime state must be current. A separate diagnostic process does not verify the app's loaded MCP process.");
-if (desktopEnabled) console.log("Verify Desktop tasks are enabled and the native relay is available. Configuration changes require MCP reconnect even when source auto-reload is enabled; keep the destination task open in Codex Desktop.");
+if (entryName === "codex-bridge") {
+  const codeConfig = path.join(process.env.CLAUDE_CONFIG_DIR || homeDir(), ".claude.json");
+  let codeEntry;
+  try { codeEntry = JSON.parse(readRegularConfigFile(codeConfig, { missing: true, maxBytes: 8 * 1024 * 1024 }) ?? "{}").mcpServers?.["codex-bridge"]; } catch {}
+  if (codeEntry) {
+    log(
+      `\nWARNING: ${codeConfig} also registers codex-bridge for Claude Code. A Desktop entry with the same name can\n` +
+        "shadow it inside Code sessions and hide the calling task. Rename this Desktop entry, for example to\n" +
+        "codex-bridge-desktop; later installer runs update the renamed entry in place.",
+    );
+  }
+}
+
+log(`\nConfiguration saved for ${entryName}. Running MCP processes were not restarted and may still hold earlier settings.`);
+log("An existing compatible supervisor reloads installed source when the worker is safely idle. codex_bridge_status reports the loaded process; a separate diagnostic process cannot verify it.");
+if (desktopEnabled) log("Native delivery requires a loaded Desktop-owned relay. This installer does not start apps or open conversations, and saved configuration does not prove live readiness.");
+if (quiet) console.log(JSON.stringify({ action: "install", entry: entryName, configured: true, liveVerified: false, changed, restartRequired: changed, desktopTasks: desktopEnabled,
+  ...(setup ? { backgroundPreference: { setting: "preferences.menuBarEnabled", status: "configured", liveVerified: false } } : {}) }));

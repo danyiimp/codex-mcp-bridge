@@ -1,9 +1,24 @@
-# codex-mcp-bridge
+<p align="center">
+  <img src="assets/agent-pets.svg" width="240" height="220" alt="Claude, Codex, and Antigravity connected by curved two-way arrows" />
+</p>
 
 [![CI](https://github.com/danyiimp/codex-mcp-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/danyiimp/codex-mcp-bridge/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Send prompts and replies between **Claude and Codex**, keeping each conversation in its own app. Supports Windows, macOS, and Linux; native Desktop integration supports Windows and macOS.
+<p align="center">
+  <a href="https://www.npmjs.com/package/@minhspark/codex-mcp-bridge"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-version.svg" height="20" alt="npm" /></a>
+  <a href="https://www.npmjs.com/package/@minhspark/codex-mcp-bridge"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads.svg" height="20" alt="npm downloads" /></a>
+  <a href="https://www.npmcharts.com/compare/%40minhspark%2Fcodex-mcp-bridge?minimal=true"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads-month.svg" height="20" alt="npm downloads / month" /></a>
+  <br />
+  <a href="https://github.com/buidangminh23/codex-mcp-bridge/network/dependents"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-used-by.svg" height="20" alt="Used by repositories (Libraries.io)" /></a>
+  <a href="https://skills.sh/buidangminh23/codex-mcp-bridge/codex-bridge"><img src="https://skills.sh/b/buidangminh23/codex-mcp-bridge?label=skills.sh" height="20" alt="skills.sh installs" /></a>
+  <a href="https://buidangminh23.github.io/codex-mcp-bridge/"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-github-views.svg" height="20" alt="GitHub views / source window" /></a>
+  <a href="LICENSE"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-license.svg" height="20" alt="license" /></a>
+</p>
+
+Connect **Claude, Codex, and Antigravity** through MCP. Send work between native Desktop conversations or use independent CLI background workers.
+
+Supports Windows, macOS, and Linux. Native Desktop integration supports Windows and macOS.
 
 Adds persistent session creation in both directions, project/model/effort and permission controls, and recovery tools for uncertain requests. A combined MCP server registers directly with Codex and Claude Code.
 
@@ -27,7 +42,7 @@ Starring the repository or downloading/installing a package does not subscribe y
 
 ## Installation
 
-### GitHub Packages
+### Package — npm
 
 The repository-linked copy is [@danyiimp/codex-mcp-bridge](https://github.com/danyiimp/codex-mcp-bridge/packages)
 on npm.pkg.github.com. The npmjs.com package `@minhspark/codex-mcp-bridge` belongs to the original project; install this package from GitHub using the command above when registry authentication is unavailable.
@@ -59,8 +74,7 @@ For Desktop mode, install [Codex Desktop](https://developers.openai.com/codex/ap
 Install Node and a native Codex executable with WinGet:
 
 ```powershell
-winget install --id OpenJS.NodeJS.LTS --exact
-winget install --id OpenAI.Codex --exact
+npx.cmd -y @minhspark/codex-mcp-bridge@latest
 ```
 
 Open a **new PowerShell window** so it receives the updated PATH, then run:
@@ -99,18 +113,40 @@ codex-mcp-bridge-install --desktop-tasks
 CODEX_BRIDGE_DESKTOP_TASKS=1 claude-mcp-bridge-install
 ```
 
-Add the same Node PATH line to `~/.zshrc` if this is your Node installation; use `~/.bashrc` for Bash. If Homebrew is not installed, the [Node.js installer](https://nodejs.org/en/download) is another option; skip the two Homebrew lines after installing it.
+Run the command directly in an interactive terminal. It installs the package, applies Claude/Codex/Antigravity settings, and verifies the background relay. Windows installs into `%APPDATA%\npm` without administrator rights. Existing permissions, project grants, custom settings, and disabled services are preserved.
 
-Keep the bootstrap enabled on a first relay install: it creates the executor required by native delivery. `--no-bootstrap` is for an already configured executor. On macOS, the relay installer selects the runtime bundled with Codex Desktop for native app authentication.
+For native handoffs on Windows and macOS, sign in to both Desktop apps. Send from your project in Codex Desktop or Claude Desktop's **Code tab**. The receiving conversation and folder can be created on the first send. Starting a Claude conversation on macOS requires Accessibility permission. The shared Claude chat connector uses a separate local app-server route.
 
-Continue with [Claude Code registration](#register-claude-code), then [verification](#verify-the-installation).
+Setup supplies a missing Codex CLI. Install and authenticate Claude Code and `agy` separately for their workers; CLI authentication is separate from Desktop sign-in.
 
-### Linux / WSL (Bash)
+[Windows setup](docs/new-windows-setup.md) · [macOS setup](docs/new-macos-setup.md) · [Project permissions](docs/project-onboarding.md)
 
-Use a Linux terminal with `curl`, `unzip`, and Bash available. This example uses [fnm](https://github.com/Schniz/fnm#installation) to install Node without system-wide npm permissions:
+### Independent background workers
 
-```bash
-curl -fsSL https://fnm.vercel.app/install | bash
+Codex ↔ Claude, Codex ↔ Antigravity, and Claude ↔ Antigravity workers communicate through a per-user service, even while Desktop apps are closed or unresponsive. Workers use separate CLI sessions and require an authenticated provider, a running service, and an authorized project.
+
+- MCP tools: `worker_status`, `list_workers`, `send_to_worker`, `read_worker_delivery`.
+- Terminal: `worker-relay status`, `worker-relay list`, `worker-relay send`, `worker-relay read`.
+- Authorize a selected project with `bridge-projects allow-project <absolute-project-path>`.
+
+On Windows, add `.cmd` to terminal commands. Provider quotas and tool permissions still apply. [Worker setup and authorization](docs/project-onboarding.md)
+
+### Manage work across computers
+
+Run `worker-relay dashboard` inside the local project to open the operator dashboard. Add an existing macOS/Linux remote Codex profile with `worker-relay dashboard --host mac`. Run the same command again to reopen the dashboard. From a source checkout use `node scripts/worker-relay.mjs dashboard`. The dashboard listens on loopback, and the coordinator keeps scheduling when its browser windows close.
+
+Create a job with one or more sequential steps. Auto prefers this computer when a worker is ready and the OS reports at least 2 GiB of memory available to the worker. Other eligible computers are ranked by available RAM. Adjust the memory floor beside the machine list while the dashboard is running. Set the startup floor with `--min-free-gib`. Pin a job to a machine, change its destination while queued, or cancel the remaining queued steps. An active step finishes on the machine that accepted it. Later steps receive earlier results and can move when the two working trees are clean at the same Git revision. Share any required artifacts separately. Interrupted deliveries keep their original receipt ID for recovery.
+
+Install this version of the bridge and set up the background relay on each worker. Each checkout needs an existing project grant and the same Git origin. Test the configured SSH alias using the operator's key and verified host key. For Windows SSH targets or multiple custom checkout mappings, use `worker-relay dashboard --config /path/to/fleet.json` with a local configuration:
+
+```json
+{
+  "version": 1,
+  "hosts": [
+    { "id": "laptop", "sshHost": "laptop", "platform": "darwin", "cwd": "/Users/<user>/project" },
+    { "id": "workstation", "sshHost": "workstation", "platform": "win32", "cwd": "D:\\Projects\\project" }
+  ]
+}
 ```
 
 Open a new Bash terminal so fnm's shell setup loads, then run:
@@ -195,27 +231,23 @@ These examples allow projects under the current user's home. For projects elsewh
 
 ### Verify the installation
 
-Check registration from a terminal; on Windows use `codex.exe` if `codex` resolves to a blocked PowerShell shim:
-
 ```bash
-node --version
-codex --version
-claude --version
-claude mcp get codex-bridge
-codex mcp get claude-bridge
+codex-bridge-setup --check
+worker-relay status
 ```
 
-For Windows/macOS Desktop mode, also run `codex mcp get codex-native-relay`. Reconnect the affected MCP servers in the **existing** client tasks; Claude Code exposes them through `/mcp`. If a client has no reconnect control, restart that client after its active work finishes.
+On Windows use `codex-bridge-setup.cmd --check` and `worker-relay.cmd status`. The first command checks saved settings; the second checks the independent service and CLI readiness.
 
-Ask the active tasks to run these **MCP tools**, not shell commands:
+Check native connections with the tools available inside each client:
 
-| Where | Tool | Expected result |
-|---|---|---|
-| Claude Code | `codex_bridge_status` | Current runtime; native relay and saved projects available in Desktop mode, or a working app-server in CLI mode |
-| Codex | `claude_bridge_status` | Current runtime and the intended Claude session policy |
-| Codex Desktop only | `native_relay_status` | Account relay listening and native tools available |
+| Client | Status tool |
+| --- | --- |
+| Claude Code | `codex_bridge_status` |
+| Codex | `claude_bridge_status`, `native_relay_status` |
+| Codex / Claude with Antigravity | `antigravity_bridge_status` |
+| Antigravity | `agent_bridge_status` |
 
-The registered supervisor should report auto-reload enabled. Next, list the intended destination with `list_codex_threads` or `list_claude_sessions`, then send a short message and verify its reply. A package version or a running process alone does not establish successful delivery.
+Confirm a reply on each route used. Saved configuration alone does not verify live delivery.
 
 ## Standalone Cross Session Bridge
 
@@ -258,20 +290,18 @@ This combined entrypoint has been verified on macOS with Claude Code's native `-
 
 ## Use
 
-| Direction | Tools |
-|---|---|
-| Claude → Codex | `list_codex_threads`, then `send_to_codex_thread` |
-| Codex → Claude | `list_claude_sessions`, then `send_to_claude_session` |
-| Create a Codex task | `delegate_to_codex` with `cwd` and `prompt` |
+- **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
+- **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
+- **Background work:** “Send this task to a Claude worker in this project.”
+- **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send a brief to a session in the mapped project. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
-Example requests:
+Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
 
-- **In Claude:** “Send this review request to my existing Codex task in this project and wait for its reply.”
-- **In Codex:** “Send this result to my Claude Desktop Code session in this project and confirm its reply.”
+Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 
-Use the exact project directory and destination task. If several Claude sessions match, specify the task ID. A `reply_received` receipt confirms a reply; a timeout does not mean the task stopped, so inspect it before retrying.
+Continue unfinished work in its original conversation. If delivery times out or is uncertain, inspect the original receipt before sending again. [Daily handoffs](docs/daily-handoffs.md)
 
-The sending tools ask agents to write each prompt in English with these sections, dropping any that do not apply: `Goal`, `Context`, `Task`, `Scope`, `Constraints`, `Done when`, `Reply format`. The first line names the sender, the project and the purpose. Text the user supplied is sent unchanged.
+## ChatGPT plugin
 
 ```text
 [From Claude Code · my-app · edit coordination]
@@ -302,13 +332,21 @@ npm install -g github:danyiimp/codex-mcp-bridge#v1.18.0-csb.1
 
 Supervisor-based installs reload compatible updates when idle. Older installs or changed MCP settings need a one-time reconnect; see [upgrade instructions](https://github.com/danyiimp/codex-mcp-bridge/blob/main/REFERENCE.md#upgrading-an-install-you-already-have).
 
-On Windows, use `npm.cmd` if PowerShell blocks `npm.ps1`. Upgrade the Codex CLI with the same manager used to install it: `winget upgrade --id OpenAI.Codex --exact` for the Windows path above, or `npm install -g @openai/codex@latest` for the macOS/Linux path. Updating the bridge does not update the clients.
+The hosted service stores account/connector identifiers, prompts, and returned results; its operator, Bui Dang Minh, can access these records. Disconnecting revokes access but does not erase history or stop dispatched tasks. Request deletion through [support](https://github.com/buidangminh23/codex-mcp-bridge/issues) without posting private content publicly. Availability follows [OpenAI's Sites access rules](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites).
 
-If Node moved or a registration still points at an old installation, rerun the corresponding platform registration steps and reconnect its MCP server. Preserve existing access settings. Use `--no-bootstrap` only when refreshing a relay that already has an executor.
+### Optional workflow skill
+
+Install the hosted workflow's Markdown instructions with:
+
+```bash
+npx skills add buidangminh23/codex-mcp-bridge --skill codex-bridge
+```
+
+Use `npx.cmd` on Windows. The skill requires the hosted plugin and a paired connector; it does not install the local bridges.
 
 ## Troubleshooting
 
-### Download or installation failed
+Rerun the installation command to update, or `codex-bridge-setup` to repair settings. Use `--dry-run` to preview changes and `--check --json` to inspect configuration. Add `.cmd` on Windows.
 
 | Error / symptom | What to check and how to fix it |
 |---|---|
@@ -321,7 +359,7 @@ If Node moved or a registration still points at an old installation, rerun the c
 | `ETIMEDOUT`, `ECONNRESET`, DNS, proxy, or certificate errors | Run the registry checks below. Correct the configured proxy or use the CA certificate supplied by the network administrator. Keep TLS verification enabled. |
 | Claude installer returns HTML, `403`, or a curl error | Use the alternatives and error-specific fixes in [Claude Code installation troubleshooting](https://code.claude.com/docs/en/troubleshooting). |
 
-Run these registry and cache diagnostics; in PowerShell replace `npm` with `npm.cmd`:
+## Documentation
 
 ```bash
 npm config get registry
@@ -330,13 +368,13 @@ npm view @danyiimp/codex-mcp-bridge version --registry=https://npm.pkg.github.co
 npm cache verify
 ```
 
-If the public registry works but a configured mirror does not, update the mirror configuration or, where permitted, install once from the public registry:
+## Optional active-install statistics
 
 ```bash
 npm install -g github:danyiimp/codex-mcp-bridge#v1.18.0-csb.1
 ```
 
-### Installed, but the bridge does not connect
+Usage reporting is **off by default**. Use `codex-mcp-bridge telemetry status` to inspect it, or `telemetry enable` / `telemetry disable` to change it. Reports include a random installation ID, UTC day, version, and OS; no chats, paths, accounts, or credentials. `DO_NOT_TRACK=1` or `CODEX_BRIDGE_TELEMETRY=0` disables reporting.
 
 Start with `codex doctor` for Codex installation problems and `claude doctor` for Claude Code. Then inspect the MCP registrations and the status tools in [verification](#verify-the-installation).
 

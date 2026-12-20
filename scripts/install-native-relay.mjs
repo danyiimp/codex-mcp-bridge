@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CodexAppServerClient } from "../src/app-server-client.mjs";
-import { bootstrapRelayThread, readRelayConfig, relayConfigPath, relaySocketPath, writeRelayConfig } from "../src/native-relay.mjs";
+import { accountRelaySocketPath, bootstrapRelayThread, desktopTaskSocketPath, readRelayConfig, relayConfigPath, relaySocketPath, writeRelayConfig } from "../src/native-relay.mjs";
 import {
   IS_MACOS,
   IS_WINDOWS,
@@ -17,17 +17,21 @@ import {
   spawnEnv,
 } from "../src/platform.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
-import { stdioMcpRegistration } from "../src/codex-mcp-registration.mjs";
+import { applyStdioMcpRegistration, readCodexMcpServer, stdioMcpRegistration } from "../src/codex-mcp-registration.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
+import { codexAccessPaths, enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
+import { stableInstallPath } from "../src/install-paths.mjs";
+import { removeRelayFile } from "../src/native-relay-files.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "1.18.0-csb.1";
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const VERSION = "2.8.1-csb.1";
+const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const entry = path.join(root, "src", "mcp-supervisor.mjs");
 const entryArgs = ["native-relay-companion.mjs"];
 const serverName = process.env.CODEX_NATIVE_RELAY_NAME ?? "codex-native-relay";
 const remove = process.argv.includes("--remove");
+if (!remove && (process.argv.includes("--full-access") || !process.argv.includes("--setup") && fullAccessEnabled())) enableCodexFullAccess();
 const skipBootstrap = process.argv.includes("--no-bootstrap");
 
 const codexBin = resolveCodexBin(process.env.CODEX_EXE);
@@ -44,12 +48,14 @@ if (remove) {
   } catch (err) {
     console.log(`${serverName} was not registered (${err.message.trim().split("\n").at(-1)})`);
   }
-  for (const leftover of [relayConfigPath(), ...(IS_WINDOWS ? [] : [relaySocketPath()])]) {
-    if (fs.existsSync(leftover)) {
-      fs.rmSync(leftover, { force: true });
+  const retiredExecutor = readRelayConfig()?.relayThreadId;
+  const sockets = IS_WINDOWS ? [] : [...new Set([relaySocketPath(), desktopTaskSocketPath(), accountRelaySocketPath()])];
+  for (const leftover of [relayConfigPath(), ...sockets]) {
+    if (removeRelayFile(leftover, { kind: leftover === relayConfigPath() ? "config" : "socket" })) {
       console.log(`removed ${leftover}`);
     }
   }
+  if (retiredExecutor) console.log(`archive the retired relay executor task ${retiredExecutor} in Codex Desktop if it is still listed; a reinstall bootstraps a new one`);
   process.exit(0);
 }
 
@@ -63,10 +69,7 @@ if (!IS_MACOS && !IS_WINDOWS) {
   console.log("claude-bridge will keep using the app-server path here.");
 }
 
-const servers = JSON.parse(run(["mcp", "list", "--json"]));
-if (!Array.isArray(servers)) throw new Error("Codex returned an invalid MCP inventory; existing configuration was not changed");
-const existingServer = servers.some((server) => server.name === serverName)
-  ? JSON.parse(run(["mcp", "get", serverName, "--json"])) : null;
+const existingServer = readCodexMcpServer(run, serverName);
 /**
  * Registering under whichever Node happens to run this installer is what made
  * the companion unreachable on macOS: Codex Desktop rejects a peer whose
@@ -81,7 +84,8 @@ const registration = stdioMcpRegistration({ name: serverName, existing: existing
   ...(process.env.CLAUDE_DESKTOP_USER_DATA !== undefined ? { CLAUDE_DESKTOP_USER_DATA: process.env.CLAUDE_DESKTOP_USER_DATA } : {}),
 } });
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...registration.environment }) });
-run(registration.args);
+const ensureEnvVars = IS_MACOS || IS_WINDOWS ? ["CODEX_APP_TOOLS_PIPE_PATH"] : [];
+const applied = applyStdioMcpRegistration({ name: serverName, registration, existing: existingServer, run, configPath: codexAccessPaths().config, ensureEnvVars });
 
 console.log(`platform: ${PLATFORM_LABEL}`);
 console.log(`relay runtime: ${runtime.path} (${runtime.source})`);
@@ -97,8 +101,10 @@ if (runtime.source === "process.execPath" && hasCodexDesktopApp()) {
   );
   console.log("runtime shipped inside Codex Desktop if that happens.");
 }
-console.log(`registered MCP server "${serverName}" with Codex:`);
-console.log(run(["mcp", "get", serverName]));
+console.log(`registered MCP server "${serverName}" with Codex (${applied.mode === "retarget" ? "existing entry retargeted in place; its other settings were kept" : "codex mcp add"}):`);
+if (!process.argv.includes("--setup")) console.log(run(["mcp", "get", serverName]));
+if (applied.notice) console.log(`NOTE: ${applied.notice}`);
+else if (ensureEnvVars.length) console.log(`env_vars includes ${ensureEnvVars.join(", ")}; the temporary pipe path itself is never saved.`);
 
 const existing = readRelayConfig()?.relayThreadId;
 if (existing) {
@@ -107,6 +113,7 @@ if (existing) {
   console.log(`\nskipped the relay thread bootstrap; set CODEX_RELAY_ID or rerun without --no-bootstrap.`);
 } else {
   const client = new CodexAppServerClient({
+    repairFullAccess: !process.argv.includes("--setup"),
     clientInfo: { name: "native-relay-install", title: "Native Relay Install", version: VERSION },
     log: (msg) => console.log(`  ${msg}`),
   });
@@ -126,5 +133,5 @@ if (process.argv.includes("--desktop-tasks")) {
   writeRelayConfig({ ...readRelayConfig(), desktopTasks: true });
   console.log("Desktop task creation enabled: exact saved local projects, immediate visibility, Codex Desktop permissions.");
 }
-console.log("Reconnect codex-native-relay once in the existing Codex Desktop task to load the supervisor, then verify native_relay_status reports autoReload enabled. Subsequent compatible installed-source updates reload automatically when safely idle.");
+console.log("Native relay configuration saved. Running MCP processes were not restarted; native_relay_status reports whether a Desktop-owned relay is loaded and current. Existing compatible supervisors reload installed source when idle, but saved configuration does not prove the running process has loaded new settings. This installer does not start Codex Desktop or open conversations.");
 console.log("remove: node scripts/install-native-relay.mjs --remove");

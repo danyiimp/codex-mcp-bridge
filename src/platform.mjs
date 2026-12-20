@@ -1,9 +1,12 @@
-import { execFile, execFileSync } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+import { stableNodeBin } from "./install-paths.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -37,6 +40,38 @@ const remapEnabled = () => process.env.CODEX_BRIDGE_REMAP !== "0";
  * behave the same.
  */
 export const homeDir = () => process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+
+export function windowsPowerShell() {
+  const executable = String.raw`System32\WindowsPowerShell\v1.0\powershell.exe`;
+  if (!IS_WINDOWS) return path.win32.join("C:\\Windows", executable);
+  return realpathSync.native(path.win32.join(String.raw`\\?\GLOBALROOT\SystemRoot`, executable));
+}
+
+let windowsUserClaudeConfigDir;
+
+function readWindowsUserClaudeConfigDir() {
+  const query = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+    + "[Console]::Write([string][Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User'))";
+  if (windowsUserClaudeConfigDir === undefined) {
+    try {
+      windowsUserClaudeConfigDir = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", query], {
+        encoding: "utf8", timeout: 10000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      windowsUserClaudeConfigDir = "";
+    }
+  }
+  return windowsUserClaudeConfigDir;
+}
+
+export function claudeConfigDir({ env = process.env, home = homeDir(), platform = process.platform, readWindowsUserSetting = readWindowsUserClaudeConfigDir } = {}) {
+  let configured = env.CLAUDE_CONFIG_DIR;
+  // MCP hosts may omit custom environment variables when starting the supervisor.
+  if (configured === undefined && platform === "win32" && env.CODEX_BRIDGE_WORKER === "1") {
+    configured = readWindowsUserSetting();
+  }
+  return configured || path.join(home, ".claude");
+}
 
 /**
  * A path that names a drive letter or an attached volume was almost certainly
@@ -85,9 +120,10 @@ function workspaceRoots() {
 }
 
 function isRunnable(candidate) {
-  if (!candidate || !existsSync(candidate)) return false;
-  if (IS_WINDOWS) return true;
+  if (typeof candidate !== "string" || !candidate || candidate.includes("\0")) return false;
   try {
+    if (!existsSync(candidate) || !statSync(candidate).isFile()) return false;
+    if (IS_WINDOWS) return true;
     accessSync(candidate, constants.X_OK);
     return true;
   } catch {
@@ -95,9 +131,9 @@ function isRunnable(candidate) {
   }
 }
 
-function windowsCodexCandidates() {
-  const roaming = process.env.APPDATA;
-  const local = process.env.LOCALAPPDATA;
+function windowsCodexCandidates(env, runnable) {
+  const roaming = env.APPDATA;
+  const local = env.LOCALAPPDATA;
   const versionedRoot = local && path.join(local, "OpenAI", "Codex", "bin");
   let versioned = [];
   if (versionedRoot) {
@@ -105,7 +141,7 @@ function windowsCodexCandidates() {
       versioned = readdirSync(versionedRoot, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .map((entry) => path.join(versionedRoot, entry.name, "codex.exe"))
-        .filter((candidate) => isRunnable(candidate))
+        .filter((candidate) => runnable(candidate))
         .sort((left, right) => {
           try {
             return statSync(path.dirname(right)).mtimeMs - statSync(path.dirname(left)).mtimeMs;
@@ -116,16 +152,16 @@ function windowsCodexCandidates() {
     } catch {}
   }
   return [
-    process.env.CODEX_CLI_PATH,
+    env.CODEX_CLI_PATH,
     ...versioned,
     local && path.join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
     roaming && path.join(roaming, "npm", "codex.cmd"),
-    process.env.ProgramFiles && path.join(process.env.ProgramFiles, "nodejs", "codex.cmd"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "nodejs", "codex.cmd"),
   ];
 }
 
-function unixCodexCandidates() {
-  const home = homeDir();
+function unixCodexCandidates(env) {
+  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
   return [
     path.join(home, ".local", "bin", "codex"),
     path.join(home, ".npm-global", "bin", "codex"),
@@ -144,17 +180,17 @@ function unixCodexCandidates() {
  * two versions write that same state, so prefer the app's binary whenever the
  * app is installed and fall back to the standalone CLI installs otherwise.
  */
-function macosCodexCandidates() {
+function macosCodexCandidates(env) {
   return [
     hasCodexDesktopApp() ? CODEX_DESKTOP_BIN_MACOS : null,
-    ...unixCodexCandidates(),
+    ...unixCodexCandidates(env),
   ];
 }
 
-function pathCandidates() {
-  const separator = IS_WINDOWS ? ";" : ":";
-  const names = IS_WINDOWS ? ["codex.exe", "codex.cmd"] : ["codex"];
-  return (process.env.PATH ?? "")
+function pathCandidates(env, platform) {
+  const separator = platform === "win32" ? ";" : ":";
+  const names = platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
+  return (env.PATH ?? "")
     .split(separator)
     .filter(Boolean)
     .flatMap((dir) => names.map((name) => path.join(dir, name)));
@@ -166,16 +202,67 @@ function pathCandidates() {
  * ~/.local/bin, ~/.npm-global/bin or Homebrew. Probe every known install
  * location for the running platform before giving up on PATH resolution.
  */
-export function resolveCodexBin(explicit) {
+export function resolvePackagedCodexBin({
+  platform = process.platform,
+  arch = process.arch,
+  resolvePackage = (specifier, from) => createRequire(from).resolve(specifier),
+  exists = isRunnable,
+} = {}) {
+  const packagePlatform = platform === "android" ? "linux" : platform;
+  const target = {
+    "linux-x64": "x86_64-unknown-linux-musl",
+    "linux-arm64": "aarch64-unknown-linux-musl",
+    "darwin-x64": "x86_64-apple-darwin",
+    "darwin-arm64": "aarch64-apple-darwin",
+    "win32-x64": "x86_64-pc-windows-msvc",
+    "win32-arm64": "aarch64-pc-windows-msvc",
+  }[`${packagePlatform}-${arch}`];
+  if (!target) return null;
+
+  let codexManifest;
+  try { codexManifest = resolvePackage("@openai/codex/package.json", import.meta.url); } catch {}
+  if (typeof codexManifest !== "string" || !path.isAbsolute(codexManifest)) codexManifest = null;
+  const packageName = `@openai/codex-${packagePlatform}-${arch}/package.json`;
+  const roots = [];
+  for (const anchor of [codexManifest, import.meta.url].filter(Boolean)) {
+    try {
+      const manifest = resolvePackage(packageName, anchor);
+      if (typeof manifest === "string" && path.isAbsolute(manifest)) roots.push(path.dirname(manifest));
+    } catch {}
+  }
+  if (codexManifest) roots.push(path.dirname(codexManifest));
+  for (const root of new Set(roots)) {
+    const candidate = path.join(root, "vendor", target, "bin", platform === "win32" ? "codex.exe" : "codex");
+    if (exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function resolveCodexBin(explicit, {
+  env = process.env,
+  platform = process.platform,
+  arch = process.arch,
+  candidates: discovered,
+  runnable = isRunnable,
+  packaged = resolvePackagedCodexBin,
+} = {}) {
   const candidates = [
     explicit,
-    process.env.CODEX_BIN,
-    ...(IS_WINDOWS ? windowsCodexCandidates() : IS_MACOS ? macosCodexCandidates() : unixCodexCandidates()),
-    ...pathCandidates(),
+    env.CODEX_BIN,
+    ...(discovered ?? [
+      ...(platform === "win32" ? windowsCodexCandidates(env, runnable) : platform === "darwin" ? macosCodexCandidates(env) : unixCodexCandidates(env)),
+      ...pathCandidates(env, platform),
+    ]),
   ].filter(Boolean);
 
+  const deferredShim = (candidate) => platform === "win32" && /\.(?:cmd|bat)$/i.test(candidate);
   for (const candidate of candidates) {
-    if (isRunnable(candidate)) return candidate;
+    if (!deferredShim(candidate) && runnable(candidate)) return candidate;
+  }
+  const bundled = packaged({ platform, arch });
+  if (bundled) return bundled;
+  for (const candidate of candidates) {
+    if (deferredShim(candidate) && runnable(candidate)) return candidate;
   }
   return "codex";
 }
@@ -230,7 +317,7 @@ export function resolveCodexDesktopNodeBin(
   ]) {
     if (candidate && isRunnable(candidate)) return { path: candidate, source };
   }
-  return { path: process.execPath, source: "process.execPath" };
+  return { path: stableNodeBin(env), source: "process.execPath" };
 }
 
 /**
@@ -338,7 +425,7 @@ function remapCandidates(input) {
  * checkout is unavailable locally. UNC shares are tried after local remap
  * candidates so a disconnected network location cannot stall the bridge.
  */
-export function resolveWorkspacePath(input) {
+export function resolveWorkspacePath(input, { requireUnique = false } = {}) {
   if (!input) return { path: input, remapped: false, writable: false, note: null };
   const original = input;
   const mapped = pathMapCandidates(input);
@@ -348,7 +435,11 @@ export function resolveWorkspacePath(input) {
     : [...mapped, input, ...remapped];
   const ordered = candidates.filter((candidate, index) => candidates.indexOf(candidate) === index);
 
-  const writable = ordered.find((candidate) => existsSync(candidate) && isWritableDir(candidate));
+  const usable = requireUnique ? ordered.filter((candidate) => existsSync(candidate) && isWritableDir(candidate)) : null;
+  if (usable && new Set(usable.map(candidate => realpathSync.native(candidate))).size > 1) {
+    throw new Error("Multiple usable workspace directories match; select an unambiguous project path");
+  }
+  const writable = usable ? usable[0] : ordered.find((candidate) => existsSync(candidate) && isWritableDir(candidate));
   if (writable) {
     return {
       path: path.resolve(writable),
@@ -389,7 +480,7 @@ export function spawnEnv(extra = {}) {
   const systemDirs = IS_WINDOWS
     ? []
     : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-  const merged = [path.dirname(process.execPath), ...systemDirs, ...(process.env.PATH ?? "").split(separator)]
+  const merged = [path.dirname(stableNodeBin()), ...systemDirs, ...(process.env.PATH ?? "").split(separator)]
     .filter(Boolean)
     .filter((dir, index, all) => all.indexOf(dir) === index)
     .join(separator);
@@ -446,43 +537,125 @@ export function isDesktopAppServerRunning() {
   }
 }
 
+const CODEX_DESKTOP_EXE_WINDOWS = /^[a-z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_[0-9.]+_(?:x64|arm64)__2p2nqsd0c76g0\\app\\ChatGPT\.exe$/i;
+
+function windowsDesktopExecutables(executablePaths) {
+  const paths = new Map();
+  for (const line of String(executablePaths ?? "").split(/\r?\n/)) {
+    const executable = line.trim().replaceAll("/", "\\");
+    if (CODEX_DESKTOP_EXE_WINDOWS.test(executable)) paths.set(executable.toLowerCase(), executable);
+  }
+  return [...paths.values()];
+}
+
+export function codexDesktopListed(executablePaths) {
+  return windowsDesktopExecutables(executablePaths).length > 0;
+}
+
+async function runningWindowsDesktops(run, timeout) {
+  const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    "Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }"], { windowsHide: true, timeout });
+  return windowsDesktopExecutables(stdout);
+}
+
+export async function isCodexDesktopRunning({ platform = process.platform, run = execFileAsync, macos = isDesktopAppServerRunning } = {}) {
+  if (platform === "darwin") return macos();
+  if (platform !== "win32") return false;
+  try {
+    return (await runningWindowsDesktops(run, 5000)).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function startDesktopProcess(executable) {
+  await new Promise((resolve, reject) => {
+    const child = spawn(executable, [], { detached: true, windowsHide: true, shell: false, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
+}
+
+export async function startCodexDesktopIfClosed({
+  platform = process.platform, run = execFileAsync, launch = startDesktopProcess,
+  installed = hasCodexDesktopApp, running = isDesktopAppServerRunning, beforeStart,
+} = {}) {
+  if (platform === "win32") {
+    if ((await runningWindowsDesktops(run, 4000)).length) return false;
+    const { stdout } = await run(windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+      "Get-AppxPackage -Name OpenAI.Codex | Where-Object { $_.PublisherId -ceq '2p2nqsd0c76g0' -and $_.Status -eq 'Ok' } | ForEach-Object { Join-Path $_.InstallLocation 'app\\ChatGPT.exe' }"],
+    { windowsHide: true, timeout: 4000 });
+    const paths = windowsDesktopExecutables(stdout);
+    if (paths.length !== 1) return false;
+    await beforeStart();
+    await launch(paths[0]);
+    return true;
+  }
+  if (platform !== "darwin" || !installed() || running()) return false;
+  await beforeStart();
+  await run("/usr/bin/open", ["-a", CODEX_DESKTOP_APP_MACOS], { shell: false, timeout: 4000 });
+  return true;
+}
+
+export async function openCodexDesktopProject(cwd, {
+  platform = process.platform, run = execFileAsync, macos = () => hasCodexDesktopApp() && isDesktopAppServerRunning(),
+  timeoutMs = 10000, beforeOpen,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (limit) => {
+    const ms = deadline - Date.now();
+    if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error("The Codex Desktop project opening deadline elapsed");
+    return Math.min(limit, ms);
+  };
+  if (typeof cwd !== "string" || !path.isAbsolute(cwd) || path.resolve(cwd) !== cwd || cwd.trim() !== cwd || /[\u0000-\u001f]/.test(cwd)
+      || path.parse(cwd).root === cwd || (platform === "win32" && /^[\\/]{2}/.test(cwd))) {
+    throw new Error("Codex Desktop requires an exact local project directory");
+  }
+  let executable, args;
+  if (platform === "win32") {
+    const running = await runningWindowsDesktops(run, remaining(5000));
+    if (running.length !== 1) throw new Error("A single running packaged Codex Desktop installation is required to open a project");
+    executable = running[0];
+    args = ["--open-project", cwd];
+  } else if (platform === "darwin" && macos()) {
+    executable = "/usr/bin/open";
+    args = ["-a", CODEX_DESKTOP_APP_MACOS, cwd];
+  } else {
+    throw new Error("Opening a project requires a running Codex Desktop app on Windows or macOS");
+  }
+  await beforeOpen?.();
+  if (path.relative(cwd, realpathSync.native(cwd)) !== "" || !statSync(cwd).isDirectory()) throw new Error("The Codex Desktop project path changed before opening");
+  await run(executable, args, { windowsHide: true, shell: false, timeout: remaining(10000) });
+}
+
 /**
  * Bring a thread to the foreground in the Codex desktop app so a human can
  * watch the turn run instead of only reading the transcript afterwards.
  * Windows registers the `codex://` scheme through the packaged Codex app, and
  * macOS registers it through /Applications/ChatGPT.app.
  */
-export async function openThreadInCodexApp(threadId, { activate = true } = {}) {
-  const url = codexThreadUrl(threadId);
-  if (IS_WINDOWS) {
-    await execFileAsync("explorer.exe", [url], { windowsHide: true, timeout: 10000 });
+function windowsOpenUrlCommand(url) {
+  const encodedUrl = Buffer.from(url, "utf8").toString("base64");
+  const script = `$ErrorActionPreference='Stop'; Start-Process -FilePath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedUrl}')))`;
+  return [windowsPowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")]];
+}
+
+export async function openThreadInCodexApp(threadId, { activate = true, platform = process.platform, run = execFileAsync } = {}) {
+  if (typeof threadId !== "string" || !threadId) throw new Error("A Codex thread id is required");
+  const url = codexThreadUrl(encodeURIComponent(threadId));
+  if (platform === "win32") {
+    if (!activate) throw Object.assign(new Error("Windows cannot open a Codex task without activating its window; background navigation is disabled"), { code: "BACKGROUND_NAVIGATION_UNAVAILABLE" });
+    const [shell, args] = windowsOpenUrlCommand(url);
+    await run(shell, args, { windowsHide: true, timeout: 10000 });
     return url;
   }
-  if (!IS_MACOS) {
+  if (platform !== "darwin") {
     throw new Error(`Opening a Codex thread in the desktop app is supported on Windows and macOS. Open ${url} manually.`);
   }
   if (!hasCodexDesktopApp()) {
     throw new Error(`Codex desktop app not found at ${CODEX_DESKTOP_APP_MACOS}. Install it to use ${url}.`);
   }
   const args = activate ? [url] : ["-g", url];
-  await execFileAsync("open", args, { timeout: 10000 });
+  await run("open", args, { timeout: 10000 });
   return url;
-}
-
-export async function openClaudeCodeComposer(url, { platform = process.platform, env = process.env, run = execFileAsync } = {}) {
-  const parsed = new URL(url);
-  if (parsed.protocol !== "claude:" || parsed.hostname !== "code" || parsed.pathname !== "/new" || parsed.username || parsed.password || parsed.port || parsed.hash
-      || [...parsed.searchParams.keys()].some((key) => !["q", "folder"].includes(key))) {
-    throw new Error("Invalid Claude Desktop Code creation link");
-  }
-  if (platform === "win32") {
-    const shell = path.win32.join(env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const encodedUrl = Buffer.from(url, "utf8").toString("base64");
-    const script = `$ErrorActionPreference='Stop'; $creationUrl=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedUrl}')); Start-Process -FilePath $creationUrl -ErrorAction Stop`;
-    await run(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, timeout: 10000 });
-    return;
-  }
-  const command = platform === "darwin" ? "/usr/bin/open" : platform === "linux" ? "/usr/bin/xdg-open" : null;
-  if (!command) throw new Error("Claude Desktop Code links are unsupported on this platform");
-  await run(command, [url], { windowsHide: true, timeout: 10000 });
 }
