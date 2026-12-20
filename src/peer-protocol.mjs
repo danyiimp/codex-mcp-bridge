@@ -138,6 +138,16 @@ export function readPeerProcessIdentity(entry, platform = process.platform) {
 
 const PROCESS_START_TIMEOUT_MS = 30000;
 
+export function linuxProcessIdentity(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+  const end = stat.lastIndexOf(") ");
+  if (end < 0 || !stat.startsWith(`${pid} (`)) return null;
+  const fields = stat.slice(end + 2).split(" ");
+  if (!/^\d+$/.test(fields[1]) || !/^\d+$/.test(fields[19])) return null;
+  return { pid, parentPid: Number(fields[1]), processStart: fields[19] };
+}
+
 /**
  * MCP servers are spawned with an empty PATH, so `ps` must be addressed by its
  * absolute path - a bare lookup throws ENOENT and takes the whole server down
@@ -158,7 +168,7 @@ export function readProcessStart(pid) {
       const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${Number(pid)}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_START_TIMEOUT_MS, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
     }
-    if (process.platform === "linux") return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[19];
+    if (process.platform === "linux") return linuxProcessIdentity(pid)?.processStart ?? null;
     return execFileSync(PS_BIN, ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: PROCESS_START_TIMEOUT_MS }).toString().trim();
   } catch {
     return null;

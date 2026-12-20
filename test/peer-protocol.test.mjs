@@ -401,7 +401,7 @@ describe("transcript reading", () => {
     fs.writeFileSync(path.join(projectDir, "abc.jsonl"), `${lines.join("\n")}\n`);
 
     const { file, messages } = readTranscript("abc", "/mnt/dev_disk/codex-mcp-bridge", 10);
-    assert.equal(fs.realpathSync(file), fs.realpathSync(path.join(projectDir, "abc.jsonl")));
+    assert.equal(fs.realpathSync.native(file), fs.realpathSync.native(path.join(projectDir, "abc.jsonl")));
     assert.deepEqual(
       messages.map((m) => m.text),
       ["first", "second", "third"],

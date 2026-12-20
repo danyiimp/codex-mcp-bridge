@@ -244,7 +244,7 @@ describe('cross-session image inputs and bounded read', () => {
     assert.match(prompt, /Describe the attached cup/);
     assert.match(prompt, /"role":"edit_target"/);
     assert.doesNotMatch(prompt, /imagegen|image_gen|referenced_image_paths|num_last_images_to_include/);
-    assert.ok(prompt.includes(file));
+    assert.ok(prompt.includes(JSON.stringify(file)));
     assert.doesNotMatch(prompt, /data:image/);
   });
 

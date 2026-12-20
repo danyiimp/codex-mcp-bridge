@@ -39,7 +39,7 @@ it('finds CCS profiles when the default Claude registry is empty', () => {
   const diagnostic = {};
   const [session] = listClaudeSessions({ diagnostics: diagnostic });
   assert.equal(session.sessionId, 'current-session');
-  assert.equal(session.dir, fs.realpathSync(path.join(config, 'sessions')));
+  assert.equal(session.dir, fs.realpathSync.native(path.join(config, 'sessions')));
   assert.deepEqual(session.profileSources, ['CCS:work']);
   assert(diagnostic.directories.some(row => row.sources.includes('CCS:work')));
   assertClaudeSessionProcess(session);
@@ -87,7 +87,7 @@ it('keeps other profiles available if one registry cannot be read', () => {
   registry(path.join(root, '.ccs/instances/b'), 'b');
   const original = fs.readdirSync;
   fs.readdirSync = function(directory, ...args) {
-    if (String(directory) === fs.realpathSync(a.directory)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    if (String(directory) === fs.realpathSync.native(a.directory)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
     return original.call(this, directory, ...args);
   };
   try {

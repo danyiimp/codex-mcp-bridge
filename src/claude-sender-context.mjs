@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { listClaudeSessions } from "./peer-protocol.mjs";
+import { linuxProcessIdentity, listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 
 const execute = promisify(execFile);
@@ -259,6 +259,13 @@ async function inspectProcessAncestry({ parentPid, platform, limit, run }) {
     seen.add(next);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("process inspection deadline elapsed");
+    if (platform === "linux" && run === execute) {
+      const row = linuxProcessIdentity(next);
+      if (!row) throw new Error("Unverified Linux process ancestry");
+      rows.push(row);
+      next = row.parentPid;
+      continue;
+    }
     const { stdout } = await run("/bin/ps", ["-p", String(next), "-o", "pid=,ppid=,lstart="], {
       timeout: remaining, maxBuffer: INSPECTION_OUTPUT_LIMIT, windowsHide: true, env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     });

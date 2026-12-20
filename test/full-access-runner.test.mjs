@@ -38,9 +38,9 @@ process.stdin.on('end', () => { record({ closed: true }); process.exit(0); });
 
 function fixture(t, env = {}) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'full-access-runner-')));
-  const bin = path.join(directory, 'codex');
+  const bin = process.execPath;
   const log = path.join(directory, 'app-server.jsonl');
-  fs.writeFileSync(bin, FAKE_APP_SERVER, { mode: 0o755 });
+  fs.writeFileSync(path.join(directory, 'app-server'), FAKE_APP_SERVER);
   const saved = Object.fromEntries(['CODEX_BIN', 'CODEX_HOME', 'FAKE_APP_SERVER_LOG', 'FAKE_APP_SERVER_FAIL', 'FAKE_TURN_MS', 'FAKE_INIT_FAILS', 'CODEX_BRIDGE_INIT_PAUSE_MS'].map((key) => [key, process.env[key]]));
   Object.assign(process.env, { CODEX_BIN: bin, CODEX_HOME: directory, FAKE_APP_SERVER_LOG: log, ...env });
   t.after(() => {
