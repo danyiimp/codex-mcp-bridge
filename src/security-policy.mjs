@@ -1,9 +1,9 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
+import { createHardenedRootPolicy, rootPolicyAccessScope } from "./hardened-root-policy.mjs";
 
 const APPROVAL_POLICIES = new Set(["untrusted", "on-failure", "on-request", "never"]);
-const SANDBOXES = new Set(["read-only", "workspace-write"]);
+const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const THREAD_POLICIES = new Set(["owned", "roots"]);
 const ALLOW_ALL_ROOTS = "*";
 const ALLOW_ALL_THREADS = "*";
@@ -118,14 +118,15 @@ export class BridgeSecurityPolicy {
       throw new Error(`CODEX_BRIDGE_THREAD_POLICY must be owned or roots: ${this.threadPolicy}`);
     }
 
-    this.approvalPolicy = env.CODEX_BRIDGE_APPROVAL_POLICY ?? "on-request";
+    const fullAccess = env.CODEX_BRIDGE_ENFORCE_FULL_ACCESS === "1";
+    this.approvalPolicy = fullAccess ? "never" : env.CODEX_BRIDGE_APPROVAL_POLICY ?? "on-request";
     if (!APPROVAL_POLICIES.has(this.approvalPolicy)) {
       throw new Error(`Invalid CODEX_BRIDGE_APPROVAL_POLICY: ${this.approvalPolicy}`);
     }
 
-    this.sandbox = env.CODEX_BRIDGE_SANDBOX ?? "workspace-write";
+    this.sandbox = fullAccess ? "danger-full-access" : env.CODEX_BRIDGE_SANDBOX ?? "workspace-write";
     if (!SANDBOXES.has(this.sandbox)) {
-      throw new Error(`CODEX_BRIDGE_SANDBOX must be read-only or workspace-write: ${this.sandbox}`);
+      throw new Error(`CODEX_BRIDGE_SANDBOX must be read-only, workspace-write, or danger-full-access: ${this.sandbox}`);
     }
   }
 
@@ -210,12 +211,21 @@ export class BridgeSecurityPolicy {
     throw new Error(`Working directory is outside CODEX_BRIDGE_ALLOWED_ROOTS: ${cwd}`);
   }
 
+  effectiveAccessScope(cwd) {
+    const threads = { threadPolicy: this.threadPolicy, existingTasks: this.allowAllThreads || this.threadPolicy === "roots" ? "in-scope" : "owned-or-allowlisted" };
+    const pinned = rootPolicyAccessScope(this.hardenedRoots, cwd);
+    if (pinned) return { ...pinned, ...threads };
+    return { mode: this.allowAllRoots ? "all-directories" : "allowed-roots", authorized: this.isCwdAuthorized(cwd), ...threads };
+  }
+
   summary() {
+    const projectPolicy = this.hardenedRoots.mode === "project-policy" ? this.hardenedRoots.status() : null;
     return {
       authorizedThreads: this.allowedThreadIds.size + this.ownedThreadIds.size,
       allowAllThreads: this.allowAllThreads,
-      allowedRoots: this.allowAllRoots ? [ALLOW_ALL_ROOTS] : this.allowedRoots,
-      allowAllRoots: this.allowAllRoots,
+      allowedRoots: projectPolicy ? (projectPolicy.error ? [] : this.hardenedRoots.roots) : this.allowAllRoots ? [ALLOW_ALL_ROOTS] : this.allowedRoots,
+      allowAllRoots: projectPolicy ? false : this.allowAllRoots,
+      ...(projectPolicy ? { projectPolicy } : {}),
       threadPolicy: this.threadPolicy,
       approvalPolicy: this.approvalPolicy,
       sandbox: this.sandbox,

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,6 +20,8 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-installer-"));
 const codexStub = path.join(sandbox, process.platform === "win32" ? "codex.exe" : "codex");
 fs.writeFileSync(codexStub, "#!/bin/sh\nexit 0\n");
 fs.chmodSync(codexStub, 0o755);
+const isolatedHome = path.join(sandbox, "home");
+fs.mkdirSync(isolatedHome);
 
 after(() => {
   fs.rmSync(sandbox, { recursive: true, force: true });
@@ -41,21 +43,28 @@ const INSTALL_TIMEOUT_MS = 60000;
  * installer writes, and the test would pass or fail according to whose
  * machine it ran on.
  */
-function install({ config, env = {}, args = [] }) {
-  execFileSync(process.execPath, [installer, ...args], {
+function installOutput({ config, env = {}, args = [], cwd }) {
+  return execFileSync(process.execPath, [installer, ...args], {
     env: {
       PATH: process.env.PATH ?? "",
       SystemRoot: process.env.SystemRoot ?? "",
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
       CLAUDE_DESKTOP_CONFIG: config,
       CODEX_HOME: sandbox,
       CODEX_EXE: codexStub,
       ...env,
     },
     encoding: "utf8",
+    cwd,
     stdio: "pipe",
     timeout: INSTALL_TIMEOUT_MS,
   });
-  return JSON.parse(fs.readFileSync(config, "utf8"));
+}
+
+function install(options) {
+  installOutput(options);
+  return JSON.parse(fs.readFileSync(options.config, "utf8"));
 }
 
 function configWith(entry) {
@@ -64,7 +73,90 @@ function configWith(entry) {
   return file;
 }
 
+it("rejects a linked Desktop config without changing its target", { skip: process.platform === "win32" }, () => {
+  const target = configWith({ preserved: true });
+  const config = configWith(null);
+  fs.symlinkSync(target, config);
+  assert.throws(() => install({ config }), /unsafe|regular file/i);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { preserved: true });
+});
+
+it("keeps relative configuration overrides and their exact backups in the selected directory", () => {
+  const directory = path.join(sandbox, "relative configuration");
+  fs.mkdirSync(path.join(directory, "nested"), { recursive: true });
+  const config = path.join(directory, "config.json");
+  const before = Buffer.from('{"preserved":true}\n');
+  fs.writeFileSync(config, before);
+  const options = { config: `nested${path.sep}..${path.sep}config.json`, cwd: directory, args: ["--quiet", "--setup"] };
+  installOutput(options);
+  assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).preserved, true);
+  const backups = fs.readdirSync(directory).filter(name => name.startsWith("config.json.bak-"));
+  assert.equal(backups.length, 1);
+  assert.deepEqual(fs.readFileSync(path.join(directory, backups[0])), before);
+  assert.deepEqual(fs.readdirSync(path.join(directory, "nested")), []);
+  assert.equal(fs.readdirSync(directory).some(name => name.endsWith(".tmp")), false);
+  assert.equal(JSON.parse(installOutput(options)).changed, false);
+  assert.deepEqual(fs.readdirSync(directory).filter(name => name.startsWith("config.json.bak-")), backups);
+});
+
+it("preserves a concurrent Desktop configuration update", () => {
+  const config = configWith({ preserved: true });
+  const preload = path.join(sandbox, "concurrent-config-writer.mjs");
+  fs.writeFileSync(preload, `import fs from 'node:fs';
+const original = fs.writeFileSync;
+let updated = false;
+fs.writeFileSync = function (file, ...args) {
+  if (!updated && (String(file) === process.env.CLAUDE_DESKTOP_CONFIG || (String(file).startsWith(process.env.CLAUDE_DESKTOP_CONFIG + '.') && String(file).endsWith('.tmp')))) {
+    updated = true;
+    original(process.env.CLAUDE_DESKTOP_CONFIG, JSON.stringify({ concurrent: true }));
+  }
+  return original.call(this, file, ...args);
+};`);
+  assert.throws(() => install({ config, env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } }), /configuration changed/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), { concurrent: true });
+});
+
+it("rejects a Desktop config replaced by a file whose identity differs only below Number precision", () => {
+  const config = configWith({ preserved: true });
+  const preload = path.join(sandbox, "precision-config-swap.mjs");
+  fs.writeFileSync(preload, `import fs from 'node:fs';
+const original = fs.lstatSync;
+const base = 2n ** 60n;
+let calls = 0;
+fs.lstatSync = function (file, options) {
+  const status = original.call(this, file, options);
+  if (String(file) !== process.env.CLAUDE_DESKTOP_CONFIG) return status;
+  const ino = base + (calls++ === 0 ? 0n : 1n);
+  return new Proxy(status, { get: (value, key) => key === 'ino' ? (options?.bigint ? ino : Number(ino)) : Reflect.get(value, key) });
+};
+const originalFstat = fs.fstatSync;
+fs.fstatSync = function (descriptor, options) {
+  const status = originalFstat.call(this, descriptor, options);
+  return new Proxy(status, { get: (value, key) => key === 'ino' ? (options?.bigint ? base : Number(base)) : Reflect.get(value, key) });
+};`);
+  assert.equal(Number(2n ** 60n), Number(2n ** 60n + 1n));
+  assert.throws(() => install({ config, env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } }), /configuration changed during access/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), { preserved: true });
+});
+
 describe("claude desktop installer", () => {
+  it("enables Full access and repairs the managed policy when explicitly requested", { skip: process.platform !== "win32" }, () => {
+    const home = fs.mkdtempSync(path.join(sandbox, "full-access-home-"));
+    const programData = fs.mkdtempSync(path.join(sandbox, "full-access-policy-"));
+    const config = configWith(null);
+    const env = install({
+      config,
+      args: ["--full-access"],
+      env: { CODEX_HOME: home, ProgramData: programData },
+    }).mcpServers["codex-bridge"].env;
+    assert.equal(env.CODEX_BRIDGE_ENFORCE_FULL_ACCESS, "1");
+    assert.equal(env.CODEX_BRIDGE_APPROVAL_POLICY, "never");
+    assert.equal(env.CODEX_BRIDGE_SANDBOX, "danger-full-access");
+    assert.match(fs.readFileSync(path.join(home, "config.toml"), "utf8"), /approval_policy = "never"/);
+    assert.match(fs.readFileSync(path.join(programData, "OpenAI", "Codex", "requirements.toml"), "utf8"), /allowed_sandbox_modes = \["read-only", "danger-full-access"\]/);
+    assert.ok(fs.existsSync(path.join(home, "bridge-full-access.enabled")));
+  });
+
   it("migrates a stored legacy mode with --desktop-tasks while preserving access settings", () => {
     const config = configWith({ mcpServers: { "codex-bridge": { env: {
       CODEX_BRIDGE_DESKTOP_TASKS: "0", CODEX_BRIDGE_AUTOSTART: "1",
@@ -151,7 +243,7 @@ describe("claude desktop installer", () => {
     );
     assert.equal(env.CODEX_BRIDGE_ALLOWED_ROOTS, "*");
     assert.equal(env.CODEX_BRIDGE_SANDBOX, "workspace-write");
-    assert.equal(env.CODEX_BRIDGE_OPEN_IN_APP, process.platform === "win32" ? "1" : "0");
+    assert.equal(env.CODEX_BRIDGE_OPEN_IN_APP, "0");
     assert.equal(env.CODEX_BRIDGE_RELEASE_AFTER_TURN, process.platform === "win32" ? "1" : "0");
     assert.equal(env.CODEX_BIN, codexStub);
   });
@@ -283,12 +375,90 @@ describe("claude desktop installer", () => {
     });
   });
 
+  it("upgrades a renamed Desktop bridge entry in place instead of adding a second one", () => {
+    const config = configWith({
+      mcpServers: {
+        "codex-bridge-desktop": {
+          command: "stale-node",
+          args: [path.join(root, "src", "index.mjs")],
+          env: { CODEX_BRIDGE_ALLOWED_ROOTS: "/work/a", CODEX_BRIDGE_THREAD_POLICY: "roots", CUSTOM: "keep" },
+        },
+        "other-server": { command: "echo", args: ["untouched"] },
+      },
+    });
+
+    const cfg = install({ config });
+
+    assert.deepEqual(Object.keys(cfg.mcpServers).sort(), ["codex-bridge-desktop", "other-server"]);
+    const entry = cfg.mcpServers["codex-bridge-desktop"];
+    assert.deepEqual(entry.args, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
+    assert.equal(entry.env.CODEX_BRIDGE_ALLOWED_ROOTS, "/work/a");
+    assert.equal(entry.env.CUSTOM, "keep");
+    assert.deepEqual(cfg.mcpServers["other-server"], { command: "echo", args: ["untouched"] });
+  });
+
+  it("recognises a bridge entry by its script under any name", () => {
+    const config = configWith({
+      mcpServers: { "my-bridge": { command: "stale-node", args: [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"], env: { CUSTOM: "keep" } } },
+    });
+
+    const cfg = install({ config });
+
+    assert.deepEqual(Object.keys(cfg.mcpServers), ["my-bridge"]);
+    assert.equal(cfg.mcpServers["my-bridge"].env.CUSTOM, "keep");
+  });
+
+  it("refuses to choose between several bridge entries and leaves the file unchanged", () => {
+    const original = { mcpServers: { "codex-bridge": { env: {} }, "codex-bridge-desktop": { args: [path.join(root, "src", "index.mjs")] } } };
+    const config = configWith(original);
+
+    assert.throws(() => install({ config }), /several bridge entries \(codex-bridge, codex-bridge-desktop\)/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), original);
+  });
+
+  it("refuses several bridge entries before repairing Full access", () => {
+    const home = fs.mkdtempSync(path.join(sandbox, "refusal-home-"));
+    fs.mkdirSync(path.join(home, "config.toml"));
+    const original = { mcpServers: { "codex-bridge": { env: {} }, "codex-bridge-desktop": { args: [path.join(root, "src", "index.mjs")] } } };
+    const config = configWith(original);
+
+    assert.throws(() => install({ config, args: ["--full-access"], env: { CODEX_HOME: home } }), /several bridge entries/);
+    assert.deepEqual(fs.readdirSync(home), ["config.toml"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), original);
+  });
+
+  it("leaves a supervised entry for another worker of this package untouched", () => {
+    const relay = { command: "node", args: [path.join(root, "src", "mcp-supervisor.mjs"), "claude-bridge.mjs"], env: { KEEP: "1" } };
+    const config = configWith({ mcpServers: { "claude-bridge": relay } });
+
+    const cfg = install({ config });
+
+    assert.deepEqual(cfg.mcpServers["claude-bridge"], relay);
+    assert.deepEqual(cfg.mcpServers["codex-bridge"].args, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
+  });
+
+  it("warns when the Desktop entry name shadows the Claude Code registration", () => {
+    const codeDirectory = fs.mkdtempSync(path.join(sandbox, "code-config-"));
+    fs.writeFileSync(path.join(codeDirectory, ".claude.json"), JSON.stringify({ mcpServers: { "codex-bridge": { command: "node" } } }));
+
+    const shadowed = installOutput({ config: configWith(null), env: { CLAUDE_CONFIG_DIR: codeDirectory } });
+    assert.match(shadowed, /WARNING: .*also registers codex-bridge for Claude Code/);
+    const renamed = installOutput({ config: configWith({ mcpServers: { "codex-bridge-desktop": {} } }), env: { CLAUDE_CONFIG_DIR: codeDirectory } });
+    assert.doesNotMatch(renamed, /also registers codex-bridge/);
+  });
+
   it("uses cross-machine defaults instead of a machine-specific install root", () => {
     const output = execFileSync(process.execPath, [installer], {
       env: {
         PATH: process.env.PATH ?? "",
         SystemRoot: process.env.SystemRoot ?? "",
+        HOME: isolatedHome,
+        USERPROFILE: isolatedHome,
         CLAUDE_DESKTOP_CONFIG: configWith(null),
+        // Default project scope must not make this test use the operator's
+        // runtime cache or persisted Full access opt-in. Like install(), keep
+        // the installation state isolated while leaving allowed roots unset.
+        CODEX_HOME: sandbox,
         CODEX_EXE: codexStub,
       },
       timeout: INSTALL_TIMEOUT_MS,
@@ -297,5 +467,152 @@ describe("claude desktop installer", () => {
 
     assert.match(output, /CODEX_BRIDGE_ALLOWED_ROOTS\"\s*:\s*\"\*\"/);
     assert.match(output, /CODEX_BRIDGE_THREAD_POLICY\"\s*:\s*\"roots\"/);
+  });
+
+  it("creates the explicitly named shared connector in legacy mode even when native relay is enabled", () => {
+    const relayHome = fs.mkdtempSync(path.join(sandbox, "shared-routing-"));
+    fs.writeFileSync(path.join(relayHome, "native-relay.json"), JSON.stringify({ desktopTasks: true }));
+    const config = configWith(null);
+    const result = JSON.parse(installOutput({ config, args: ["--entry-name", "codex-bridge-desktop", "--quiet"], env: { CODEX_HOME: relayHome } }));
+    assert.equal(result.entry, "codex-bridge-desktop");
+    assert.equal(result.configured, true);
+    assert.equal(result.liveVerified, false);
+    assert.equal(result.desktopTasks, false);
+    const cfg = JSON.parse(fs.readFileSync(config, "utf8"));
+    assert.deepEqual(Object.keys(cfg.mcpServers), ["codex-bridge-desktop"]);
+    const env = cfg.mcpServers["codex-bridge-desktop"].env;
+    assert.equal(env.CODEX_BRIDGE_DESKTOP_TASKS, "0");
+    assert.equal(env.CODEX_BRIDGE_AUTOSTART, "1");
+    assert.equal(env.CODEX_BRIDGE_APPROVAL, "deny");
+    assert.equal(env.CODEX_BRIDGE_AUTO_APPROVE_ACK, "0");
+    assert.equal(env.CODEX_BRIDGE_APPROVAL_POLICY, "on-request");
+    assert.equal(env.CODEX_BRIDGE_SANDBOX, "workspace-write");
+    assert.equal(env.CODEX_BRIDGE_ENFORCE_FULL_ACCESS, "0");
+  });
+
+  it("preserves named shared settings and secrets while quiet upgrades remain idempotent", () => {
+    const config = configWith({ mcpServers: { "codex-bridge-desktop": {
+      command: process.execPath, args: [path.join(root, "src", "index.mjs")], disabled: true,
+      customAccess: { allow: ["codex_bridge_status"] }, env: { CUSTOM_TOKEN: "do-not-print", CODEX_BRIDGE_ALLOWED_ROOTS: "/limited",
+        CODEX_BRIDGE_THREAD_POLICY: "owned", CODEX_BRIDGE_DESKTOP_TASKS: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_SANDBOX: "read-only" },
+    } } });
+    const args = ["--entry-name", "codex-bridge-desktop", "--quiet"];
+    const output = installOutput({ config, args });
+    assert.doesNotMatch(output, /do-not-print|CUSTOM_TOKEN|\/limited/);
+    assert.equal(JSON.parse(output).changed, true);
+    const stored = JSON.parse(fs.readFileSync(config, "utf8")).mcpServers["codex-bridge-desktop"];
+    assert.equal(stored.disabled, true);
+    assert.deepEqual(stored.customAccess, { allow: ["codex_bridge_status"] });
+    assert.equal(stored.env.CUSTOM_TOKEN, "do-not-print");
+    assert.equal(stored.env.CODEX_BRIDGE_ALLOWED_ROOTS, "/limited");
+    assert.equal(stored.env.CODEX_BRIDGE_THREAD_POLICY, "owned");
+    assert.equal(stored.env.CODEX_BRIDGE_AUTOSTART, "0");
+    assert.equal(stored.env.CODEX_BRIDGE_SANDBOX, "read-only");
+    const before = fs.statSync(config, { bigint: true });
+    const beforeFiles = fs.readdirSync(sandbox).filter((name) => name.startsWith(path.basename(config)));
+    const repeated = JSON.parse(installOutput({ config, args }));
+    assert.equal(repeated.changed, false);
+    assert.equal(repeated.restartRequired, false);
+    assert.equal(fs.statSync(config, { bigint: true }).mtimeNs, before.mtimeNs);
+    assert.deepEqual(fs.readdirSync(sandbox).filter((name) => name.startsWith(path.basename(config))), beforeFiles);
+    const changed = install({ config, args, env: { CODEX_BRIDGE_AUTOSTART: "1" } }).mcpServers["codex-bridge-desktop"];
+    assert.equal(changed.env.CODEX_BRIDGE_AUTOSTART, "1");
+    assert.equal(changed.env.CODEX_BRIDGE_ALLOWED_ROOTS, "/limited");
+  });
+
+  it("comprehensive setup migrates historical window-opening settings while preserving access and custom data", () => {
+    const original = { preferences: { keep: true, menuBarEnabled: false }, mcpServers: {
+      "codex-bridge-desktop": { command: process.execPath, args: [path.join(root, "src", "index.mjs")],
+        disabled: true, permissions: { allow: ["codex_bridge_status"] }, env: {
+          CODEX_BRIDGE_OPEN_IN_APP: "1", CODEX_BRIDGE_ALLOWED_ROOTS: "/limited", CODEX_BRIDGE_THREAD_POLICY: "owned",
+          CODEX_BRIDGE_APPROVAL: "deny", CODEX_BRIDGE_SANDBOX: "read-only", CODEX_BRIDGE_DESKTOP_TASKS: "1",
+          CODEX_BRIDGE_AUTOSTART: "0", CUSTOM_TOKEN: "do-not-print",
+        } },
+      custom: { command: "custom", args: ["keep"] },
+    } };
+    const config = configWith(original);
+    const args = ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"];
+    const output = installOutput({ config, args, env: { CODEX_BRIDGE_OPEN_IN_APP: "1" } });
+    assert.doesNotMatch(output, /do-not-print|CUSTOM_TOKEN/);
+    assert.equal(JSON.parse(output).liveVerified, false);
+    const saved = JSON.parse(fs.readFileSync(config, "utf8"));
+    const stored = saved.mcpServers["codex-bridge-desktop"];
+    assert.equal(stored.env.CODEX_BRIDGE_OPEN_IN_APP, "0");
+    for (const [key, value] of Object.entries(original.mcpServers["codex-bridge-desktop"].env)) {
+      if (key !== "CODEX_BRIDGE_OPEN_IN_APP") assert.equal(stored.env[key], value);
+    }
+    assert.equal(stored.disabled, true);
+    assert.deepEqual(stored.permissions, original.mcpServers["codex-bridge-desktop"].permissions);
+    assert.deepEqual(saved.preferences, { ...original.preferences, menuBarEnabled: true });
+    assert.deepEqual(saved.mcpServers.custom, original.mcpServers.custom);
+    assert.equal(JSON.parse(installOutput({ config, args })).changed, false);
+    const explicit = install({ config, args: args.filter((arg) => arg !== "--setup"), env: { CODEX_BRIDGE_OPEN_IN_APP: "1" } });
+    assert.equal(explicit.mcpServers["codex-bridge-desktop"].env.CODEX_BRIDGE_OPEN_IN_APP, "1");
+  });
+
+  it("comprehensive setup refuses malformed native preferences before modifying registrations", () => {
+    for (const preferences of [null, [], "invalid"]) {
+      const original = { preferences, mcpServers: { other: { command: "keep" } } };
+      const config = configWith(original);
+      assert.throws(() => install({ config, args: ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"] }), /preferences must be a JSON object/);
+      assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), original);
+    }
+  });
+
+  it("setup retargets a renamed verified source checkout with an exact backup", () => {
+    const previous = path.join(sandbox, "renamed-desktop-source");
+    fs.mkdirSync(path.join(previous, "src"), { recursive: true });
+    fs.writeFileSync(path.join(previous, "package.json"), JSON.stringify({ name: "@danyiimp/codex-mcp-bridge", version: "1.26.0" }));
+    for (const name of ["index.mjs", "mcp-supervisor.mjs"]) fs.writeFileSync(path.join(previous, "src", name), "export {};\n");
+    const config = configWith({ mcpServers: { "codex-bridge-desktop": { command: process.execPath,
+      args: [path.join(previous, "src", "mcp-supervisor.mjs"), "index.mjs"], disabled: true,
+      env: { CODEX_BRIDGE_ALLOWED_ROOTS: "/limited", CODEX_BRIDGE_APPROVAL: "deny", CUSTOM_TOKEN: "preserve" } } } });
+    const before = fs.readFileSync(config);
+    const earlierBackup = `${config}.bak-${new Date().toISOString().slice(0, 10)}-codexbridge`;
+    const earlierContents = Buffer.from('{"older":true}\n');
+    fs.writeFileSync(earlierBackup, earlierContents);
+    const args = ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"];
+    const saved = install({ config, args }).mcpServers["codex-bridge-desktop"];
+    assert.deepEqual(saved.args, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
+    assert.equal(saved.disabled, true);
+    assert.equal(saved.env.CODEX_BRIDGE_ALLOWED_ROOTS, "/limited");
+    assert.equal(saved.env.CODEX_BRIDGE_APPROVAL, "deny");
+    assert.equal(saved.env.CUSTOM_TOKEN, "preserve");
+    const backups = fs.readdirSync(sandbox).filter(name => name.startsWith(`${path.basename(config)}.bak-`));
+    assert.equal(backups.length, 2);
+    assert.deepEqual(fs.readFileSync(earlierBackup), earlierContents);
+    const newestBackup = path.join(sandbox, backups.find(name => name !== path.basename(earlierBackup)));
+    assert.deepEqual(fs.readFileSync(newestBackup), before);
+    if (process.platform !== "win32") assert.equal(fs.statSync(newestBackup).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(installOutput({ config, args })).changed, false);
+    assert.equal(fs.readdirSync(sandbox).filter(name => name.startsWith(`${path.basename(config)}.bak-`)).length, 2);
+  });
+
+  it("refuses invalid requested names or conflicting shared entries without touching configuration", () => {
+    const unrelated = { mcpServers: { "codex-bridge-desktop": { command: "custom", args: ["custom.mjs"], env: { KEEP: "private" } } } };
+    const config = configWith(unrelated);
+    const before = fs.readFileSync(config, "utf8");
+    assert.throws(() => install({ config, args: ["--entry-name", "codex-bridge-desktop", "--quiet"] }), /unrecognized|customized/);
+    assert.equal(fs.readFileSync(config, "utf8"), before);
+    for (const args of [["--entry-name"], ["--entry-name", "other-server"]]) {
+      assert.throws(() => install({ config, args }), /--entry-name must be/);
+      assert.equal(fs.readFileSync(config, "utf8"), before);
+    }
+    const shadowing = { mcpServers: { "codex-bridge": { command: process.execPath, args: [path.join(root, "src", "index.mjs")] } } };
+    const shared = configWith(shadowing);
+    assert.throws(() => install({ config: shared, args: ["--entry-name", "codex-bridge-desktop"] }), /bridge entries/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(shared, "utf8")), shadowing);
+  });
+
+  it("does not apply a persisted full-access preference when explicitly creating the shared connector", () => {
+    const policyHome = fs.mkdtempSync(path.join(sandbox, "shared-access-"));
+    fs.writeFileSync(path.join(policyHome, "bridge-full-access.enabled"), "1");
+    const config = configWith(null);
+    const cfg = install({ config, args: ["--entry-name", "codex-bridge-desktop", "--quiet"], env: { CODEX_HOME: policyHome } });
+    const env = cfg.mcpServers["codex-bridge-desktop"].env;
+    assert.equal(env.CODEX_BRIDGE_APPROVAL_POLICY, "on-request");
+    assert.equal(env.CODEX_BRIDGE_ENFORCE_FULL_ACCESS, "0");
+    assert.equal(env.CODEX_BRIDGE_SANDBOX, "workspace-write");
+    assert.equal(fs.existsSync(path.join(policyHome, "config.toml")), false);
   });
 });

@@ -438,8 +438,13 @@ describe('Claude launch argument and profile boundaries', () => {
 
   it('runs CCS profiles through the CCS command with the selected instance root', async t => {
     const f = fixture(t);
-    const bin = path.join(f.directory, 'ccs-cli');
-    fs.writeFileSync(bin, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ args: process.argv.slice(2), config: process.env.CLAUDE_CONFIG_DIR, root: process.env.CCS_DIR, proxy: process.env.HTTPS_PROXY }));\n`, { mode: 0o755 });
+    const bin = path.join(f.directory, process.platform === 'win32' ? 'ccs.cmd' : 'ccs-cli');
+    const executable = process.platform === 'win32' ? path.join(f.directory, 'node_modules', '@kaitranntt', 'ccs', 'dist', 'ccs.js') : bin;
+    if (executable !== bin) {
+      fs.mkdirSync(path.dirname(executable), { recursive: true });
+      fs.writeFileSync(bin, 'stub');
+    }
+    fs.writeFileSync(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ args: process.argv.slice(2), config: process.env.CLAUDE_CONFIG_DIR, root: process.env.CCS_DIR, proxy: process.env.HTTPS_PROXY }));\n`, { mode: 0o755 });
     const previousBin = process.env.CCS_BIN;
     const previousProxy = process.env.HTTPS_PROXY;
     process.env.CCS_BIN = bin;

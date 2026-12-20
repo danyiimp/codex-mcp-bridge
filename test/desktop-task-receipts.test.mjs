@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs/promises";
+import { promises } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -18,6 +21,88 @@ function fixture(name) {
   const identity = store.key({ cwd: sandbox, prompt: "Private prompt that must never be saved", name });
   return { store, key: identity.key, receipt: { version: 1, ...identity, cwd: sandbox, state: "pending", startedAt: Date.now(), ...(name ? { name } : {}) } };
 }
+
+it("refuses ambiguous receipt directories before opening a lock", () => {
+  for (const directory of ["relative", path.parse(sandbox).root, sandbox + "/../other", sandbox + "/./receipts", sandbox + "/new\nline"]) {
+    assert.throws(() => new DesktopTaskReceipts({ directory }), /directory|path/);
+  }
+});
+
+it("preserves a replaced creation lock even when its token is copied", async () => {
+  const { store, key } = fixture();
+  const file = path.join(store.directory, `${key}.lock`);
+  let token;
+  await assert.rejects(store.withLock(key, async () => {
+    token = await fs.readFile(file, "utf8");
+    await fs.rename(file, `${file}.original`);
+    await fs.writeFile(file, token);
+  }), /lock changed/);
+  assert.equal(await fs.readFile(file, "utf8"), token);
+});
+
+it("preserves replacement locks whose file IDs collide as Numbers", async (t) => {
+  const { store, key } = fixture();
+  await store.ensureDirectory(true);
+  const file = path.join(store.directory, `${key}.lock`);
+  const probe = await fs.open(path.join(store.directory, "probe"), "wx");
+  const prototype = Object.getPrototypeOf(probe);
+  await probe.close();
+  const originalStat = prototype.stat;
+  const originalLstat = promises.lstat;
+  const ownedId = 9007199254740992n;
+  const replacementId = ownedId + 1n;
+  assert.equal(Number(ownedId), Number(replacementId));
+  const statMock = t.mock.method(prototype, "stat", async function (options) {
+    const info = await originalStat.call(this, options);
+    info.ino = options?.bigint ? ownedId : Number(ownedId);
+    return info;
+  });
+  const lstatMock = t.mock.method(promises, "lstat", async function (target, options) {
+    const info = await originalLstat.call(this, target, options);
+    if (target === file) info.ino = options?.bigint ? replacementId : Number(replacementId);
+    return info;
+  });
+  syncBuiltinESMExports();
+  let token;
+  try {
+    await assert.rejects(store.withLock(key, async () => {
+      token = await fs.readFile(file, "utf8");
+      await fs.rename(file, `${file}.original`);
+      await fs.writeFile(file, token);
+    }), /lock changed/);
+    assert.equal(await fs.readFile(file, "utf8"), token);
+  } finally {
+    statMock.mock.restore();
+    lstatMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+it("rejects receipt growth and disappearance during a bounded read", async (t) => {
+  for (const operation of ["grow", "remove"]) {
+    const { store, key, receipt } = fixture();
+    await store.write(key, receipt);
+    const file = path.join(store.directory, `${key}.json`);
+    const probe = await fs.open(file, "r");
+    const prototype = Object.getPrototypeOf(probe);
+    await probe.close();
+    const original = prototype.stat;
+    let changed = false;
+    const mock = t.mock.method(prototype, "stat", async function (...args) {
+      const info = await original.apply(this, args);
+      if (!changed) {
+        changed = true;
+        if (operation === "grow") await fs.appendFile(file, " ".repeat(70000));
+        else await fs.unlink(file);
+      }
+      return info;
+    });
+    try {
+      await assert.rejects(store.read(key), /unsafe or corrupt.*Do not resend/);
+      assert.equal(changed, true);
+    } finally { mock.mock.restore(); }
+  }
+});
 
 /**
  * Bounded by default so a wedged child fails the test instead of running to the
@@ -38,6 +123,20 @@ function child(code, args, { longLived = false } = {}) {
 }
 
 describe("durable Desktop task creation receipts", () => {
+  it("separates explicit request identities from titles and legacy keys and persists the request", async () => {
+    const { store } = fixture();
+    const requestId = randomUUID();
+    const args = { cwd: sandbox, prompt: "Initial brief", name: "Feature", requestId };
+    const identity = store.key(args);
+    assert.equal(store.key({ ...args, name: "Changed title", prompt: "Edited retry", requestId: requestId.toUpperCase() }).key, identity.key);
+    assert.notEqual(store.key({ ...args, requestId: randomUUID() }).key, identity.key);
+    assert.notEqual(store.key({ ...args, requestId: undefined }).key, identity.key);
+    await store.write(identity.key, { version: 1, ...identity, cwd: sandbox, name: args.name, state: "pending", startedAt: Date.now() });
+    assert.equal((await new DesktopTaskReceipts({ directory: store.directory }).read(identity.key)).requestId, requestId);
+    for (const invalid of ["", "not-a-uuid", null, 123]) assert.throws(() => store.key({ ...args, requestId: invalid }), /requestId must be a stable UUID/);
+    await assert.rejects(store.write(identity.key, { version: 1, ...identity, requestId: randomUUID(), cwd: sandbox, state: "pending", startedAt: Date.now() }), /unsafe or corrupt/);
+  });
+
   it("keys exact prompts and normalized explicit names without storing prompt text", async () => {
     const { store, key, receipt } = fixture();
     assert.notEqual(store.key({ cwd: sandbox, prompt: "one" }).key, store.key({ cwd: sandbox, prompt: "one " }).key);

@@ -6,8 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { it } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
-import { buildFrame } from '../src/peer-protocol.mjs';
+import { spawn } from 'node:child_process';
+import { readProcessStart, buildFrame } from '../src/peer-protocol.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -65,7 +65,7 @@ async function fixture(t) {
   await Promise.all([listen(receiver, claudeSocket), listen(relay, relayPath)]);
   const registry = path.join(root, '.claude/sessions');
   fs.mkdirSync(registry, { recursive: true });
-  const procStart = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).toString().trim();
+  const procStart = readProcessStart(process.pid);
   fs.writeFileSync(path.join(registry, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: claudeId, procStart, name: 'fixture-claude', cwd: root, entrypoint: 'cli', messagingSocketPath: claudeSocket }));
   const sessions = path.join(root, '.codex/sessions/2026/10/13');
   fs.mkdirSync(sessions, { recursive: true });

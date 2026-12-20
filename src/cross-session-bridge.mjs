@@ -9,7 +9,7 @@ import { NativeDesktopRelay, resolveRelayThreadId } from './native-relay.mjs';
 import { PeerEndpoint, listClaudeSessions, assertClaudeSessionProcess } from './peer-protocol.mjs';
 import { ReplyForwarder } from './reply-forwarder.mjs';
 import { createRuntimeState } from './runtime-state.mjs';
-import { createReloadControl } from './reload-control.mjs';
+import { createReloadControl, exitWhenClientCloses } from './reload-control.mjs';
 import { createCrossSessionTasks, buildOaiMessage } from './cross-session-tasks.mjs';
 import { assertCodexAvailable, assertCodexBudget } from './codex-usage-guard.mjs';
 import { readRemoteSession, remoteTransportStatus } from './remote-peers-client.mjs';
@@ -449,6 +449,11 @@ if (process.argv[2] === '--cli') {
 } else if (process.env.CROSS_SESSION_BRIDGE_DAEMON !== '1') {
   const mcp = createMcpServer(ownCaller);
   await mcp.connect(new StdioServerTransport());
-  mcp.server.onclose = () => { ownCaller.forwarder.close(); ownCaller.peer.stop(); };
+  const shutdown = exitWhenClientCloses({
+    prepare: () => ownCaller.peer.closeIntake(),
+    busy: () => inFlight ? 'Pending requests' : ownCaller.forwarder.forwardingReason(),
+    stop: async () => { ownCaller.forwarder.close(); ownCaller.peer.stop(); await ownCaller.peer.closed; },
+  });
+  mcp.server.onclose = () => { void shutdown.close('MCP transport closed'); };
   reload.listen();
 }

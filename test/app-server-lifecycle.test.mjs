@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { CodexAppServerClient } from "../src/app-server-client.mjs";
+import { CodexAppServerClient, readManagedRequirementsIssue } from "../src/app-server-client.mjs";
 import { runTurn } from "../src/turn.mjs";
 import { encodeFrame, startFakeAppServer } from "./helpers/fake-app-server.mjs";
 
@@ -27,7 +30,57 @@ async function fixture(options, action) {
   }
 }
 
+it("does not follow app-server health redirects", async () => {
+  let redirected = 0;
+  const server = createServer((request, response) => {
+    if (request.url === "/redirected") { redirected += 1; response.writeHead(200).end(); }
+    else response.writeHead(302, { Location: "/redirected" }).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const client = new CodexAppServerClient({ url: `ws://127.0.0.1:${server.address().port}`, autoStart: false });
+  try {
+    assert.equal(await client.isServerUp(), false);
+    assert.equal(redirected, 0);
+  } finally { client.close(); await new Promise(resolve => server.close(resolve)); }
+});
+
+it("revalidates a changed app-server URL before health requests", async t => {
+  const client = new CodexAppServerClient({ autoStart: false });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => { requests += 1; return { ok: true }; });
+  client.url = "ws://example.test:8791";
+  assert.equal(await client.isServerUp(), false);
+  assert.equal(requests, 0);
+});
+
 describe("app-server request lifecycle", () => {
+  it("reports invalid managed sandbox modes before launching Codex", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "codex-managed-policy-"));
+    const requirementsPath = join(directory, "requirements.toml");
+    try {
+      writeFileSync(requirementsPath, 'allowed_sandbox_modes = ["danger-full-access"]\n');
+      const attempts = [];
+      const client = new CodexAppServerClient({
+        autoStart: true,
+        codexBin: process.execPath,
+        requirementsPath,
+        log: (message) => attempts.push(message),
+      });
+      client.isServerUp = async () => false;
+      await assert.rejects(() => client.connect(), (error) => {
+        assert.equal(error.code, "INVALID_MANAGED_CONFIG");
+        assert.match(error.message, /must include "read-only"/);
+        return true;
+      });
+      assert.equal(attempts.filter((message) => message.startsWith("connect attempt")).length, 1);
+
+      writeFileSync(requirementsPath, 'allowed_sandbox_modes = ["read-only", "danger-full-access"]\n');
+      assert.equal(readManagedRequirementsIssue(requirementsPath), null);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("cleans failed sends without an unhandled rejection or process exit", () => {
     const script = `
       import { CodexAppServerClient } from ${JSON.stringify(clientModule)};

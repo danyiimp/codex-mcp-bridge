@@ -130,7 +130,7 @@ try {
     } elseif ($before.Status -eq 'missing') {
         Write-Host "Successfully installed: @danyiimp/codex-mcp-bridge v$($after.Version)"
     } elseif ($before.Version -ceq $after.Version) {
-        Write-Host "Already up to date: @danyiimp/codex-mcp-bridge v$($after.Version)"
+        Write-Host "Installation completed: @danyiimp/codex-mcp-bridge v$($after.Version) (version unchanged)"
     } else {
         Write-Host "Successfully updated: @danyiimp/codex-mcp-bridge v$($before.Version) -> v$($after.Version)"
     }

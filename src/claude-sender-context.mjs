@@ -1,17 +1,48 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { listClaudeSessions } from "./peer-protocol.mjs";
+import { linuxProcessIdentity, listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
 
 const execute = promisify(execFile);
 const MAX_ANCESTORS = 8;
+const INSPECTION_OUTPUT_LIMIT = 16384;
+const activeInspectors = new Set();
+const pendingAncestryReads = new WeakMap();
+let inspectorsStopping = false;
+
+export async function stopProcessInspectors() {
+  inspectorsStopping = true;
+  await Promise.all([...activeInspectors].map((inspector) => inspector.stop()));
+}
+
+/**
+ * The five-second deadline is what keeps the caller check fail-closed: a read
+ * that cannot answer in time leaves the caller unverified. On Windows the read
+ * runs in a fresh Windows PowerShell that must first compile its Toolhelp
+ * helper, and the deadline used to cover that startup too. Starting is the
+ * machine's cost, not the read's: CI refused callers with INSPECTION_TIMEOUT
+ * both before the script had begun (5,036ms) and while the helper was still
+ * compiling (5,017ms), a cold start here has been measured between 5s and 15s,
+ * and the read itself takes milliseconds once the helper exists.
+ *
+ * The helper therefore reports on stderr when it is ready, and the five-second
+ * deadline starts there. Getting ready has its own ceiling, so a whole read
+ * still ends within the 30s the bridge gives its other PowerShell identity
+ * reads (peer-protocol.mjs). Either expiry kills the process and refuses the
+ * caller; nothing is read before the helper is ready, so the wait adds no
+ * staleness.
+ */
+const INSPECTION_TIMEOUT_MS = 5000;
+const INSPECTOR_START_TIMEOUT_MS = 25000;
+const INSPECTOR_READY_MARKER = "BRIDGE_ANCESTRY_READY";
 const WINDOWS_ANCESTRY_SOURCE = `
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class ClaudeProcessAncestry {
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -83,6 +114,17 @@ public static class ClaudeProcessAncestry {
     }
     return rows.ToArray();
   }
+
+  public static string ReadJson(uint firstPid, int limit) {
+    var json = new StringBuilder("[");
+    foreach (var row in Read(firstPid, limit)) {
+      if (json.Length > 1) json.Append(',');
+      json.Append(@"{""pid"":").Append(row.pid.ToString(CultureInfo.InvariantCulture))
+        .Append(@",""parentPid"":").Append(row.parentPid.ToString(CultureInfo.InvariantCulture))
+        .Append(@",""processStart"":""").Append(row.processStart).Append(@"""}");
+    }
+    return json.Append(']').ToString();
+  }
 }`;
 
 function parseWindowsAncestry(stdout, parentPid, limit) {
@@ -105,26 +147,127 @@ function parseWindowsAncestry(stdout, parentPid, limit) {
   return rows;
 }
 
-export async function readProcessAncestry({ parentPid = process.ppid, platform = process.platform, maxDepth = MAX_ANCESTORS, run = execute } = {}) {
+/**
+ * Runs a process the way execFile does - the same stdout and stderr strings,
+ * maxBuffer limit, and exit-code and spawn errors - except that `timeout`
+ * starts once `readyMarker` appears on stderr, and `startupTimeout` bounds the
+ * time before it. An expiry kills the process and rejects with ETIMEDOUT and
+ * the phase that ran out. The result also carries the pid, readyAfterMs and
+ * elapsedMs so tests can report where the time went.
+ */
+export function runProcessInspector(command, args, { timeout, startupTimeout, readyMarker, maxBuffer = Infinity, windowsHide = true } = {}) {
+  if (inspectorsStopping) return Promise.reject(Object.assign(new Error("Process inspection is shutting down"), { code: "ABORT_ERR" }));
+  return new Promise((resolve, reject) => {
+    const started = performance.now();
+    const child = spawn(command, args, { windowsHide, stdio: ["ignore", "pipe", "pipe"] });
+    const output = { stdout: [], stderr: [] };
+    const size = { stdout: 0, stderr: 0 };
+    let readyAfterMs = null;
+    let settled = false;
+    let timer;
+    let failure;
+    let killTimer;
+    let closeTimer;
+    let resolveClosed;
+    const closed = new Promise((resolve) => { resolveClosed = resolve; });
+    const inspector = { stop: () => {
+      fail(Object.assign(new Error("Process inspection cancelled during shutdown"), { code: "ABORT_ERR" }));
+      return closed.then((error) => { if (error) throw error; });
+    } };
+    activeInspectors.add(inspector);
+    const text = (stream) => Buffer.concat(output[stream]).toString("utf8");
+    const settle = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      clearTimeout(closeTimer);
+      activeInspectors.delete(inspector);
+      resolveClosed(error?.cleanupFailed ? error : null);
+      const result = { stdout: text("stdout"), stderr: text("stderr"), pid: child.pid, readyAfterMs, elapsedMs: Math.round(performance.now() - started) };
+      if (error) reject(Object.assign(error, result));
+      else resolve(result);
+    };
+    const fail = (error) => {
+      if (settled || failure) return;
+      failure = error;
+      clearTimeout(timer);
+      closeTimer = setTimeout(() => settle(Object.assign(failure, { cleanupFailed: true, message: `${failure.message}; helper ${child.pid} did not close within 5000 ms after termination` })), 5000);
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        killTimer = setTimeout(() => child.kill("SIGKILL"), 250);
+      }
+    };
+    const arm = (phase, ms) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fail(Object.assign(new Error(`Process inspection ${phase} deadline elapsed`), { code: "ETIMEDOUT", phase, killed: true, signal: "SIGTERM" })), ms);
+    };
+    if (readyMarker) arm("startup", startupTimeout);
+    else arm("inspection", timeout);
+    for (const stream of ["stdout", "stderr"]) {
+      child[stream].on("data", (chunk) => {
+        if (settled || failure) return;
+        output[stream].push(chunk);
+        size[stream] += chunk.length;
+        if (size[stream] > maxBuffer) return fail(Object.assign(new RangeError(`${stream} maxBuffer length exceeded`), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }));
+        if (stream === "stderr" && readyMarker && readyAfterMs === null && text("stderr").includes(readyMarker)) {
+          readyAfterMs = Math.round(performance.now() - started);
+          arm("inspection", timeout);
+        }
+      });
+    }
+    child.on("error", fail);
+    child.on("close", (code, signal) => settle(failure ?? (code === 0 ? null : Object.assign(new Error(`Process inspection exited with ${signal ?? code}`), { code, signal }))));
+  });
+}
+
+export async function readProcessAncestry({ parentPid = process.ppid, platform = process.platform, maxDepth = MAX_ANCESTORS, run } = {}) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0 || parentPid > 0xffffffff) return [];
   const limit = Number.isInteger(maxDepth) && maxDepth > 0 ? Math.min(maxDepth, MAX_ANCESTORS) : MAX_ANCESTORS;
-  const options = { timeout: 5000, maxBuffer: 16384, windowsHide: true };
+  const inspector = run ?? (platform === "win32" ? runProcessInspector : execute);
+  let pending = pendingAncestryReads.get(inspector);
+  if (!pending) {
+    pending = new Map();
+    pendingAncestryReads.set(inspector, pending);
+  }
+  const key = JSON.stringify([platform, parentPid, limit, platform === "win32" ? process.env.SystemRoot ?? "C:\\Windows" : null]);
+  let inspection = pending.get(key);
+  if (!inspection) {
+    inspection = inspectProcessAncestry({ parentPid, platform, limit, run: inspector }).finally(() => {
+      if (pending.get(key) === inspection) pending.delete(key);
+      if (pending.size === 0) pendingAncestryReads.delete(inspector);
+    });
+    pending.set(key, inspection);
+  }
+  return (await inspection).map((row) => ({ ...row }));
+}
+
+async function inspectProcessAncestry({ parentPid, platform, limit, run }) {
   if (platform === "win32") {
     const shell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = `$ErrorActionPreference='Stop'; $PSModuleAutoLoadingPreference='None'; Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop; Add-Type -TypeDefinition @'\n${WINDOWS_ANCESTRY_SOURCE}\n'@\nConvertTo-Json -InputObject @([ClaudeProcessAncestry]::Read(${parentPid},${limit})) -Compress`;
-    const { stdout } = await run(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], options);
+    const script = `$ErrorActionPreference='Stop'; $PSModuleAutoLoadingPreference='None'; Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop; Add-Type -TypeDefinition @'\n${WINDOWS_ANCESTRY_SOURCE}\n'@\n[Console]::Error.WriteLine('${INSPECTOR_READY_MARKER}')\n[Console]::Out.Write([ClaudeProcessAncestry]::ReadJson(${parentPid},${limit}))`;
+    const { stdout } = await run(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+      timeout: INSPECTION_TIMEOUT_MS, startupTimeout: INSPECTOR_START_TIMEOUT_MS, readyMarker: INSPECTOR_READY_MARKER, maxBuffer: INSPECTION_OUTPUT_LIMIT, windowsHide: true,
+    });
     return parseWindowsAncestry(stdout, parentPid, limit);
   }
   const rows = [];
   const seen = new Set();
   let next = parentPid;
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + INSPECTION_TIMEOUT_MS;
   while (next > 0 && !seen.has(next) && rows.length < limit) {
     seen.add(next);
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("process inspection deadline elapsed");
+    if (platform === "linux" && run === execute) {
+      const row = linuxProcessIdentity(next);
+      if (!row) throw new Error("Unverified Linux process ancestry");
+      rows.push(row);
+      next = row.parentPid;
+      continue;
+    }
     const { stdout } = await run("/bin/ps", ["-p", String(next), "-o", "pid=,ppid=,lstart="], {
-      ...options, timeout: remaining, env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      timeout: remaining, maxBuffer: INSPECTION_OUTPUT_LIMIT, windowsHide: true, env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     });
     const match = stdout.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
     if (!match) break;
@@ -140,6 +283,7 @@ function senderResult(status, reason, values = {}) {
 }
 
 function senderFailureCode(error) {
+  if (error?.code === "ETIMEDOUT" && error.phase === "startup") return "INSPECTOR_START_TIMEOUT";
   if (error?.code === "ETIMEDOUT" || (error?.killed && ["SIGTERM", "SIGKILL"].includes(error.signal))) return "INSPECTION_TIMEOUT";
   if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "OUTPUT_LIMIT";
   if (["ENOENT", "EACCES", "EPERM"].includes(error?.code)) return error.code;
@@ -148,7 +292,18 @@ function senderFailureCode(error) {
   return "UNAVAILABLE";
 }
 
-export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext } = {}) {
+const METADATA_FAILURE_CODES = new Set(["METADATA_CHANGED", "FILE_LIMIT", "IDENTITY_LIMIT", "SCAN_LIMIT", "UNREADABLE_METADATA", "MISSING", "MISMATCH", "AMBIGUOUS", "UNAVAILABLE"]);
+const INSPECTION_FAILURE_CODES = new Set(["INSPECTOR_START_TIMEOUT", "INSPECTION_TIMEOUT", "OUTPUT_LIMIT", "ENOENT", "EACCES", "EPERM", "NATIVE_EXIT", "INVALID_JSON", "UNAVAILABLE"]);
+
+function safeSenderDiagnostic(diagnostic) {
+  if (!diagnostic || typeof diagnostic !== "object") return null;
+  const { stage, code } = diagnostic;
+  if (stage === "task_metadata" && (METADATA_FAILURE_CODES.has(code) || INSPECTION_FAILURE_CODES.has(code))) return { stage, code };
+  if (["session_registry", "process_inspection", "ancestry_validation"].includes(stage) && INSPECTION_FAILURE_CODES.has(code)) return { stage, code };
+  return null;
+}
+
+export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, includePermissions = false } = {}) {
   if (account?.status !== "verified" || !account.fingerprint) return senderResult("unavailable", "The calling Claude account is not verified.");
   let stage = "session_registry";
   try {
@@ -168,16 +323,22 @@ export async function readClaudeSenderContext({ account, parentPid = process.ppi
     }
     const sessions = registered.filter((session) => session.entrypoint === "claude-desktop" && session.alive && seen.has(session.pid));
     if (sessions.length > 1) return senderResult("ambiguous", "Multiple registered Claude Desktop sessions appear in this MCP process's ancestry.");
-    if (!sessions.length) return senderResult("unavailable", "This MCP process has no registered Claude Desktop Code session in its parent ancestry. Reconnect the bridge inside the intended existing Code task.");
+    if (!sessions.length) return senderResult("unavailable", "This MCP process has no registered Claude Desktop Code session in its parent ancestry. Check the user-level Claude Code registration: a shared Desktop MCP entry cannot identify the sending Code task. Reload the existing task after correcting registration; View > Reload may refresh only the page. Do not substitute another session or disable sender verification.");
     const session = sessions[0];
     const process = ancestry.find((entry) => entry.pid === session.pid);
     if (session.processStart && session.processStart !== process.processStart) return senderResult("unavailable", "The calling Claude session's registered process identity changed.");
     stage = "task_metadata";
     const context = readContext(session, { account });
-    if (context.status !== "matched") return senderResult("unavailable", "The calling Claude Code session is not confirmed in the currently signed-in account.");
+    if (context.status !== "matched") {
+      const code = context.diagnostic?.stage === "task_metadata" && METADATA_FAILURE_CODES.has(context.diagnostic.code)
+        ? context.diagnostic.code
+        : ["missing", "mismatch", "ambiguous"].includes(context.status) ? context.status.toUpperCase() : "UNAVAILABLE";
+      return senderResult("unavailable", `The calling Claude Code session is not confirmed in the currently signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
+    }
     return senderResult("verified", "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
       pid: session.pid, sessionId: session.sessionId, taskId: context.taskId, cwd: context.cwd,
       processStart: process.processStart, accountFingerprint: account.fingerprint,
+      ...(includePermissions ? { mode: context.permissionClass, permissionMode: context.permissionMode } : {}),
       lineage: ancestry.map((entry) => ({ ...entry })),
     });
   } catch (error) {
@@ -190,6 +351,8 @@ export function requireClaudeSenderContext(sender) {
   if (sender?.status !== "verified") {
     const error = new Error(sender?.reason ?? "The calling Claude Desktop Code session is unverified.");
     error.code = "CLAUDE_SENDER_CONTEXT_UNVERIFIED";
+    const diagnostic = safeSenderDiagnostic(sender?.diagnostic);
+    if (diagnostic) error.diagnostic = diagnostic;
     throw error;
   }
   return sender;

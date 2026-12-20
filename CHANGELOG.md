@@ -2,7 +2,7 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [2.8.1-csb.1] - 2026-12-20
 
 ### Added
 
@@ -13,6 +13,1267 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 - Codex Desktop 26.1007 rejected every relay dispatch with `Invalid app tool request`: `tools/call` now requires `callerSource`, which the relay sends as `codex`.
 - `list_oai_sessions` failed with an oversized relay frame once Desktop started returning the whole first prompt as each task title; the companion shortens titles in `list_threads` to 200 characters.
 - The native relay companion is no longer hosted by the shared daemon: Codex Desktop refuses native tools pipe clients outside its own signed process tree, so the companion stays a child of the Desktop app-server.
+
+## [2.8.1] - 2026-12-19
+
+### Added
+
+- On macOS, the Claude Desktop handshake opens the directory through File → Open Folder so Code can honor saved trust on first use. It verifies the native file URL, the local Code draft and the foreground window. Unrelated dialogs and drafts are left alone.
+- Claude records the exact child folder even if the Git checkout is already trusted. A delayed acknowledgement retains the original trust result and a matching interrupted draft can resume under the same request ID.
+- Mac handoffs allow up to two minutes for a cold Claude Code startup or creation of a missing Codex workspace. The macOS Desktop installer adds a 360-second timeout for the Claude bridge if none was configured.
+- A cancelled MCP request no longer prevents an idle worker from updating. A confirmed local failure before a Codex creation was dispatched can be retried with the same request ID and prompt. An uncertain write continues to block duplicate creation.
+
+### Verification and limits
+
+Live macOS checks confirmed workspace creation and delivery in both Desktop apps. The apps were signed in and running, with no destination folder or session prepared. The folder picker may appear briefly. The Claude handoff requires macOS Accessibility access for the sending app.
+
+## [2.8.0] - 2026-12-19
+
+### Added
+
+- Local Desktop handoffs on Windows and macOS can create missing directories inside the verified sender's project and save trust for the exact workspace. Set `prepareProject: false` to disable automatic preparation. Existing grants, revocations and host permissions still apply.
+- `start_codex_thread` and `delegate_to_codex` can open a missing local Codex project. The bridge checks the exact path in Desktop's project list before sending the prompt.
+- `send_to_claude_session` can start a Claude Desktop Code conversation when `target: "auto"` finds no running session in `expectedCwd` and no task is pinned. Use `target: "new"` for independent work. The bridge submits a one-time handshake automatically and delivers the brief through the verified relay. Keep the same `requestId` UUID when checking an uncertain creation. Pinned tasks retain their existing delivery and queue rules.
+
+### Verification and limits
+
+Live Windows checks confirmed first delivery in each direction, automatic creation of missing directories, exact project registration, saved workspace trust and reuse of the original message ID on a retry. macOS checks used simulated Accessibility controls. Starting a Claude session opens a visible draft and requires accessible Desktop controls. An unrelated dialog or unsent draft can prevent creation. Existing conversations continue to use their native endpoints.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.7.16] - 2026-12-15
+
+### Security
+
+- On Windows, Claude configuration discovery, Codex Desktop detection and navigation, and fleet inventory now resolve PowerShell through the operating system. Caller-supplied environment settings cannot select the executable. Windows inventory also stops forwarding the caller's environment to PowerShell.
+
+### Fixed
+
+- The hosted analytics refresh reads large histories by Git blob SHA when GitHub omits the file contents. An incomplete or invalid response stops publication before any existing history is overwritten.
+
+Run `node --test test/platform.test.mjs test/fleet-host.test.mjs test/refresh-hosted-analytics.test.mjs` in the checkout to verify the changes. Windows probes require Windows PowerShell. Analytics still reports unavailable upstream sources separately.
+
+## [2.7.15] - 2026-12-15
+
+### Fixed
+
+- Background Codex workers now let the CLI reconnect or switch transports within the original turn. The bridge sends the prompt once and still requires a completed turn and a successful process exit. Authentication, permission and configuration failures still stop the worker immediately.
+- Failure receipts now include a short, redacted CLI diagnostic when available. Each startup check has 30 seconds to finish, reducing false authentication failures on busy machines.
+
+Verify with `node --test test/background-codex-worker.test.mjs` in the source checkout. The tests simulate CLI events, including exhausted retries. The worker deadline still applies during reconnects.
+
+## [2.7.14] - 2026-12-15
+
+### Fixed
+
+- Sending a follow-up to a busy Codex Desktop chat now gives sender and project verification the full bounded dispatch budget. A short reply wait starts after verification. The relay checks task identity without loading conversation history and distinguishes a deadline before writing from a missing acknowledgement after writing.
+
+## [2.7.13] - 2026-12-13
+
+### Fixed
+
+- On Windows, creating a Codex Desktop task could fail with `IdentityNotMappedException` before dispatch even when the signing key belonged to the current user. The bridge now verifies the owner and access rules directly by SID. It still rejects access granted to another user and never resends an earlier request.
+- Windows tests cover an unavailable account name, reading a signed receipt after restart, and rejecting extra permissions. To verify the upgrade, check the relay version and use a new task with a distinct title.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.7.11] - 2026-12-11
+
+### Fixed
+
+- Follow-ups to an open Codex Desktop thread can recover when a previously working native connection stops answering. The bridge retries a project or thread lookup once on a fresh connection and lets earlier sends finish on their original connection. A send whose delivery is uncertain is never replayed.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.7.9] - 2026-12-10
+
+### Fixed
+
+- A Claude Desktop reply can now settle its original delivery after automatic context compaction records an in-memory logical parent after the last saved message or omits an informational window-size notice from the preserved list. The bridge follows the verified saved ancestry and still requires a final reply before admitting a separate follow-up.
+
+## [2.7.8] - 2026-12-07
+
+### Fixed
+
+- Antigravity Desktop can list, read and send to Codex Desktop tasks through `agent-bridge` when Claude Desktop is not signed in on the machine. Codex destinations now require only a verified Codex account, and the native relay binds those operations to the Codex account alone. Claude destinations still require both accounts. Before this release, every Codex operation failed with `BRIDGE_ACCOUNT_UNVERIFIED` naming the Claude account ([#226](https://github.com/buidangminh23/codex-mcp-bridge/issues/226)).
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then restart Codex Desktop and Antigravity Desktop so the relay and `agent-bridge` load the new version.
+
+## [2.7.7] - 2026-12-04
+
+### Fixed
+
+- Antigravity Desktop 2.38 can verify senders when a migrated permission preset replaces the explicit artifact review setting. Turbo permits unattended handoffs only when the other native policies also allow them. Default, Auto and Request Review use prompting ([#223](https://github.com/buidangminh23/codex-mcp-bridge/issues/223)).
+
+## [2.7.6] - 2026-11-30
+
+### Fixed
+
+- The Claude bridge now respects `CLAUDE_CONFIG_DIR`. Peer registrations, peer keys, transcripts and the user-level `crossSessionInbound` setting are read from the same Claude Code profile instead of always from `~/.claude`, so senders on a relocated profile are verified, recipients are found and replies are observed. Supervised Windows workers fall back to the user-scope `CLAUDE_CONFIG_DIR` when the MCP host omits it; without any override the default stays `~/.claude` ([#222](https://github.com/buidangminh23/codex-mcp-bridge/pull/222), thanks @jamesmendax).
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then restart the MCP clients.
+
+## [2.7.5] - 2026-11-25
+
+### Fixed
+
+- Antigravity Desktop can now verify an outbound sender when the project stores its workspace as a plain folder. Both plain folders and Git folders must match the exact conversation workspace. Ambiguous folder definitions are rejected. Run `agent_bridge_status` inside the originating conversation to check its identity before sending.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.7.4] - 2026-11-24
+
+### Fixed
+
+- Windows: the native relay reaches Codex Desktop 26.1120 again. That release starts the app-server from a Desktop helper process, while the main Desktop process still owns the native tools pipe, so relay discovery stopped at the helper, rejected the pipe and every Claude-to-Codex send failed with `RELAY_UNREACHABLE`. Discovery now accepts up to two Desktop processes from the same verified Codex package and a pipe owned by either of them. Pipes owned by any other process, other packages, other Desktop versions or deeper chains are still rejected.
+
+## [2.7.3] - 2026-11-24
+
+### Fixed
+
+- Setup no longer fails when Antigravity has created `~/.gemini/config/mcp_config.json` as an empty file before any MCP server is configured. An empty or whitespace-only configuration file (with or without a byte order mark) is now read as an empty object by the setup check, the Antigravity installer and the background relay registration, so `codex-bridge-setup` registers `agent-bridge` and `worker-relay` instead of reporting `Unexpected end of JSON input` or `WORKER_MCP_CONFIG_INVALID` ([#217](https://github.com/buidangminh23/codex-mcp-bridge/issues/217)).
+
+## [2.7.2] - 2026-11-22
+
+### Fixed
+
+- Fleet process labels use known operations and script names to keep private paths and arbitrary arguments out of the dashboard. macOS and Linux process detection now handles executable paths containing spaces.
+- The fleet dashboard requests compact relay receipts, reports failed scans, drops offline hosts from live activity, and opens the selected background task even when a previous filter hid it.
+- Antigravity accepts the advertised `codex-desktop` and `claude-desktop` destinations for listing, reading and sending. Short destination names and existing receipts remain compatible.
+- Hosted analytics uses a separate credential for traffic so a rejected traffic token leaves repository and release statistics available.
+
+## [2.7.1] - 2026-11-20
+
+### Fixed
+
+- `antigravity_bridge_status` now names the Claude destination `claude-desktop`, the same name that `agent_bridge_status` inside Antigravity reports. Both always meant a live Claude Desktop Code session in the sender's project; only the label differed.
+
+## [2.7.0] - 2026-11-20
+
+### Added
+
+- The fleet dashboard shows what is running in the background on each computer: background relay workers, Codex and Claude runs started without a window, CI and test runners, local dev servers, scripts and MCP servers. Each row shows the agent, memory, CPU and uptime. A machine inspector tab and a fleet-wide panel can be filtered by machine.
+- Only a short label is shown for each process, such as "Codex App Server" or "Node Test Runner". Full command lines, which can contain tokens or paths, never leave the machine.
+
+### Verification and limits
+
+- The full suite passes locally with 2,185 tests and 58 skipped.
+- Reading processes is supported on Windows, macOS and Linux. Other platforms show a notice instead of a list.
+
+## [2.6.0] - 2026-11-20
+
+### Added
+
+- The fleet dashboard has a light and dark theme, a cluster overview strip, platform icons, Git revision and clean-checkout status, and a memory meter that marks the configured free-RAM floor.
+- A machine inspector lists the AI sessions and the open desktop windows of each computer, with a filter, a manual reload and a quick dispatch to that machine.
+- Operators can probe every machine immediately, delete finished jobs one at a time or prune them together. Queued, running and uncertain jobs are never removed.
+- Jobs can be searched, filtered by agent and status, cloned, re-run and exported as a Markdown report. Multi-step jobs show their progress, and an uncertain receipt can be checked again.
+- Built-in and saved job templates, step reordering, a live UTF-8 size counter, Ctrl+Enter to submit, desktop notifications on completion and keyboard shortcuts.
+
+### Fixed
+
+- Opening the dashboard keeps the private sign-in link on Windows and across open tabs.
+- On every platform the browser opener receives the sign-in link through its environment instead of its command line.
+
+### Verification and limits
+
+- The full suite passes locally with 2,183 tests and 58 skipped. CI passes on Windows, macOS and Linux with Node 22 and 24.
+- The macOS and Linux browser opener was not run on a real desktop for this release.
+
+## [2.5.1] - 2026-11-19
+
+### Fixed
+
+- The bridge tools no longer go missing from a session that started while the computer was busy, most often right after sign-in. Before answering the MCP handshake, the bridge verified its runtime copy with about 15,000 file operations on the main thread. That takes 0.3 seconds on an idle machine, but in one Claude Desktop log 95 of about 500 starts took more than 10 seconds and 31 took more than 30 seconds, up to 90 seconds. Claude Code gives a server 30 seconds to connect, so those sessions started without the bridge and every send from them failed until the session was reopened.
+- The bridge now answers the handshake and the first tool list from a copy saved by the previous start of the same installation and settings, then finishes verification on a second thread and starts the worker. Tool calls wait for the verified worker, so no bridge code runs before verification. If the worker reports different tools, the client receives a tool list change notification.
+
+### Verification and limits
+
+- Tests cover the early answer while a slow worker starts, the corrected tool list, the switch, and preparation on a second thread. They fail against the previous supervisor. The full suite passes with 2,182 tests.
+- Measured on Windows with the real `index.mjs`: the handshake took 7,385 ms on the first start and 52 to 58 ms on later starts.
+- The first start after an installation or a settings change has no saved copy and waits as before. Set `CODEX_BRIDGE_EARLY_HANDSHAKE=0` to always wait. Hardened mode always waits.
+- A start that the operating system itself delays before the bridge process runs is not affected by this change.
+
+## [2.5.0] - 2026-11-19
+
+- Claude Desktop Code, Codex Desktop and Antigravity Desktop sessions can hand authorized work to an idle native session on another configured computer. The caller can select a machine, assistant or exact session, or let available memory and recipient eligibility determine the destination.
+- The source and destination record the request before dispatch. The original conversation can read its reply using the same request ID after a delay or a lost connection.
+- Existing POSIX host profiles work for session routing. A Windows SSH destination can use the installed worker relay with an explicit project mapping.
+
+## [2.4.0] - 2026-11-19
+
+- The fleet dashboard shows the AI sessions for the selected project on each computer. Operators can check which machine and assistant are working on a task.
+- Schedule jobs by available RAM across local and SSH workers. Each step keeps its original worker receipt, and later steps can move between clean checkouts at the same Git revision.
+- Open a separate dashboard for each machine or connect to its remote desktop to view and control the screen.
+
+## [2.3.2] - 2026-11-06
+
+### Fixed
+
+- An update no longer stops the background relay on a machine with more than one Node installation. Setup moved the relay to whichever Node ran the updater, so it had to re-register the relay's scheduled task. When that task belongs to Administrators, a normal terminal gets `Access denied`, and the update failed with `UPDATE_SETUP_INCOMPLETE` after npm had already replaced the package the relay was running from. The relay stayed down until someone repaired it. Setup now keeps the Node the relay already uses, as long as that Node still exists, runs, and meets the package's `engines` requirement.
+- `codex-bridge-update` no longer refuses with `UPDATE_DOWNGRADE_REFUSED` when an older copy comes first on `PATH` and a newer bridge is installed. That older copy hands the update to the newer one, or installs the latest published version first if there is a newer one. Refusal still applies when no handover is possible.
+- A failed handover now reports the reason from the updater that took over, instead of only `EXIT_1`.
+
+### Verification and limits
+
+- Tests cover keeping the relay's Node, moving away from one that is too old, broken or removed, the handover from an older copy with and without npm access, and the reported reason. Reverting each change turns its tests red.
+- A copy older than this version still refuses as before, so an older copy that cannot be overwritten has to be updated once from an administrator terminal, or bypassed with `npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update --user`.
+- A relay task that belongs to Administrators still cannot be changed from a normal terminal. This only matters if the relay's Node or package folder has to change, and the update then still fails with `TASK_SCHEDULER_UNAVAILABLE`.
+
+## [2.3.1] - 2026-11-06
+
+### Fixed
+
+- A relay call no longer fails with `BRIDGE_ACCOUNT_CHANGED` because Claude Desktop touched an unrelated file in its data directory. The account reader compared the directory's modification time, so any file created or removed there during a read counted as an account change. It now compares the directory's identity, and the account file's own version and contents still have to match. If a read still catches the account file mid-change, it reads again up to three more times over about 75 ms before reporting the account as unavailable.
+
+### Verification and limits
+
+- With a process creating and removing a file in the data directory every 5 ms, 125 of 1,500 reads failed on 2.3.0 and 0 of 3,000 failed on this version. Tests cover unrelated directory changes, a replaced directory, an account changing once during a read, and a file that stays unreadable.
+- An account that is really signed out or changed is still reported, and a second data directory with account state appearing during a read is still reported as `ambiguous`, with no account selected.
+
+## [2.3.0] - 2026-11-06
+
+### Fixed
+
+- The background relay no longer inherits `CLAUDE_DESKTOP_USER_DATA` from its long-running service. A service started before Claude Desktop moved its data kept the old path for days, could not read the Claude account, and failed every Claude to Codex call with `BRIDGE_ACCOUNT_CHANGED` while its status still said `listening`. The daemon now finds the data directory itself. An explicit value is saved for it only when it selects a different directory that holds account state, and an explicit value stays authoritative everywhere else.
+- `BRIDGE_ACCOUNT_CHANGED` now names the provider and the reason when an account could not be read, instead of only saying it changed.
+- `codex-bridge-update` no longer reinstalls its own version when a newer one is published. It installs the latest version and hands the update over to it. If npm cannot be reached it continues with its own version and says so.
+- Setup replaces a `CLAUDE_DESKTOP_USER_DATA` value, from the shell or saved in a Claude or Codex entry, that points at a directory without account state. A value that still holds account state is kept.
+
+### Added
+
+- Queued delivery to a dormant Claude session now works with a project policy. It was switched off for the whole mode, so a machine using `bridge-projects` got `CLAUDE_SESSION_NOT_READY` even with `crossSessionInbound` set to `accept`. The policy must authorize the sender and the recipient directory, and both are checked again when the message is queued, immediately before it is written, and when its receipt is read. A grant revoked while a message waits ends it as `refused` with `CLAUDE_QUEUE_SCOPE_REVOKED`. Hardened deployments still do not use queued delivery.
+- `codex-bridge-update` now updates every other installation it finds on `PATH` or in a client's saved entry, waits up to a minute for running workers and the relay daemon to load the new version, and sends a read-only request through the relay to Codex Desktop. The result reports all three. An installation it cannot write is named, with the error, and does not fail the update.
+- Setup records the installed bridge in `bridge-current-install.json` under the Codex home. A supervisor started from another installation moves its worker to that one when it is at least as new, so a client that still points at a leftover copy, or a copy in a folder that needs administrator rights, gets the new version without a restart. Hardened deployments and checkouts do not follow it.
+
+### Verification and limits
+
+- Tests cover each of these paths, including a supervisor moving between installations and a project policy revoked while a message waits. The fixes were run on the Windows machine where the failure occurred.
+- A conversation already open in Codex Desktop can keep its old tool list, because Codex does not refresh it for that conversation. The tools it already has use the new version; a new tool needs a new conversation.
+- A supervisor process keeps its own code until its app restarts; only its worker moves. The Antigravity sidecar runs directly from its installation and also needs an Antigravity restart.
+- Installations older than this version do not read `bridge-current-install.json`, so the first update to it relies on updating those copies directly. An older `codex-bridge-update` still reinstalls itself: for this first update run `npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update`.
+
+## [2.2.0] - 2026-11-06
+
+### Added
+
+- `send_to_claude_session` can now queue a message for a Claude Desktop session that is not running. With `target: "auto"`, the exact `expectedTaskId` and a recipient `crossSessionInbound` of `accept`, it returns `status: "queued"` and `sent: false` instead of `CLAUDE_SESSION_NOT_READY`. The `codex-bridge` process inside that session delivers the message when the user next opens it. Nothing opens or wakes the session, and the composer and the Claude Desktop interface are not used.
+- `read_claude_delivery` accepts the returned `queueId` and reports `queued`, `dispatching`, `sent_unconfirmed`, `reply_received`, `refused`, `expired` or `unknown`.
+
+### Changed
+
+- The rule against using another process to make a blocked send succeed now has one exception, approved by the owner: this queued delivery. It claims no sender class, because the sending turn has ended, and it requires the recipient's explicit `accept`, which is checked again immediately before the write.
+
+### Verification and limits
+
+- Tests cover the store, dedupe, limits, expiry, file permissions, malformed and symlinked entries, ordering, at-most-once handling, policy and directory changes at delivery, and the queued result through the real tool. On macOS a frame without `from-mode` was written into a live Claude Desktop session, which showed it as a message from another session.
+- Delivery can start a turn as soon as the session opens, without anyone reading the message first. A recipient that uses `hold`, `refuse` or no explicit setting keeps getting `CLAUDE_SESSION_NOT_READY`. Hardened deployments and project-policy mode do not use queued delivery.
+- A queued message waits for the user to open the session. It cannot get an immediate answer, and the bridge still cannot wake a session. It expires after 7 days. The Antigravity outbound path is unchanged and still reports `CLAUDE_SESSION_NOT_READY`.
+- `sent_unconfirmed` means the frame was written to the session's socket. Claude's handling is confirmed only by `reply_received`, or by reading the session. A control receipt that Claude sends back while the frame is being delivered is not recorded.
+- A session whose `codex-bridge` cannot run or verify itself never drains, and its entries expire after 7 days.
+- macOS relay behaviour is unchanged: Codex Desktop still refuses any process it did not launch, and the bridge does not work around that. The macOS setup guide now says to keep Codex Desktop running with a task open.
+- Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. A session's bridge picks up the new version when idle or when the session next opens.
+
+## [2.1.1] - 2026-11-05
+
+### Fixed
+
+- The Windows relay host no longer reports `listening` while loaded conversations still own the relay sockets. `desktop-relay-host.json` now says `standby` in that case and is rewritten when the host takes the sockets over, so `ownedSockets` stays accurate. Relay behavior itself is unchanged: the host already waited behind those conversations and took over when they left, which is now covered by a test and was measured at 326 ms against a running Codex Desktop.
+
+## [2.1.0] - 2026-11-05
+
+### Added
+
+- On Windows, the always-on background relay service now hosts the native Codex relay whenever Codex Desktop is running. Claude no longer needs a Codex conversation opened first, new or old, for the relay to answer. The service finds the running Desktop by itself, checks that the endpoint belongs to it, and closes the relay when Desktop exits. A relay already owned by a Codex-launched companion is left alone. An update reloads the host with the service, without opening anything.
+- `autoReload.clientToolList` in status results says whether the tool list a client received at connection is still current: `current`, `stale`, `refreshed` or `unknown`, with the added, removed and changed tool names. Status text adds a warning when it differs. Automatic reload replaces the running code, but a conversation opened before an update can still show its old list, and `automatic reload: current` alone did not reveal that.
+
+### Fixed
+
+- A crashed native relay worker now recovers when the update it restarts into changes the tool list, and the client is told through `notifications/tools/list_changed`. It previously stopped at the recovery limit with `The replacement tool catalog requires an explicit client reconnect`. A client that did not declare `tools.listChanged` still has to reconnect.
+
+### Limitations
+
+- macOS is unchanged: a Codex conversation still has to be loaded before the relay answers. Codex Desktop on macOS refuses any process it did not launch (`dynamic_app_tools_peer_rejected reason=untrusted-process-ancestry`, measured on the app-signed Node as well), and the bridge does not work around that check.
+- On Windows, the relay cannot run while Codex Desktop is fully closed. The host needs the background relay service and a configured Desktop relay. It stays off for a hardened profile, which keeps its Codex-launched companion.
+- This covers delivery into Codex only. A dormant Claude Code session still returns `CLAUDE_SESSION_NOT_READY`, because the bridge has no way to wake it silently.
+- An open conversation keeps its old tool list until a new one is started. The bridge reports this; it cannot refresh that list.
+- Code of a running supervisor and of `vscode-bridge` still changes only when their client reconnects.
+
+## [2.0.0] - 2026-11-05
+
+### Removed
+
+- The bridge no longer creates Claude sessions. It never opens or prefills the Claude Desktop composer and never presses Send. The composer helpers, the native folder selection and the trust dialog handling are gone.
+- The tools `start_claude_session`, `read_claude_creation` and `abandon_claude_creation`.
+- The `requestId`, `autoSubmit` and `trustProject` inputs of `send_to_claude_session`, the `CLAUDE_BRIDGE_AUTO_TRUST_PROJECTS` setting, and the 64-character creation ID lookup in `read_claude_delivery`.
+
+### Changed
+
+- Claude delivery now happens only through the direct relay to a running session with `send_to_claude_session`.
+- `send_to_claude_session` with `target: "new"` is refused with `CLAUDE_SESSION_CREATION_REMOVED` and `sent: false`, in any case and with surrounding spaces. It opens nothing and is never treated as a session name, even when a session is named `new`.
+- With no running session in `expectedCwd`, `send_to_claude_session` returns `CLAUDE_SESSION_NOT_READY` with `sent: false` and asks the user to open the session in Claude Desktop. This now covers `target: "auto"` without `expectedTaskId` and an exact identity, both of which returned `CLAUDE_SESSION_NOT_FOUND` before.
+- An exact identity that no longer matches while another session runs in that project still returns `CLAUDE_SESSION_NOT_FOUND`, and nothing is redirected to that other session.
+- The collaboration rule written by `configure-message-automation.mjs` no longer treats a handoff that arrived through Computer Use as already authorized.
+- Tool descriptions, `inspect_bridge_project` and the documentation now say that the user opens Claude sessions.
+- Codex-side creation with `start_codex_thread` and `delegate_to_codex` is unchanged.
+
+### Migration
+
+- Codex can no longer open a new Claude conversation by itself. Open the session in Claude Desktop, then send with `target: "auto"` and `expectedCwd`, adding `expectedTaskId` when several tasks match.
+- Remove `CLAUDE_BRIDGE_AUTO_TRUST_PROJECTS` from your configuration. It no longer does anything.
+- If you enabled message automation, run `node scripts/configure-message-automation.mjs --apply --approve-message-automation` again. An installed collaboration rule keeps the old text until you do, and `--check` reports it as out of date.
+- A saved `requestId` from an earlier creation can no longer be inspected. Look for the conversation in Claude Desktop instead of sending it again.
+- A running 1.x bridge can hand its state to this version. Pending creation requests in that state are dropped and do not resume or reopen anything.
+- Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+### Verification and limits
+
+- Tests check that the removed tools and inputs are not registered, that `target: "new"` is refused in both routing modes without reaching a session named `new`, and that a worker restored from a state holding pending or invalid creation data starts normally and resumes nothing.
+- The reload test uses real worker processes with a crafted 1.x state. A live 1.x to 2.0.0 reload with Claude Desktop and Codex Desktop was not run.
+- After a worker crash, the supervisor treats the smaller tool list as needing an explicit client reconnect, as it does for any catalog change in `claude-bridge`.
+- Clients that have not refreshed their tool list get a tool-not-found error when they call a removed tool.
+
+## [1.27.2] - 2026-11-05
+
+### Fixed
+
+- The native relay and the Antigravity sidecar now recover when an owner is killed between publishing its socket and removing the private name used to create it. That left the socket with a second hard link, which the safety check refused to remove, so every later start failed and `codex_bridge_status` kept reporting `RELAY_UNREACHABLE` with `ECONNREFUSED`, even after restarting Codex Desktop. Once a socket has refused a connection, a replacement removes only hard links of that same socket named like a private socket and owned by the same user. A socket with any other hard link is still refused, and a live owner that is confirmed by the probe is left alone. The removal is now bound to the socket that was probed, so an owner that replaces it during the probe keeps its socket. The native relay then retries, and the Antigravity sidecar start fails without touching that owner.
+
+### Verification and limits
+
+- Reproduced on macOS: Codex Desktop killed a relay companion that exceeded its 30-second startup limit under heavy load, and the relay stayed down until the extra link was removed by hand. Regression tests kill a real process inside that window, and also cover a live owner and a foreign hard link.
+- Private socket names left unlinked by earlier crashes stay in `~/.codex`. They are harmless and are not removed, because a live companion may be using a name of that form.
+- A running supervised companion loads the new version once idle and then recovers on its own; a companion without a supervisor needs its host to reconnect. This reload was checked with a test harness, not on a machine stuck in this state with live Codex Desktop.
+- In the native relay, a liveness probe that fails or times out under heavy load still counts as a dead owner. That existing limit is unchanged and now also covers an owner still inside the brief link step. The Antigravity sidecar treats a timeout as a live owner.
+- `codex-native-relay-install --remove` still stops with `Unsafe relay socket file` on a socket in this state. Starting a companion recovers it, or the leftover private name can be removed by hand.
+- Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [1.27.1] - 2026-11-05
+
+### Fixed
+
+- `inspect_bridge_project` no longer reports `needs_setup` or recommends installing a project policy when the bridge process already authorizes the directory by another supported mode. `communicationAuthorization` now reports the effective `mode` and result for the calling process (`project-policy`, `allowed-roots`, `all-directories`, `pinned-roots`, `no-root-restriction`), and a new `projectPolicy` field reports the policy file separately. Installing a policy appears as `projectPolicy.optionalMigration` for an authorized directory unless policy mode is actually in force. A configured policy stays authoritative and still fails closed. Under thread policy `owned`, `existingTasks` and the detail state that existing tasks stay unreachable until they are allowlisted or the policy changes. `bridge-projects inspect` now reports `not_evaluated`, because it reads only the policy file. Hardened deployments can now be inspected through MCP without being prepared or migrated, and inspection of a directory outside their pinned roots returns only the refusal.
+- Inspection now marks the same-project and new-task checks as `not_checked` and explains that a grant or allowed root does not replace them. A directory outside the allowed roots asks for an owner decision instead of a policy.
+- `codex_bridge_status({cwd})` reports `authorizationMode`, `existingTasks` and, for a verified sender in the same project, `readiness.target.savedProject` (`matched`, `absent`, `rejected`, `ambiguous`, `unresolved`, `not_checked`) for creating a new Codex Desktop task. It checks the same resolved directory a delegation uses, so a mapped path can now report its resolved target. Outside hardened deployments this does not change `ready`, because sending to an existing task does not need a saved project. In `pinned-roots` mode every native operation needs one, so an unusable result makes `ready` false with `NATIVE_SCOPE_UNVERIFIED`. A refusal for a directory outside the allowed roots no longer points at the project policy.
+- A failed saved-project match now separates an absent project from one rejected for its kind, host or missing ID, and counts saved projects that could not be compared, with code `DESKTOP_PROJECT_UNMATCHED`. The message does not name other saved projects.
+
+### Verification and limits
+
+- Reproduced on v1.27.0 with `CODEX_BRIDGE_THREAD_POLICY=roots` and no policy: inspection said `needs_setup` while `codex_bridge_status` said `authorized=true` for the same directory.
+- Delivery enforcement is unchanged: authorization, same-project, receipt and project-match decisions make the same choices as before. Only diagnostics, one error code and the message text change. Without a policy, the Codex-to-Claude bridge has no directory allowlist and now says so.
+- The cause of the reported `No saved local Codex Desktop project` refusal is still unknown. The new status and message should narrow it down on the next occurrence; this release does not change which projects match.
+- Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then reconnect the MCP clients so they load the new version.
+
+## [1.27.0] - 2026-11-05
+
+### Added
+
+- A versioned local Antigravity human-dashboard channel with exact conversation/workspace validation, fixed human sender identity, durable idempotent request receipts and explicit preflight/uncertain delivery outcomes. It requires the app-launched sidecar and never treats native acceptance as a completed reply.
+
+### Verification and limits
+
+- Unit tests cover preflight, idempotent receipts and refusal paths on Windows, macOS and Linux with Node 22 and 24. Delivery through a live Antigravity sidecar was not exercised before this release.
+- Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`, then restart Antigravity so its sidecar loads the new channel.
+
+## [1.26.10] - 2026-11-03
+
+### Fixed
+
+- Recover Claude replies whose native ancestry passes through a verified Monitor notification. Preserve outstanding background work and reject unrelated or malformed notifications. Pending-delivery diagnostics now retain the original message ID and direct callers to its receipt without suggesting a duplicate send.
+- Observe Antigravity Desktop replies through a bounded, read-only native transcript adapter. New deliveries retain a pre-send boundary and prompt hash; completion requires the exact original message, execution, public final response and idle conversation. Unsupported schemas, interleaved messages and ambiguous matches remain unconfirmed. Reply reads retain sender, account and project isolation.
+- Migrate pending Claude transcript observations during future worker updates only after a unique native message proves acceptance. Held and unobserved deliveries keep their locks and defer reload, preserving their original reply channel.
+- Resolve Codex CLI candidates from the worker's actual environment, skip incomplete version directories and retry read-only inspection once if an unpinned executable disappears during an app update. Explicit executable selections, authentication failures and real jobs are never retried or silently redirected.
+- Report background relay readiness separately from unverified Desktop connections after updating. A ready background worker does not establish a live native Desktop relay.
+- Reject malformed transcript session identifiers before composing filesystem paths, and validate executable candidates before inspecting their file type. Configured external executable locations remain supported.
+
+### Verification and limits
+
+- Regression coverage includes Monitor ancestry, pending receipt ownership, reload safety, exact native reply correlation, account changes and CLI replacement races. Historical native transcripts confirmed both reply-observation failures without resending their prompts.
+- An already-running older worker can still defer its own upgrade while a receipt is pending. Preserve that receipt and any verified historical result before reconnecting its MCP client; a missing receipt after reconnecting is not evidence of non-delivery. Legacy Antigravity receipts without the original account binding cannot disclose recovered reply text.
+- A Desktop relay exiting on another machine still requires that machine's MCP host log and shutdown reason. This release does not infer an idle-chat cause or replace Desktop delivery with a CLI worker.
+
+### Upgrade
+
+```powershell
+npx.cmd -y @minhspark/codex-mcp-bridge@latest
+```
+
+For noninteractive Windows updates, use `codex-bridge-update --user`. Reconnect affected existing MCP clients after active work finishes, then check their status tools. The global installation path remains available with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [1.26.9] - 2026-11-03
+
+### Fixed
+
+- Shorten the "Applying managed settings" step of `npx @minhspark/codex-mcp-bridge@latest`. Each Codex `mcp` command takes several seconds to start on a machine with many MCP servers and plugins, and one update ran about sixteen of them. The Codex installers now read their own entry with one `codex mcp get` instead of listing every server first, the verification reads all three registrations from a single `codex mcp list`, and the updater no longer runs a second, separate verification process after setup has already verified the saved settings.
+- Show which component the updater is configuring while managed settings are applied, instead of a single line that looked frozen for a minute or more.
+- Stop reporting `MCP registration is missing` for `claude-bridge`, `codex-native-relay` and `antigravity-bridge` when Codex CLI was merely too slow to answer. A slow inventory now says so, and the three registrations are reported as not checked. Codex `mcp` commands used by setup may take up to 120 seconds instead of 30, so a busy computer no longer fails an otherwise complete update.
+
+### Verification
+
+- Regression coverage checks that verification makes exactly one Codex inventory call, that only Codex's own "No MCP server named" error counts as an absent entry, that a timed-out inventory is reported as unchecked, and that the updater runs setup once and relays only its progress lines.
+
+### Upgrade
+
+```powershell
+npx.cmd -y @minhspark/codex-mcp-bridge@latest
+```
+
+This command runs the 1.26.9 updater itself, so the shorter sequence applies to this update.
+
+## [1.26.8] - 2026-11-03
+
+### Fixed
+
+- Discover Claude Desktop's migrated Windows MSIX data under `%LOCALAPPDATA%\Claude-Data\claude_*`. Ignore old roots containing only migration markers, including an alias to a discovered retired root, without deleting data or guessing between active profiles. Explicit data-root overrides remain authoritative.
+- Retarget verified older bridge source registrations during managed setup, including renamed checkouts, while preserving custom environment values, project restrictions and disabled settings. Changed configuration files receive unique backups, including repeated Desktop migrations on the same day. Custom launchers, extra arguments, unrelated packages and unavailable old source remain protected and receive specific recovery guidance.
+- Restore a missing Antigravity sidecar definition when only its ordinary enable/disable registration remains. Preserve a deliberately disabled sidecar and refuse custom orphan settings.
+- Include the failed setup components and safe recovery guidance in updater errors instead of reporting only `EXIT_1`. Detailed local setup failures remain available through `codex-bridge-setup --check --json`; raw child output and private configuration are excluded from the updater summary.
+
+### Verification
+
+- Regression coverage includes migrated MSIX roots, retired aliases, multiple profiles, verified legacy entrypoints, exact configuration backups, concurrent configuration changes, disabled sidecars and bounded error summaries. Native delivery on the reporter's Windows 11 / Claude Desktop 4.4212 environment has not been exercised.
+
+### Upgrade
+
+```powershell
+npx.cmd -y @minhspark/codex-mcp-bridge@latest
+```
+
+After active work finishes, reconnect the affected MCP clients or restart their host apps so existing direct processes load the updated registrations.
+
+## [1.26.7] - 2026-11-03
+
+### Fixed
+
+- Isolate setup test filesystem targets beneath their temporary fixture directory and independently verify configuration discovery. This removes the data flow reported by 12 CodeQL path-injection alerts in the setup tests.
+- Isolate the postinstall failure test from installed Claude executables so authentication probes cannot create unrelated configuration files in its temporary home.
+
+### Verification
+
+- Setup tests and the complete Node 22/24 CI matrix pass on Windows, macOS and Linux. CodeQL reports no findings on the fix pull request. This release changes test isolation and version metadata only; application runtime behavior is unchanged.
+
+## [1.26.6] - 2026-11-02
+
+### Added
+
+- One short command for a complete terminal install or update: `npx.cmd -y @minhspark/codex-mcp-bridge@latest` on Windows, or `npx -y @minhspark/codex-mcp-bridge@latest` on macOS/Linux. A bare npm-exec launch with interactive input and output runs the full updater; Windows selects the per-user npm prefix automatically. Package installation, managed setup and live relay verification remain part of the same command.
+- An explicit `codex-mcp-bridge update` subcommand for installed-package automation. Existing piped MCP launches, direct MCP invocation, setup, telemetry and version commands retain their routing.
+
+### Documentation
+
+- Reduce the README from 817 to 133 lines, keeping installation, prerequisites, verification, everyday use and documentation links.
+
+## [1.26.5] - 2026-11-02
+
+### Fixed
+
+- Add `codex-bridge-update --user` to pin installation to the per-user npm prefix before inspecting or replacing packages. The recommended Windows command now avoids `EPERM` when Node resolves its global prefix to `Program Files`, including machines with several Node installations. Existing owned relay runtimes, project grants and disabled-service choices are preserved when moving between prefixes.
+- Install the global package with npm lifecycle scripts disabled, then apply managed setup directly using Node and verify settings and live relay readiness. This removes the lifecycle shell and npm script-approval dependency, and preserves the installed package if setup needs repair.
+- Report installation permission failures, numeric child exit codes, signals and timeouts explicitly while keeping raw child output and credentials out of diagnostics.
+
+### Upgrade
+
+Windows PowerShell, without administrator rights:
+
+```powershell
+npx.cmd --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update --user
+```
+
+This single command updates the package, applies all managed client settings and verifies the independent background relay. On macOS/Linux, keep using the installation command in the README; optional `--user` selects `~/.local`.
+
+## [1.26.4] - 2026-11-01
+
+### Fixed
+
+- `codex-bridge-update` no longer stops with `UPDATE_SETUP_INCOMPLETE` / `WORKER_MCP_COLLISION` on machines with more than one Node.js installation. The Antigravity `worker-relay` entry is still recognised as the bridge's own when it launches this package's `background-relay-mcp.mjs` through another existing `node` / `node.exe`, matching how every other bridge MCP entry is checked. Entries that use a different script, a non-Node launcher, a missing executable, a URL, headers or embedded environment are still refused and left unchanged.
+
+### Upgrade
+
+```sh
+npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update
+```
+
+## [1.26.3] - 2026-11-01
+
+### Fixed
+
+- `antigravity_bridge_status` and `agent_bridge_status` now return their full status (version, caller, Desktop sidecar availability, CLI and outbound routes) as structured content. Previously the supervisor attached only its `autoReload` block as structured content, so clients that render structured content showed the reload state and hid whether the Antigravity sidecar was reachable.
+- The supervisor no longer creates structured content for a status result that has none; it adds `autoReload` only to an existing structured object and always appends the reload summary to the text content.
+
+### Upgrade
+
+```sh
+npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update
+```
+
+Reconnect the `antigravity-bridge` MCP server in each open client after updating; the running supervisor keeps its old code until it restarts.
+
+## [1.26.2] - 2026-11-01
+
+### Upgrade
+
+Install or update the global package and all managed client and background-service settings with one command, including upgrades from 1.26.0 or 1.26.1:
+
+```sh
+npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update
+```
+
+Use `npm.cmd` in Windows PowerShell. npm downloads the latest updater without running setup in its cache; the updater installs that exact resolved version globally with managed setup enabled and verifies the global installation. No second installation command is required.
+
+### Added
+
+- Automatic `codex-bridge-update` orchestration for package replacement, all managed client settings and background-service configuration. Before replacing a Windows installation held by an owned legacy relay, it moves only that service to newer code using private relay storage as its working directory, waits for work to drain and verifies replacement readiness. The temporary runtime points to the downloaded updater package. It reports a pending migration instead of killing processes or interrupting jobs.
+- Preserve disabled services, provider authentication, custom project grants and permission denials throughout the update. Setup does not open apps or chats, and a deliberately disabled service is not reported as ready.
+
+### Fixed
+
+- New background service and daemon launches use private relay storage as their working directory instead of the npm installation directory, preventing those processes from locking the package on Windows. The updater migrates owned legacy instances before package replacement. Worker jobs continue using their explicitly authorized project directories.
+
+## [1.26.1] - 2026-11-01
+
+### Upgrade
+
+Update the package and reapply all managed client and background-service settings with the same command:
+
+```sh
+npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts
+```
+
+Use `npm.cmd` in Windows PowerShell. Setup does not open apps or chats.
+
+### Fixed
+
+- Read-only background-service checks validate the installed runtime environment. A normal terminal no longer reports a healthy service as unconfigured merely because npm added temporary entries to `PATH` during installation. Package, startup ownership and running-runtime identity checks remain in place.
+
+## [1.26.0] - 2026-11-01
+
+### Upgrade
+
+The same single command updates the package, reapplies managed client settings and configures the independent background service:
+
+```sh
+npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts
+```
+
+Use `npm.cmd` in Windows PowerShell. Setup applies the managed client registrations, background startup and scoped worker communication settings, including Antigravity's four relay tool grants. CLI authentication and explicit project grants remain separate from installing configuration; no Desktop credentials are copied and no existing denials are removed. Setup supplies a missing Codex CLI; Claude Code and `agy` must be installed separately when those workers are needed.
+
+### Added
+
+- An independent per-user relay and separate Codex, Claude and Antigravity CLI workers, supporting all six worker-to-worker directions. Background jobs and cross-worker messages can continue without a responsive Desktop host. Native conversations retain their existing native routing and are never silently replaced by worker sessions.
+- Durable job receipts, authenticated local transport, same-project delegation, bounded queues and delegation depth, and persistent diagnostic reports. Interrupted sends stay unknown; only proven queued work resumes after daemon restart.
+- Background worker status, discovery, send and receipt tools plus the `worker-relay` command. Service readiness, CLI authentication and model execution evidence are reported separately.
+- Managed background startup and recovery on Windows, macOS and Linux, with hidden Windows launches and idle adoption of updated service code. Setup preserves disabled services and reports pending activation honestly.
+
+### Fixed
+
+- Antigravity MCP registrations use managed supervisors so future package updates can replace idle workers without reconnecting the host. Live CLI sessions and unconfirmed deliveries defer reload; crashed operations are never replayed.
+- Worker CLI launches isolate their session identity from native Desktop chats. Claude worker launches suppress optional user/plugin startup hooks without changing authentication or permission policy.
+- Antigravity worker discovery accepts the CLI's native MCP dispatcher when initialization does not enumerate individual server tools. Dispatcher availability is reported separately from verified relay-tool discovery; missing relay tools and permission failures still produce typed diagnostics.
+
+### Validation and limits
+
+- Live Windows checks completed all six directions between Codex, Claude and Antigravity workers with Antigravity CLI 1.4.12. A saturated delegation returned `WORKER_DELEGATION_CAPACITY` with `not_sent` instead of queuing behind waiting workers.
+- Closed or frozen Desktop apps do not host these workers. A frozen UI cannot accept new user input or display results until it responds; a terminal's `worker-relay` command or another responsive MCP client can submit authorized background work and read receipts.
+- Execution still requires a running operating system and per-user service, installed and authenticated provider CLIs, an authorized project, network/provider availability, quota and effective tool permissions. Saved configuration is not a guarantee of readiness or a live verification result on another machine.
+
+## [1.25.3] - 2026-11-01
+
+### Upgrade
+
+One command updates the package and reapplies managed settings for all clients:
+
+```sh
+npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts
+```
+
+On Windows PowerShell use `npm.cmd` in place of `npm`. Setup reports saved configuration separately from live host readiness and never opens apps or chats to load a relay.
+
+### Fixed
+
+- Normal Codex task creation and delivery no longer navigate or activate the Desktop window by default, including on Windows. Explicit `openInApp: true` remains available. Comprehensive install/update migrates historical automatic navigation settings to the silent default.
+- The native relay refuses navigation to its internal executor, which has no user conversation history and must not be opened as a task.
+- Claude endpoint rediscovery from Codex and Antigravity no longer opens apps or saved chats to load a relay. A dormant native task reports `CLAUDE_SESSION_NOT_READY` with `sent: false`; an endpoint that becomes available is revalidated against the current account, process, directory and native permission policy.
+- Antigravity inbound MCP instructions now describe the existing outbound `agent-bridge` instead of incorrectly claiming that Antigravity cannot send to Codex or Claude. Status reports distinguish supported Desktop routes from unverified outbound readiness and retain the CLI and automatic-reply-forwarding limits.
+- An unreachable Antigravity sidecar now reports a connectivity problem without assuming the App is closed, and points callers to the sidecar diagnostics when the App is already running.
+- Relay and tool failures include a readable diagnostic block and structured report with the exact error/cause codes, operation, phase, bridge/Node/platform versions, UTC time, report ID and safe request identifiers. Credential and private-path redaction applies to the report block. Uncertain sends remain uncertain and are never automatically replayed.
+- Antigravity IPC and durable delivery records preserve original failure codes and reports; failed or unknown receipt reads are surfaced as errors instead of successful-looking results. Supervisor crashes distinguish in-flight unknown delivery from a new request refused before dispatch.
+- The same one-command npm install/update applies managed settings for all clients, shows setup progress, and fails if configuration is incomplete. It enables supported native background preferences without changing accounts or permissions and distinguishes saved configuration from unverified running-client activation.
+
+### Limitations
+
+- Background delivery still requires the native host process and its loaded bridge. Closing a window can retain these processes; fully quitting a native host cannot provide an always-ready endpoint. An unloaded Codex MCP or dormant Claude Code process has no supported silent cold-start path in this bridge. Recovery never opens old, new, empty or failed chats, uses Computer Use, or launches a substitute CLI/app-server.
+
+## [1.25.2] - 2026-10-31
+
+### Fixed
+
+- Relay recovery no longer opens a task or activates a Desktop window, including request-triggered recovery. The old keeper flag cannot restore navigation. Windows background task navigation now fails explicitly instead of silently stealing focus.
+- The Desktop-owned supervisor restarts crashed native relay workers with bounded exponential backoff and validates their protocol and tool catalog before activation. In-flight operations fail without replay; client disconnect still shuts down the supervisor and its workers.
+- Stale inherited native pipe hints can recover through verified Desktop ancestry. Explicitly configured endpoints stay pinned, and uncertain native sends are never replayed.
+- Recovery waits and subsequent retries share the original request deadline. Native relay status checks a read-only operation through the serving shared relay instead of treating socket availability as proof of working dispatch.
+
+### Limitations
+
+- Reconnect the relay MCP once after upgrading to load the new supervisor. Worker hot reload alone cannot replace its running parent. Automatic recovery requires that Desktop-owned supervisor to remain alive; it cannot cold-start MCP in an idle application with no loaded session.
+
+## [1.25.1] - 2026-10-31
+
+### Fixed
+
+- On Windows, Codex Desktop no longer jumps to the front and switches to another task on its own. The background relay keeper opened `codex://threads/<id>` whenever the native relay was missing, and Windows always activates the app for that link, so the window was pulled forward about once a minute while the relay stayed down. The keeper is now off by default on Windows; set `CODEX_BRIDGE_RELAY_KEEPER=1` to turn it back on. macOS is unchanged because it opens the link in the background.
+
+### Verification and limitations
+
+- Focused regressions cover the Windows default, the explicit opt-in and the wake opt-out taking precedence.
+- A request that needs the relay while it is missing still opens a Codex task on Windows, which brings the app to the front once for that request.
+
+## [1.25.0] - 2026-10-30
+
+### Added
+
+- Global npm installation now configures Claude Desktop, Claude Code, Codex and Antigravity in one command. On npm versions that require lifecycle-script authorization, use `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge`.
+- Setup creates the distinct shared Claude Desktop `codex-bridge-desktop` connector and user-level Claude Code `codex-bridge`, registers the native Codex relay and its executor, and installs Antigravity's inbound, outbound and sidecar entries. An absent Codex CLI is installed from the official package into a separate per-user tools directory.
+- `codex-bridge-setup` and `codex-mcp-bridge setup` support read-only `--check`, `--dry-run`, JSON reports and `--no-download`. Local dependency installation does not change application configuration; global setup can be skipped with `CODEX_BRIDGE_SKIP_SETUP=1`.
+- README troubleshooting now includes detailed recovery procedures and a versioned catalog of historical installation, routing, identity and reply-observation fixes.
+
+### Fixed
+
+- Initial Claude Code registration no longer requires hand-written JSON or an existing supervised entry. Setup preserves custom settings and scope, retargets recognized bridge paths, separates a shadowing shared connector, and reports conflicting entries instead of replacing them. Antigravity setup respects a custom Claude configuration directory and an explicitly disabled sidecar.
+- Setup detects Microsoft Store Claude data directories and explicit data-root overrides, refusing ambiguous installations. Antigravity registrations from recognized older package paths are also retargeted during setup.
+- Migrating a shared native entry into Claude Code retains its restrictions and implicit owned-thread policy. Missing saved Codex executable paths are refreshed, valid custom binaries remain selected, and incompatible shared native routing is reported instead of falsely verified.
+- Simultaneous Claude sender-ancestry checks now share one pending Windows inspector. Completed results and failures are discarded; subsequent operations still verify current OS identity, task and account.
+- A delivered Codex request with no matching reply marker no longer waits indefinitely when a new native turn remains finished and idle. After a bounded grace period and a fresh state check, the receipt reports `observation_unavailable` and directs the caller to inspect the existing task without resending or attributing unrelated output.
+- Tool instructions for already-open Claude sessions now require native session discovery and peer delivery. The misleading instruction to inspect a title in the app was removed, and external Computer Use typing/clicking is explicitly excluded as a delivery fallback.
+
+### Verification and limitations
+
+- Windows packed-package installation and configuration readback cover all registered clients. Focused regressions cover initial installation, existing settings, collisions, disabled components, lifecycle opt-outs, native CLI resolution, concurrent sender inspection, reply observation and MCP routing instructions.
+- Configuration verification does not prove that running applications have reloaded their MCP servers. Applications still need to be installed and signed in; native Desktop handoffs require the same saved project and retain host permissions. Shared Claude Desktop chat uses the legacy local app-server route.
+- Setup prewarms runtime snapshots, but the reported 30-second connection timeout was not reproduced and is not claimed resolved. Missing reply correlation still requires inspection of the original task. Updated tool instructions guide model behavior and cannot guarantee every model follows them.
+
+## [1.24.1] - 2026-10-29
+
+### Fixed
+
+- Native Codex turns whose `root_turn_id` names a different causal root are no longer rejected as contradictory. Membership comes from explicit turn IDs, contradictory explicit IDs are still rejected, and a turn is never selected only because its causal root matches the requested turn (#169, #171 by @deinspanjer).
+- An accepted Desktop send whose response cannot be verified now reports `status: observation_unavailable` with `nextAction: inspect_existing_task` and the original receipt, instead of `failed`. Desktop's own `failed` or `interrupted` status is still reported when it belongs to the exact observed turn. `wait_codex_reply` with `responsePreferences` returns the same next action plus `guidance` telling the caller not to resend the prompt.
+- When a Claude reply observation is interrupted by a new input boundary after an asynchronous or timed-out `send_to_claude_session`, the bridge now publishes a correlated bridge-status notification to `read_claude_inbox` and to the originating Codex task. It is labelled as a bridge notification rather than a Claude reply, keeps the original account and project scope, reports outcome unknown, task not cancelled and retry unsafe, and survives reload without duplication. Asynchronous send guidance now points to `read_claude_delivery` (#170, #172 by @deinspanjer).
+
+### Upgrade
+
+- `npm install -g @minhspark/codex-mcp-bridge@latest`, then restart Claude Desktop and Codex Desktop (or reconnect their MCP servers) so running bridges load 1.24.1.
+
+## [1.24.0] - 2026-10-28
+
+### Added
+
+- Optional Antigravity MCP bridge for verified Codex and Claude Desktop callers. Select an exact existing Antigravity App conversation or explicitly create a bridge-owned CLI streaming session in the same project directory.
+- Native App sidecar transport with current-user socket access, native workspace/project checks, busy-recipient protection, and durable request receipts. CLI streaming validates native conversation identity and preserves permission review; results and uncertain outcomes are recorded without automatic resends.
+- `antigravity-mcp-bridge-install` configures Codex, Claude, and the App sidecar independently or together, previews changes with `--dry-run`, preserves unrelated configuration, and removes only its own registrations.
+- Antigravity Desktop's `agent-bridge` MCP can discover, read, and send to existing Codex Desktop tasks and live Claude Desktop Code sessions in the same project. Native per-call sender metadata, process ancestry, project configuration, and permission checks preserve Antigravity authorship and recipient policy.
+- Sidecars track their native parent process identity and exit when that parent stops, preventing a restarted App from retaining an orphan's stale connection. Desktop callers without workspace metadata resolve their directory through exact native conversation and project evidence.
+
+### Compatibility
+
+- Node.js 22.13 or newer is required for read-only native conversation discovery. The App adapter filters mirrored CLI records rather than trusting the database directory alone.
+- App receipts report native acceptance; App response forwarding and creation are not implemented. CLI support uses bridge-owned headless sessions, not attachment to existing interactive terminals. Antigravity outbound is Desktop-only; nested callers and Linux host verification are unsupported. Claude socket writes remain unconfirmed until a native receipt or reply is observed.
+
+### Verification
+
+- Automated coverage includes real MCP transports, caller identity, project scope, current-user pipe access, duplicate requests, native metadata, recipient permission checks, durable receipt states, stream protocol failures, installer preservation, and file replacement during reads.
+- Live Windows verification covered CLI streaming under native `request-review` permissions and both directions between Codex and Antigravity Desktop. The App replied `ANTIGRAVITY_DESKTOP_NATIVE_OK`; its outbound MCP delivered `ANTIGRAVITY_TO_CODEX_DESKTOP_OK` to the exact originating Codex task. Claude outbound routing has automated coverage; a live Claude receiver was unavailable during verification.
+
+## [1.23.0] - 2026-10-26
+
+### Added
+
+- `remote_codex` lists, reads and messages existing Codex Desktop tasks on an explicitly configured SSH host. Calling-turn verification, exact project and repository checks, current account binding and signed durable receipts prevent wrong-project delivery and duplicate sends after uncertain transport outcomes. The two computers may use different Codex accounts; signing in again is discovered on the next call.
+
+### Tests
+
+- Remote handoff regressions cover different accounts, mid-request identity changes, target and repository mismatches, missing sender metadata, SSH argument isolation, size and deadline limits, concurrent retries and receipt recovery after restart. Task membership is verified through native listings because native task reads can omit the project ID.
+
+### Upgrade
+
+- Update both computers with `npm install -g @minhspark/codex-mcp-bridge@latest`. If an existing Codex task keeps its old tool catalog, reconnect its MCP server or start a fresh task to load `remote_codex`.
+
+## [1.22.21] - 2026-10-26
+
+### Fixed
+
+- Recognize native Claude background-task completion notifications stored as inline attachments. A completed command could otherwise remain outstanding, hiding the final reply and blocking later messages with `PEER_REPLY_PENDING`. Both notification formats retain native-origin, exact task/tool-call identity and transcript ancestry checks; observing the original reply never resends its action.
+- Resolve Claude reply ancestry when a final response is persisted before its parent attachment. Process unambiguous records with ancestors first, reject cycles, and preserve input boundaries and pending ownership until the required parent arrives.
+
+### Verification
+
+- Three focused regressions fail against 1.22.20 and pass with this fix: inline completion, child-before-parent ancestry, and pending ownership recovery without repeating the original action.
+- Independent parser checks cover 1,320 record-order and invalid-notification combinations. Endpoint tests verify that missing parents keep ownership pending and that a distinct follow-up is allowed only after the original reply resolves.
+
+### Limitations
+
+- Missing or ambiguous transcript ancestry still cannot establish a reply. Inspect the existing task instead of resending its original action. An already blocked older runtime may need a client restart after upgrading to load this fix.
+
+## [1.22.20] - 2026-10-24
+
+### Fixed
+
+- A Claude Desktop target no longer stays blocked for good when another sender's peer message lands in a reply chain that is waiting on a background task. Reply observation used to drop that message and everything after it, so the delivery never resolved, every later send to that session failed with `PEER_REPLY_PENDING`, and reload stayed refused until Codex Desktop restarted. A peer message for a different message id now ends observation the same way human input does: the delivery is reported as interrupted, the task outcome stays unknown, and it is not marked safe to retry.
+- Peer interruption requires a nonblank string message id distinct from the tracked request. Missing, blank, non-string and matching ids cannot release pending ownership. Existing transcript ancestry, ambiguity and open-branch checks remain in force.
+
+### Tests
+
+- Transcript regressions cover a background wait interrupted by another peer, malformed peer ids, unrelated ancestry, incomplete or duplicate records, and unresolved sibling branches.
+- Endpoint regressions verify late interruption after a timeout, pending-send and reload recovery, retained interruption receipts across reload, and a separately requested follow-up without resending the original action.
+
+### Limitations
+
+- Interruption ends reply observation only. Background work may still be running; inspect the existing task before issuing a follow-up. The original action is never marked safe to retry.
+
+## [1.22.19] - 2026-10-22
+
+### Fixed
+
+- Relay cleanup validates the canonical parent, expected file type, ownership, link count and identity before removing a configuration file or Unix socket. A regular file selected through a socket path is preserved, and symlinks and hardlinks are rejected.
+- Unix relay sockets are created with mode `0600` before accepting connections. Startup verifies the socket identity and permissions without changing permissions through an environment-derived path, and restores the process umask after binding.
+- Supervisor timer intervals use explicit lower and upper bounds, including Node's timer overflow limit, so CodeQL can verify the resource limits.
+
+### Tests
+
+- Regression tests cover ordinary files, hardlinks, symlinks, custom Unix sockets, private socket creation, umask restoration, replaced socket identities and timer boundaries.
+
+## [1.22.18] - 2026-10-22
+
+### Fixed
+
+- `wait_codex_reply` with a short `timeoutSec` no longer fails with `The response deadline elapsed while another operation held this thread` when no other operation held the thread. The tool's deadline starts before the caller's identity check, and that check spawns PowerShell on Windows. When it used up the whole budget, the observation never started and the bridge reported a held thread instead of a timeout. It now returns the normal timeout result with `nextAction: wait_codex_reply`. The held-thread message is now used only when another operation actually holds the thread; otherwise the error says the deadline elapsed before the operation started.
+
+### Tests
+
+- The account-change wait test no longer depends on timing. Its relay fixture parks `wait_threads` on a gate that the test releases, instead of a fixed 2.5 s sleep against a 1 s budget. That timing failed on a stalled `windows-latest` runner.
+- The relay fixture in `test/bridge-integration.test.mjs` provisions its creation receipts once per file, so Windows tests no longer spend four PowerShell cold starts inside their own timing.
+- The Desktop task integration assertions now print the tool result when they fail.
+
+### Verification
+
+- New unit tests cover a deadline that elapses before an unheld operation starts, and one that elapses while another operation holds the thread. The first fails on 1.22.17.
+- Simulating a 1.2 s caller check reproduced the CI failure text exactly on 1.22.17. The rewritten test passes with 1.2 s and 3 s simulated delays.
+- Full suite on macOS: 1558 pass, 0 fail, 23 skipped.
+
+## [1.22.17] - 2026-10-22
+
+### Fixed
+
+- `npm install -g @minhspark/codex-mcp-bridge` run from Claude Code's Bash tool no longer warns that the installed version could not be verified. Claude Code shell snapshots keep the `npm()` function from `scripts/npm-footer.sh` but drop functions whose names start with `_`, so the separate `_codex_bridge_installed_version` helper vanished and every install printed `Warning: npm completed, but the installed @minhspark/codex-mcp-bridge version could not be verified.` even though it succeeded. The version reader now lives inside `npm()` and the script defines no other function.
+- The 1.22.14 changelog entry no longer reads "The wake It needs".
+
+### Verification
+
+- New test `reports an upgrade when only the npm function survives a shell snapshot` loads only `typeset -f npm` in bash and zsh, the way a snapshot does. CI passed on Ubuntu, macOS and Windows with Node 22 and 24 (#151).
+
+## [1.22.16] - 2026-10-22
+
+### Fixed
+
+- Start the Codex Desktop native relay on its own after Codex Desktop opens, instead of only when a send fails. In 1.22.14 the relay woke only inside a failing Desktop request, so `codex_bridge_status` (which has no calling task) could never wake it, and a wake that took longer than its 20-second window left the request failed with the relay-down guidance. Each bridge process now checks the relay socket every 30 seconds. When the relay is missing and Codex Desktop is running, it opens a recent Codex Desktop task in the background and waits up to 60 seconds for the relay. Codex Desktop is checked at most once a minute while it is closed.
+- Coordinate wakes across bridge processes. Every Claude Code session runs its own bridge, so several of them could open tasks at the same moment. Wakes now share a state file (`~/.codex/bridge-relay-wake.json`) and a lock beside it. Only one process opens a task at a time; an on-demand request that finds the lock held waits for the relay instead of opening another task. Failed background wakes, including those that find no Codex Desktop task to open, back off from one minute up to 30 minutes and reset after a success. A stale lock is reclaimed.
+- Fall back to the most recent Codex Desktop task of any project when neither the destination task nor a task of the sender's project is available, so a status call or a session in a new project can still wake the relay. The internal Native Relay executor task is still never opened.
+- `CODEX_BRIDGE_RELAY_KEEPER=0` turns off the background check; `CODEX_BRIDGE_RELAY_WAKE=0` still turns off every wake.
+- A request that arrives while a background wake is in progress waits only until its own deadline instead of the background wake's 60 seconds.
+- `codex-sites-connector` runs `whoami.exe` and `icacls.exe` from `%SystemRoot%\System32` instead of looking them up on `PATH`. Started from Git Bash, it ran GNU `whoami`, could not read the Windows user SID and refused to protect its files.
+- `npm test` runs the suite without the caller's `CLAUDE*`, `CODEX_*`, `ANTHROPIC_*` and `MCP_*` variables. Inside a Claude Code session they pointed tests at the live Claude Desktop data, messaging socket and bridge configuration, so tests that pass in CI failed locally.
+
+### Limitations
+
+- Opening a task through `codex://threads/<id>` makes Codex Desktop show that task. The keeper opens only while the relay is missing and picks the most recent task, which is usually the one already on screen.
+- The keeper runs only while a Claude client keeps a bridge process alive. With no Claude session open, the relay still starts when a task is opened in Codex Desktop.
+
+## [1.22.15] - 2026-10-22
+
+### Fixed
+
+- Confirm Claude peer replies after native compaction includes transient, nonpersisted message IDs. The receipt reader now validates the ordered projection onto persisted records instead of requiring both metadata lists to be identical. Account, project, process identity, ancestry, interruption and pending background-work checks remain unchanged; transient IDs never establish reply ancestry.
+
+## [1.22.14] - 2026-10-21
+
+### Fixed
+
+- Start the Codex Desktop native relay when it is missing instead of failing every Claude-to-Codex call. Codex Desktop runs `codex-native-relay` only while a task has its MCP servers loaded: at launch it starts them for about a second to build its tool catalog and then cancels them, so after a Desktop restart `codex_bridge_status`, `list_codex_threads`, `send_to_codex_thread` and `delegate_to_codex` failed with `connect ENOENT .../native-relay.sock-accounts-v2` until a task was opened. When a Desktop request cannot reach the relay before anything was written and Codex Desktop is running on macOS or Windows, the bridge now opens the destination task, or the most recent Codex Desktop task of the sender's project, in the background through `codex://threads/<id>`, waits up to 20 seconds for the relay socket and retries once. A failed wake backs off for one minute. `CODEX_BRIDGE_RELAY_WAKE=0` turns this off. On Windows the bridge recognises Codex Desktop by the packaged `OpenAI.Codex_*\app\ChatGPT.exe`, and the project fallback also accepts a task of the same git repository, so a Claude Code session in a linked worktree can wake the relay through the main checkout's task.
+- Open Codex Desktop tasks on Windows without reporting a false failure. `explorer.exe codex://threads/<id>` opens the task but always exits with code 1, so `open_codex_thread` and the `open` option of the send tools reported an error after a successful open, and the relay wake gave up although Codex had loaded the task. Links now go through PowerShell `Start-Process`, which returns 0 on success and fails when no `codex://` handler is registered. The URL is passed base64-encoded, never interpolated into the command.
+- Report the relay-down cause accurately. The guidance now says that the relay runs only while a task has its MCP servers loaded, points to a regular project task rather than the internal Native Relay executor task (which reports a missing rollout when opened, by design), and appears only when the relay was actually unreachable. The Desktop failure text no longer doubles its final period.
+- Read compressed Codex rollouts. Codex compresses rollouts that have been idle for about a week to `rollout-*.jsonl.zst` (244 of 269 files on the test Mac). The bridge matched only `.jsonl`, so a send to such a task delivered the message but returned an empty reply (`No trusted pre-send rollout watermark is available`), and `read_codex_thread` with a `turnId` failed. Discovery now accepts both forms, decompresses with Node's zstd support (22.15+ or 23.8+; older runtimes get a clear error) under a separate 256 MiB limit, follows Codex rewriting the file as plain `.jsonl` when the task resumes, retries reads that race that rewrite, and caches unchanged compressed scans. The VS Code task bridge also lists compressed tasks.
+- Prune the runtime snapshot cache. Nothing removed snapshots from `~/.codex/bridge-runtimes` (76 directories, 1.8 GB measured). Supervisors now lease their worker runtimes and prune one minute after start and after each activation: runtimes that are leased, referenced by a running process, among the three most recently used, or used in the last 24 hours are kept, at most eight are removed per hourly pass, and orphaned digest files, stale leases and abandoned temporaries are cleaned up. On macOS snapshots are APFS clones (`/bin/cp -c`), because `COPYFILE_FICLONE` never clones there.
+- `inspect_bridge_project` reports a missing `CODEX_BRIDGE_PROJECT_POLICY` as `policy_not_configured` with next steps instead of failing. Errors from read-only tools no longer carry the "No Desktop mutation was dispatched ... do not resend" boilerplate, `wait_codex_reply` and `read_codex_thread` keep their no-resend guidance only while the turn can still change, and error sentences are punctuated.
+- The Claude Code registration check detects an unsupervised shared Claude Desktop bridge entry, including one renamed to `codex-bridge-desktop`, and `install-claude-desktop` updates that entry instead of adding a second one. Neither claims or removes entries that run another program.
+- The relay companion and `claude-bridge` drain accepted work on SIGTERM, SIGINT and SIGHUP like they do when the MCP client closes; a second signal exits at once. A relay listener whose startup is refused or cancelled no longer leaves a dead public socket. `install-native-relay --remove` also removes the account and Desktop task sockets and names the retired executor task.
+- Adding a missing name to an existing `env_vars` array keeps its comments and layout.
+
+### Verification
+
+- 1,489 tests before, 1,564 after, 0 failures (23 platform skips). New tests cover the relay wake (destination and project fallback, executor exclusion, back-off, coalescing, retry only before a write), compressed discovery, reads, rematerialization races and the descriptor-leak path, snapshot pruning and liveness re-checks, the read-only tool surface, and registration detection. Each behaviour test was confirmed to fail on the previous code.
+- Measured on Codex Desktop 26.1016.6573.0 on Windows 11: after the relay processes were stopped, opening a regular task that was not loaded brought all three `\\.\pipe\LOCAL\codex-native-relay*` pipes back and the wake returned in 4.8 seconds. Reopening the task whose MCP session was still loaded did not restart the relay within 20 seconds, which the wake reported and backed off from.
+- Measured on Codex Desktop 26.1013 (Codex Framework 155.0.8059.80) on macOS: a relay process outside the app-server's process tree is refused with `dynamic_app_tools_peer_rejected reason=untrusted-process-ancestry`, so the relay cannot be kept alive outside a task's MCP session. Opening a regular task with `open -g codex://threads/<id>` started a new `codex-native-relay` supervisor within about 10 seconds, after which `delegate_to_codex` created a task and returned Codex's reply (`RELAY-OK 22:17`) through the relay.
+- A read-only probe on a real compressed task returned an available watermark (57.9 MB decompressed in 185 ms) and an authoritative turn read, both `unavailable` before the fix.
+- Three adversarial reviews ran over the changes; every confirmed finding is fixed with a test.
+
+### Limitations
+
+- On macOS the wake opens the task without activating Codex Desktop. On Windows the `codex://` handler brings the Codex Desktop window forward.
+- The wake helps only when the opened task does not already have its MCP servers loaded. If the relay process died while its task stayed loaded, reopening that task does not restart it; open another task or reconnect the task's MCP servers.
+- The wake needs either the destination task or an earlier Codex Desktop task in the sender's project; otherwise the bridge reports the relay-down guidance.
+- Codex can unload a task's MCP servers when the task is idle; the next request wakes the relay again.
+
+## [1.22.13] - 2026-10-20
+
+### Fixed
+
+- Find the Codex Desktop native tools pipe on Desktop 26.1013. That build serves the native app tools on `\\.\pipe\codex-app-tools-<id>` and no longer passes `CODEX_APP_TOOLS_PIPE_PATH` on the app-server command line. Windows discovery only looked at `codex-browser-use-*` pipes, which answer `No handler registered for method: tools/call`, so the relay companion never opened `codex-native-relay-accounts-v2` and every Claude-to-Codex send failed with `RELAY_UNAVAILABLE` (`connect ENOENT`). Discovery now also accepts `codex-app-tools-*` pipes. The existing checks still apply: the pipe must be local, owned by the exact `ChatGPT.exe` ancestor of the companion's app-server, and answer a read-only `list_projects` call. `codex-app-tools-*` sorts first, so it is tried before the browser pipes.
+
+### Verification
+
+- One new test covers a Desktop 26.1013 snapshot with both pipe kinds and checks that only the app-tools pipe is probed. It fails on v1.22.12. A pipe with another `codex-` prefix, and an app-tools pipe owned by another process, are still rejected.
+- On a Windows machine running Codex Desktop 26.1013.4894.0, `resolveNativeToolsPipePath` from v1.22.12 returned `null` and the fixed code returned the live `codex-app-tools-*` pipe, owned by the Desktop process that started the app-server. `list_projects` through that pipe returned the saved projects; the five `codex-browser-use-*` pipes returned `No handler registered for method: tools/call`.
+
+### Limitations
+
+- A running companion keeps its old discovery code until it reloads. After updating, restart Codex Desktop, or let automatic reload pick up the new source, then check `native_relay_status`.
+
+## [1.22.12] - 2026-10-20
+
+### Fixed
+
+- Move directly registered Codex entries to the supervisor. `claude-mcp-bridge-install` and `codex-native-relay-install` used to refuse an existing `codex-native-relay` entry that had `env_vars`, the very setting the README told users to add, and `codex mcp add` drops `env_vars` and every comment in `config.toml`. When the environment does not change, the installers now edit only `command` and `args` of the existing table in place, read the entry back through `codex mcp get --json`, and restore the previous file if anything differs. Seen on 2026-10-20: both Codex-side entries still pointed at `src/claude-bridge.mjs` and `src/native-relay-companion.mjs`, so `claude-bridge` stayed `1.22.8 STALE` after v1.22.10 until Codex Desktop restarted.
+- On Windows and macOS, `codex-native-relay-install` adds `CODEX_APP_TOOLS_PIPE_PATH` to the relay's `env_vars` itself, by name only, instead of asking for a hand edit.
+- An entry written as an inline table or with dotted keys, which the in-place edit does not handle, still goes through `codex mcp add` when that loses nothing; if the relay's `env_vars` cannot then be added, the installer says so instead of failing. Datetimes written with a space instead of `T` no longer stop the scan.
+- Keep relay requests and peer messages that reach the listener while a reload quiesces. A client whose connection was still in the kernel's accept queue when the listener closed was reset: the relay client reported `RELAY_DELIVERY_UNCONFIRMED` for a request the companion never read, and a Claude peer message was lost after a successful write. Quiesce now removes the socket path first, waits a few event-loop turns for queued connections, answers relay clients with `RELAY_RELOADING` (no message sent), and reads peer messages into the inbox that the next worker restores. A relay client answered with `RELAY_RELOADING` during reload also no longer keeps the old listener from closing. The relay now binds a private name and hard-links it to the public path, because closing a Unix socket server unlinks the path it was bound to; a companion that binds the public path while a reload drains keeps its socket.
+
+### Verification
+
+- 18 new tests. The installer tests run both installers against a fake `codex` and a live-shaped `config.toml`; 7 tests fail on v1.22.10. The race tests block the event loop while a client connects and writes, then quiesce; the relay and peer cases fail on v1.22.10 with `write EPIPE` and an empty inbox. A successor companion's socket survives the old listener closing; that test fails when the relay binds the public path directly.
+- Both installers were also run against the real Codex CLI 0.163.0 with a temporary `CODEX_HOME`, covering a CRLF file, a multi-line `args` array with comments, a rerun and a fresh install. Only `command`, `args` and the added `env_vars` changed.
+- An independent review of reload safety covered the relay, the peer endpoint and the supervisor. Two of five claims survived two refutation attempts each; both are fixed above. A second review of this change found three more defects that survived refutation: inline-table entries refused, space-separated datetimes refused, and the close-time unlink of a successor's socket. All three are fixed, each with a test.
+
+- CodeQL reported a file-system race in the first version of the config write: it checked the file, then wrote it by path. The installer now reads `config.toml` through one file descriptor, keeps its device, inode, mode and contents, and checks all four again through a new descriptor just before the atomic rename. The remaining `js/path-injection` reports on the config and relay socket paths come from operator configuration (`CODEX_HOME`, `CODEX_NATIVE_RELAY_SOCKET` or the home directory) and were dismissed as false positives, as in earlier releases.
+
+### Limitations
+
+- Windows named pipes cannot be removed from the namespace before the listener closes, so a client that connects in the last moment before close can still be reset there. It is reported as unconfirmed, never as delivered.
+- Moving an entry to the supervisor needs one Codex Desktop restart. The installer does not touch an entry whose environment must also change while it has custom `env_vars`, `cwd`, tool filters or timeouts; it prints the exact `command` and `args` to set by hand.
+
+## [1.22.11] - 2026-10-20
+
+### Fixed
+
+- Stop `claude-bridge` and native relay companion workers from outliving their MCP client. The supervisor ends a worker's stdin and IPC channel and waits before killing it, but MCP clients such as the SDK stdio transport kill the supervisor about 4 seconds after closing it. `index.mjs` already exited on stdin end; the other two workers did not, so they kept running with parent PID 1 and kept their relay and peer sockets. Each `npm test` run left two such processes, and the same could happen in Codex Desktop or Claude Desktop whenever an MCP client closed.
+- Both workers now exit on their own when stdin ends or the supervisor channel disconnects. They first stop taking new work and wait up to 35 seconds for work already accepted: the companion refuses new relay connections with `RELAY_STOPPING` (`sent: false`) and finishes accepted connections, active requests and pending Desktop dispatches; `claude-bridge` unregisters its peer endpoint and finishes open peer connections, in-flight sends and queued reply forwards. A late activation from the supervisor cannot reopen the relay during this drain, and losing the supervisor's output pipes no longer crashes the worker mid-drain. The supervisor waits for that drain before forcing a stop when its client closes; retiring a quiesced worker after a reload keeps its 6-second limit.
+
+### Verification
+
+- Every MCP supervisor test now records the supervisor and worker PIDs it sees and fails if any outlives its client, killing leftovers so a failure cannot accumulate processes. On v1.22.10, 4 tests fail: the real `claude-bridge` and companion upgrade tests leave their workers behind, and a new test that kills the supervisor finds both workers still running.
+- New tests cover the drain: an accepted relay delivery finishes before exit, a late connection is refused with `RELAY_STOPPING`, a late activation is rejected, a worker whose parent is killed during a drain still exits 0 after its work finishes (it crashes on v1.22.10's output handling), and the peer endpoint stops accepting while keeping open connections.
+- Two full `npm test` runs on macOS left no process from a `mcp-supervisor-test-` directory; the run on v1.22.10 left two.
+
+### Limitations
+
+- On Windows the supervisor's workers belong to its job object and end with it, so they never outlived their client there, and a drain cannot continue after the client kills the supervisor. The supervisor-kill test passes on Windows for that reason rather than through the drain.
+
+## [1.22.10] - 2026-10-20
+
+### Fixed
+
+- Re-read the whole rollout set when Codex appends between per-segment reads. The pre-send watermark, dispatch, turn and creation readers and Codex sender verification now repeat find, read and set check together, up to three times, instead of failing with `A rollout segment changed while reading`. Only read races qualify: identity, history, account, workspace and dispatch mismatches still fail at once.
+- Keep observing an accepted Desktop send or creation while Codex is still writing its rollout. When a read keeps reporting that the rollout changed while reading, the wait polls again until its deadline and then returns the pending receipt with that reason, instead of reporting the delivery as failed. Seen live on 2026-10-20: an accepted send reported `failed` while the reply was later recovered from the same receipt. A rollout whose last record stays incomplete, for example after Codex stopped mid-write, is still reported at once with its turn status and reason.
+
+### Verification
+
+- 8 new regression tests reproduce the append during the set check for the watermark, the turn and dispatch reply readers, sender verification and both wait paths; all fail on v1.22.8. Two more pin that a permanently incomplete rollout is reported without waiting, and a unit test pins which messages are retried.
+- Two rounds of independent review shaped the wait behavior. A deferred released turn stays the observed turn even if a newer turn starts. The deferral reason is cleared after a clean read, and a timeout reports it as an unavailable observation. Only the set level retries, so an actively written rollout is scanned at most three times per observation. Deferral is limited to `changed while reading`, because `incomplete final record` can be permanent. Each of these has a regression test that fails without its fix.
+
+### Limitations
+
+- The original race was seen once in a live Desktop send and cannot be triggered on demand; the regression tests reproduce it deterministically by appending to the rollout during the set check. A Codex Desktop or MCP restart still ends in-memory peer receipts, as before.
+
+## [1.22.9] - 2026-10-20
+
+### Fixed
+
+- Read the Claude Desktop configuration with exact bigint stats in `codex-mcp-bridge-install`, so a configuration file replaced during the installer's read is detected even when the two inodes differ only beyond Number precision. v1.22.8 converted the runtime stores but missed this installer.
+- Notice a new reply in a Claude Code transcript when the file changes within the same millisecond and keeps its size. The reply poll now compares the file's device, inode, nanosecond modification and change times, and size instead of only the millisecond modification time and size.
+
+### Verification
+
+- 2 new regression tests: a Desktop configuration whose inode changes only below Number precision (`2^60` and `2^60 + 1`) is rejected and left untouched, and a transcript reply is observed while its Number `mtimeMs` and size stay frozen. Both fail on v1.22.8.
+- Two independent sweeps of `src/`, `scripts/` and `bin/`, one by stat API and one by stored or compared stat data, found no other Number-based identity or change detection.
+- CI passed on macOS, Ubuntu and Windows with Node 22 and 24. CodeQL re-reported 3 `js/path-injection` flows on the edited stat lines; each source is operator environment configuration, matching earlier dismissals, and they were dismissed as false positives.
+
+### Limitations
+
+- The 64-bit NTFS case runs for real only on Windows CI; local tests simulate it with mocked stats.
+
+## [1.22.8] - 2026-10-20
+
+### Fixed
+
+- Compare file identities with exact 64-bit values everywhere. Reply and native creation receipts, the creation signing key, Codex rollout watermarks and segment checks, Codex account evidence, Claude Desktop task metadata and account state, project repository metadata, and the Sites connector's private files read `dev`, `ino`, `size` and nanosecond `mtime`/`ctime` as bigint. Number stats round inodes above 2^53, which NTFS file IDs and some macOS volumes (such as `/tmp` on the sealed system volume) exceed, so a replaced file or directory could pass as unchanged; this made `rejects replacement of a pinned receipt directory` fail intermittently on Windows CI.
+
+### Security
+
+- A rollout watermark now stores its file identity as exact decimal strings. A reply receipt written by an earlier version still matches only when its numeric identity is an exactly representable integer equal to the current file; a rounded identity no longer matches, and the observation reports the rollout as changed instead.
+
+### Verification
+
+- 7 new regression tests. Two identities that differ only below Number precision (`2^60` and `2^60 + 1`) compare as different for both `ino` and `dev`; the reply and native creation receipt stores reject a pinned directory whose inode changes only below 2^53, and both store tests fail on v1.22.7. The rollout watermark keeps exact string identities through JSON and honors only exactly representable legacy numbers.
+- A review of the change found a test that now passed without reaching its byte comparison: its mock returned Number stats to code that requests bigint. It was fixed and checked by removing the comparison, which makes the test fail.
+- CI passed on macOS, Ubuntu and Windows with Node 22 and 24, including `test (windows-latest, 22)` where the flake appeared. CodeQL re-reported 12 `js/path-injection` flows on the edited stat lines; each source is operator `process.env` configuration, matching the earlier dismissals, and they were dismissed as false positives.
+
+### Limitations
+
+- The 64-bit NTFS case runs for real only on Windows CI; local tests simulate it with mocked bigint stats. A reply observation whose earlier receipt stored a rounded rollout identity reports the rollout as changed; inspect that task instead of resending.
+
+## [1.22.7] - 2026-10-20
+
+### Added
+
+- Install with Homebrew: `brew install buidangminh23/tap/codex-mcp-bridge`. The formula in [buidangminh23/homebrew-tap](https://github.com/buidangminh23/homebrew-tap) follows each npm release.
+
+### Fixed
+
+- Record Homebrew's stable `opt` paths instead of a versioned Cellar keg when the Claude Desktop, Codex and native relay installers and `bridge-projects register-manager` write a client configuration, for both the bridge and Homebrew's Node.js. A keg path broke every registration as soon as `brew upgrade` removed the old keg. Paths outside a Homebrew keg are written exactly as before.
+- Start the supervisor when its path reaches the installation through a symbolic link, such as Homebrew's `opt` alias. The direct-execution check compared the unresolved command-line path with the resolved module path, so the process exited at once without serving MCP.
+- Follow a Homebrew upgrade in a running supervisor: it watches the `opt` alias, reloads the new keg like any other installed update, and forks workers with the stable Node.js path, instead of reporting "Installation is not ready" after the old keg is removed.
+
+### Verification
+
+- 9 new regression tests: Cellar to `opt` mapping, a custom `HOMEBREW_PREFIX`, the main-module check through a symlink and a respelled path, a running supervisor following a bridge keg switch, and one following a Node.js keg replacement. The supervisor tests fail on v1.22.6 and pass here.
+- End to end on macOS with a local tap: two packed versions installed with brew, the three installers run against an isolated home, and every recorded path was `opt/codex-mcp-bridge` and `opt/node` (the relay keeps Codex Desktop's Node). A bridge launched from the recorded Claude Desktop entry kept its supervisor through `brew upgrade` and `brew cleanup` and reloaded the new keg; fresh launches from the recorded paths answered `initialize`.
+- An independent adversarial review confirmed two defects in the first draft, a main-module regression for respelled paths and a worker Node path resolved too late, and both were fixed before merge.
+
+### Limitations
+
+- Registrations written from a Homebrew keg by an earlier version still name that keg; run the installers once after upgrading. `codex-native-relay-install` still refuses to rewrite an entry that has `env_vars`, so edit that entry's path by hand.
+
+## [1.22.6] - 2026-10-20
+
+### Fixed
+
+- Keep a confirmed Desktop creation identifiable when post-creation verification fails. `delegate_to_codex` and `start_codex_thread` now return the task's threadId, its deliveryId and "Task was accepted; do not resend" instead of a bare allowed-roots error that read as if nothing had been created. The confirmed threadId is kept even when a later account, receipt or scope check fails after the bridge waited for the task's workspace.
+- Treat a filesystem root that Codex Desktop briefly reports as a newly created task's workspace, observed as `/` right after creation following an account switch, as "workspace not yet assigned" when it is not the expected project. Creation keeps observing until its deadline and then returns a pending receipt that keeps the accepted threadId; reply observation keeps polling. The tolerance lasts at most 120 seconds from creation, or from the first such report during reply observation, and the bridge acts on nothing at that path and grants no task access from it during that time.
+- Report a pending creation whose task Desktop already confirmed as `deliveryStatus: accepted` instead of `unconfirmed`.
+
+### Security
+
+- A root report that outlasts the grace period, any other workspace outside the allowed roots, a different project, an account change or a sender mismatch still fails closed. Sends and plain thread inspection keep the normal allowed-roots refusal for a root workspace; nothing is sent.
+
+### Verification
+
+- 10 regression tests reproduce the defect on v1.22.5 and pass with the fix: creation confirmation with a brief `/` report, a pending result at the deadline, grace expiry, an outside-root workspace, a later account change, reply observation in both the wait and snapshot paths, and two MCP-level `delegate_to_codex` tests through the relay companion.
+- The full CI matrix passed on Windows, macOS and Linux with Node 22 and 24. A local run outside the sandbox passed 1406 tests with 0 failures.
+- An independent adversarial review found no security regression; its four confirmed correctness findings were fixed before merge.
+
+### Upgrade notes
+
+- Reconnect the MCP server after updating and confirm the loaded version from the actual runtime before relying on the fix.
+- A creation that is pending because Desktop has not reported its workspace continues with `wait_codex_reply` and the returned deliveryId. Do not resend the prompt or create the task again.
+- Not yet exercised against a live Desktop account switch. A placeholder workspace other than a filesystem root still fails closed as before.
+
+## [1.22.5] - 2026-10-19
+
+### Fixed
+
+- Persist confirmed Desktop send acceptance in the original owner-bound receipt so a later wait or MCP restart does not revert it to unconfirmed.
+- Resolve exact peer dispatches from their original rollout watermark, including messages injected into an active Codex turn and completed replies followed by newer turns. Preserve sender, account, project and response-integrity checks, mark same-turn finals and retain exact empty memory-citation formatting.
+- Include the advertised peer name in Claude's supported message envelope so the native recipient can identify the sender instead of showing an unnamed session. Codex Desktop's fixed sender badge remains controlled by the host; author headers identify the actual collaborator without impersonating user input.
+- Follow verified native Claude compaction continuations when correlating an outstanding peer reply, while retaining interruption and identity checks.
+- Return an unavailable reply at the observation deadline without losing accepted delivery state; continue rejecting identity and permission failures even when they occur after that deadline.
+
+### Verification
+
+- The receipt fixes passed the full CI matrix on Windows, macOS and Linux with Node 22 and 24, including restart, compaction and deadline-boundary regressions.
+- Live Desktop peer exchanges confirmed both directions, durable acceptance and recovery of a historical final response. Project authorization remained unchanged.
+
+### Upgrade notes
+
+- A worker with an unresolved peer receipt can defer automatic reload. Verify the loaded version from the actual MCP after reconnecting; retain the original receipt and inspect the existing conversation before any follow-up.
+- Native sender labels remain host-controlled. Claude can display the advertised peer name; Codex retains its native cross-chat label alongside the actual author header. This release does not add Cowork or Dispatch connectivity.
+
+## [1.22.4] - 2026-10-19
+
+### Fixed
+
+- Discover moved Claude project directories for authorized new Desktop conversations using the workspace resolver and shared project policy. Report candidates separately from live sessions and resumable tasks; preserve original task IDs, account checks, directory bindings, revocations and exact new-session verification.
+- Reject ambiguous workspace replacements during Claude project discovery and recheck the saved project before opening, trusting and submitting, including restored requests. Preserve original-path revocations across ancestor junction changes.
+- Retain creation scope bindings when an error occurs after opening the native composer, so the original request remains inspectable without reopening or resending.
+
+### Verification
+
+- CI passed on Windows, macOS and Linux with Node 22 and 24, including project revocation, source replacement, restored-request and receipt-binding regressions.
+- A live Windows Desktop peer message received its correlated Claude reply, and the reverse Claude message arrived in the originating Codex chat with the same nonce. Account, process, task, project and permission checks remained enabled.
+
+### Upgrade notes
+
+- Existing supervisors load updated source when safe. Relocation discovery requires the shared project policy and does not make a dormant or moved task a verified live recipient.
+- Peer sender attribution requires a verified live Claude Code task. Native composer creation remains a separate operation; it does not substitute for a peer message or its native sender label. This release does not establish Cowork or Dispatch connectivity.
+
+## [1.22.3] - 2026-10-15
+
+### Fixed
+
+- Retry the complete Claude Desktop identity snapshot up to three times when task metadata changes during inspection. An unrelated active chat updating its metadata no longer causes an immediate sender rejection; persistent changes, conflicting identities, archived tasks, and invalid metadata still fail closed.
+- Include bounded metadata diagnostic codes in sender-verification failures instead of discarding the underlying failure category behind a generic account message. Diagnostics exclude task contents and untrusted error text.
+
+### Verification
+
+- Regression tests reproduce a one-time unrelated metadata update, persistent updates, archive changes, duplicate identities, and diagnostic sanitization.
+- A live Windows check from the originally affected Claude Code session completed two reads, one diagnostic send to its existing Codex task, and reply observation through the returned delivery receipt. The exact diagnostic reply was verified in the destination task.
+
+### Upgrade notes
+
+- Existing supervisors load the updated source when safe. Shared Desktop MCP entries still cannot identify a Code task's process ancestry; use the per-Code bridge registration. The repair does not resend earlier work or weaken account, process, or project checks.
+
+## [1.22.2] - 2026-10-13
+
+### Fixed
+
+- Preserve exact filesystem identities when checking Desktop creation locks and receipts. Large file IDs can collide when represented as JavaScript Numbers; BigInt stat values prevent a replaced lock with a copied token from being mistaken for the owned file.
+- Clarify the shared sending-tool guidance: agent-authored handoffs must identify their actual Codex or Claude author in the first line and use English throughout, including the header purpose, instructions, constraints, and reply format.
+- Require sufficient measured context, file boundaries, validation steps, and completion criteria for a receiving agent to act without guessing.
+
+### Verification
+
+- A deterministic regression uses two distinct file IDs above the safe integer limit. It fails against the previous implementation and passes with exact BigInt comparisons; the real filesystem replacement test remains enabled.
+- Full Node test suite on macOS: 1,276 passed, 23 skipped, zero failures. A clean archived checkout passed 1,268 tests with 23 skipped and zero failures; Git-dependent tests are not registered outside a Git checkout.
+
+### Upgrade notes
+
+- The handoff changes update prompt guidance, not automatic translation or payload validation. Verbatim user text and exact identifiers retain their original content.
+- The native host may still display its own generic attribution label. A sender header inside the prompt does not rename that label or alter permission checks. Cowork/Dispatch support is unchanged.
+- Reconnect the MCP client to load the updated tool descriptions; installing the package does not hot-reload an existing process.
+
+## [1.22.1] - 2026-10-13
+
+### Fixed
+
+- Align the README badges in two centered rows. Render the three custom analytics badges at an intrinsic height of 20 pixels to match the standard flat badges even when GitHub overrides HTML height attributes. Scale both SVG dimensions together to preserve the artwork proportions.
+
+### Verification
+
+- Regression coverage checks the intrinsic height and aspect ratio of all three generated analytics badges. The existing analytics tests retain coverage for source dates, stale values, missing data, and aggregate privacy.
+- `npm test` passes from a clean archived checkout: 1,267 passed, 23 platform skips, and no failures. The Repository analytics workflow publishes the updated SVGs from the existing source data.
+
+### Upgrade notes
+
+- This release updates README presentation and the bundled analytics publisher. MCP behavior is unchanged; it does not add or validate a Desktop handoff feature. GitHub may cache badge images until its image proxy refreshes them.
+
+## [1.22.0] - 2026-10-12
+
+### Added
+
+- Optional response preferences for Desktop reads and reply observation, with tool payload filtering and bounded, replayable cursor pages. Snapshots remain bound to the caller, accounts, workspace, selected task, and delivery receipt (#125).
+
+### Fixed
+
+- Accept completed Desktop replies whose memory citation is represented separately in the completion event, but appended to the authoritative response item. Require an exact reconstruction from validated citation metadata and preserve reply IDs, hashes, lifecycle checks, and conflict rejection (#123).
+- Preserve bounded default history reads while allowing explicit tool output selection. Return structured oversize errors across native transport and serialized MCP responses.
+
+### Upgrade notes
+
+- Update both bridge and native relay companion. Calls without response preferences retain existing response formats and the 2,000-character default item budget. Preferred history reads use a 16,000-character item budget; exact-turn reads retain authoritative assistant text.
+- Cursor pages default to 64 KiB and support 8–96 KiB budgets. Native responses above 8 MiB and authoritative replies above 1 MiB remain explicit limits.
+
+## [1.21.6] - 2026-10-12
+
+### Fixed
+
+- Continue observing a delivered Desktop task through bounded `read_thread` snapshots when the `wait_threads` renderer stops returning results after relay recovery. Preserve the original deadline, access checks, and authoritative reply validation without resending the prompt (#122, #123).
+- Keep native requests capped at 128 KiB while accepting responses up to 8 MiB on both relay hops. Reject larger responses explicitly, trim internal metadata reads, omit tool output from default transcript reads, and bound the serialized MCP read result (#123).
+- Identify failed rollout validation checks and record byte offsets in bounded diagnostics without exposing reply contents. Validation requirements remain unchanged; unsupported rollout sequences still fail closed pending concrete evidence (#123).
+
+### Upgrade notes
+
+- Update both the bridge and native relay companion. Default Desktop transcript reads omit tool outputs and cap each included item at 2,000 characters; use an exact `turnId` for authoritative assistant response inspection.
+- Native frames above 8 MiB, rollout files above 16 MiB, and authoritative replies above 1 MiB remain explicit limits.
+
+## [1.21.5] - 2026-10-11
+
+### Fixed
+
+- README npm download badges no longer show "rate limited by upstream service". The total and monthly badges are now rendered from the archived daily npm totals and served from the analytics branch, refreshed hourly, instead of shields.io.
+
+### Upgrade notes
+
+- MCP behavior is unchanged.
+
+## [1.21.4] - 2026-10-11
+
+### Added
+
+- Add the Glama ownership manifest to the repository and published package so the directory can identify the maintainer.
+- Document Glama metadata synchronization, hosted usage limitations, and Docker infrastructure failures.
+
+### Upgrade notes
+
+- MCP behavior is unchanged. Glama must synchronize the repository to detect the manifest; its Docker service must be available before a new hosted release can be built.
+
+## [1.21.3] - 2026-10-10
+
+### Changed
+
+- Replace the large README download chart with compact monthly npm downloads and dependent repository badges. The badges link to npmcharts and GitHub dependents.
+- Stop publishing the unused download chart to the analytics branch; the dashboard and archived daily download history remain available.
+
+### Upgrade notes
+
+- MCP behavior is unchanged. The next repository analytics refresh removes the old chart asset from the analytics branch.
+
+## [1.21.2] - 2026-10-10
+
+### Added
+
+- Show an npm download trend in the repository README, with links to the interactive npmcharts view and GitHub dependents.
+- Publish a source-dated trend SVG from the existing hourly analytics history. Distinguish unavailable data from a reported zero and label stale sources at generation time.
+
+### Fixed
+
+- Preserve a telemetry lock replaced by another writer on Windows even when rapid file creation gives both locks the same reported file identity and birth time.
+
+### Upgrade notes
+
+- MCP behavior is unchanged. The repository analytics workflow publishes the new SVG after this release reaches `main`.
+
+## [1.21.1] - 2026-10-07
+
+### Fixed
+
+- Read project policies, onboarding settings, manager descriptors and automation configuration through bounded, verified file descriptors. Reject files replaced, linked, enlarged or modified during reads, and preserve verified bytes in backups.
+- Pin reply receipt directory identity and recheck receipt and signing-key metadata before and after descriptor reads. Reject nonregular rollout descriptors and open without blocking on POSIX pipes.
+- Encode Windows ACL target paths as data so Unicode quotation marks in directory names cannot alter the PowerShell command.
+- Reject linked and oversized installer configuration, restore configuration through exclusive temporary files, and validate whole-home project aliases before acquiring onboarding locks.
+- Update the MCP SDK to 1.32.1 for GHSA-6qxp-vccf-f47h.
+
+### Upgrade notes
+
+- Update to `@minhspark/codex-mcp-bridge@1.21.1` and reconnect existing MCP connections to load the fixes in running processes.
+- The 91 open findings reported for 1.21.0 have been resolved: nine closed after code changes and 82 were reviewed as false positives with individual evidence. Additional findings from the new scans were reviewed against their data-flow sources and file validation controls. The final main-branch scan reported zero open CodeQL alerts without disabling queries or excluding paths.
+
+## [1.21.0] - 2026-10-06
+
+### Added
+
+- Resume an accepted Codex Desktop delivery after a timeout with `wait_codex_reply`, using its original delivery ID without resending the prompt.
+- Inspect and prepare the selected workspace through `inspect_bridge_project` and `prepare_bridge_project`, with shared project grants, registered worktree support and explicit revocation.
+- Add `bridge-projects` for project policy management and `codex-bridge-code-install` for explicit, previewable Claude Code MCP registration. Include Desktop handoff and new-machine onboarding guides.
+
+### Fixed
+
+- Authenticate native creation receipt contents with a private persisted signing key; reject altered and unsigned receipts before restoring ownership.
+- Restore owned task authority from verified native creation receipts after lost acknowledgements or bridge restarts. Keep ordinary inspection and editable local receipts subject to ownership checks.
+- Bind project grants to repository identity and retain repository and registered worktree revocations when Git metadata or directories disappear or are replaced. Reject malformed Git metadata instead of treating it as a plain folder.
+- Recheck live project, account and runtime authority after awaited sender validation before opening, trusting or submitting a Claude Desktop creation.
+- Preserve reply continuation for confirmed Desktop creation and for existing-thread sends whose native acknowledgement times out. Return an owner/account-bound delivery ID without resending; keep uncertain delivery distinct from acceptance, and correlate creation replies to the exact native creation dispatch. Retain the upstream project and permission checks.
+- Bind standalone Git directory pointers to their checkout so a different project cannot impersonate an authorized recipient. Reject private metadata, task receipts and connector credentials that grow, disappear or change while being read.
+- Read release fingerprints through bounded file descriptors, preserve locks replaced by another writer, and refuse automatic expiry of an occupied telemetry lock. Write installer output atomically and stop if the Desktop configuration changes before replacement.
+- Refuse app-server health redirects and revalidate loopback endpoints before use. Clamp supervisor timer intervals to the supported range and restrict CI token permissions while pinning the Deno setup action.
+- Create Windows private files and directories with a protected access list owned by the current user; reject unsafe existing artifacts instead of retaining inherited or foreign explicit access entries.
+
+### Upgrade notes
+
+- Update the installed npm package to `@minhspark/codex-mcp-bridge@1.21.0` and reconnect the existing Desktop MCP connections. Publication does not reload already running MCP processes or prove a live Desktop handoff.
+- Shared project policy is opt-in. Configure both bridge MCP entries with the same absolute `CODEX_BRIDGE_PROJECT_POLICY` JSON path when using shared grants; project grants do not change session permissions.
+- At release preparation, 91 new CodeQL alerts from PR #100 remain open. Static triage did not establish an exploitable security boundary for 86 alerts; five file-reading race alerts still require validation. This release does not claim a clean CodeQL alert inventory.
+
+## [1.20.1] - 2026-10-03
+
+### Fixed
+
+- Start the Sites connector through symbolic installation paths, including the Windows NVM directory junction. Resolve the entry point before comparing it with the module path, so the installed command polls its paired Site instead of silently exiting.
+
+## [1.20.0] - 2026-10-03
+
+### Added
+
+- Codex MCP Bridge plugin package and a public Sites MCP server. Each account pairs its own computer; users can access only their paired connector and its allowed local projects. Public ChatGPT directory publication remains subject to developer verification and review.
+- Outbound HTTPS Desktop connector with account binding, private credentials, persistent operation receipts, and live pairing checks before sending work. Duplicate operation IDs cannot send the same prompt again; interrupted sends remain uncertain until inspected.
+- Hosted Worker source, D1 migrations, pairing UI, plugin compatibility manifest, workflow skill, and Windows/macOS setup instructions.
+
+## [1.19.7] - 2026-10-02
+
+### Fixed
+
+- Recover dormant Claude Desktop Code tasks by reopening their exact saved task ID before sending. Keep account, sender, project and recipient checks active throughout recovery; never substitute a CLI or another task.
+- On Windows, submit authorized new Desktop conversations after verifying the exact prompt and explicitly selecting the full native project path. A deep-link folder hint can otherwise create a scratch "No folder" session. Authorized workspace trust handles only the exact native project dialog. Preserve uncertain submission receipts without duplicate Send and track native helper changes during runtime reload.
+- Recover the Windows Claude URI launcher when an application update leaves the registered executable missing.
+
+## [1.19.6] - 2026-10-02
+
+### Fixed
+
+- Make newly created Linux and macOS managed Codex policies readable by the account running Codex. Repair an existing valid policy that was created with restrictive file permissions, so Full access + Never works after administrator setup and remains repairable on later bridge starts.
+
+## [1.19.5] - 2026-10-02
+
+### Added
+
+- Add an explicit `--full-access` installer option that sets Codex Full access + Never globally, repairs the managed policy on Windows, macOS, and Linux with OS administrator authentication when needed, and restores the chosen settings on later bridge connections.
+
+## [1.19.4] - 2026-10-02
+
+### Fixed
+
+- Detect a managed Codex `requirements.toml` whose `allowed_sandbox_modes` omits `read-only` before auto-starting an external app-server. The bridge and `npm run check` now report the policy error directly instead of waiting for a generic connection failure; they do not edit the administrator-managed file.
+
+## [1.19.3] - 2026-09-30
+
+### Changed
+
+- Write the `analytics` branch with the `Repository analytics` workflow's own token. Its hourly commits were pushed with `ANALYTICS_TOKEN`, a personal token, so they were attributed to the repository owner and GitHub showed the owner an "analytics had recent pushes" banner with a "Compare & pull request" button after every run. The commits now come from `github-actions[bot]`. `ANALYTICS_TOKEN` only reads GitHub traffic and no longer needs write access (fine-grained: Administration read).
+
+### Fixed
+
+- Refuse Claude-to-Codex Desktop delivery into another project even when `send_to_codex_thread` omits `cwd` or supplies the recipient's directory. The bridge now compares the independently verified Claude caller with the destination before creation, rename, navigation and prompt delivery, and checks both directory/repository identities and the current native destination again at the socket write. Broad allowed roots and thread overrides cannot authorize a different project. Subfolders and registered worktrees of the same repository remain usable; drive/home repositories do not absorb unrelated projects. Blocked preflight calls report that no Desktop mutation was dispatched.
+
+## [1.19.2] - 2026-09-29
+
+### Fixed
+
+- Start both bridges from project-local npm installations. When npm hoists the bridge's dependencies into the project's `node_modules`, the package has no `node_modules` of its own, and preparing the immutable runtime failed with `ENOENT` (`scandir …node_modules`) since 1.15.0; only global installs, which keep a nested `node_modules`, started. The runtime now copies the dependency tree Node resolves from the package (hoisted, nested, scoped, aliased, linked and peer dependencies) and nothing else from the project, so it stays isolated from later installation changes. Its revision also covers the project's npm lock, so an `npm install` that changes those dependencies reloads the bridge.
+- Stop the Codex bridge cleanly when its MCP client disconnects. The bridge ends the Windows PowerShell caller checks it started and waits for them to close, and the supervisor gives its worker up to 6 seconds to exit before stopping it. Before, the supervisor stopped the worker after 1 second without waiting, which left those checks running with the bridge's working directory in use. On Windows, deleting that directory right after a test closed its bridge then failed with `EPERM`; the tests no longer retry that deletion.
+
+## [1.19.1] - 2026-09-29
+
+### Fixed
+
+- Recognize `codex_work_desktop` as a local Desktop sender while retaining exact host task/turn, workspace, and lifecycle checks (#84). Its permission profile is classified like that of any other Codex Desktop task, including the managed sandboxes supported since 1.19.0 (#83). Claude's inbound policy and permission parity checks are unchanged.
+- Read completed native replies from `codex_work_desktop` tasks and correlate both raw and XML-escaped Desktop dispatch envelopes to the exact sent prompt (#84). Task, workspace, turn, executor, and pre-send watermark checks remain required for automatic reply observation.
+- Preserve confirmed native send acceptance when the overall response deadline expires (#84). The timeout does not release the underlying operation's thread lock, retry a prompt, or turn an unconfirmed send into a successful delivery.
+- Avoid a Windows Node 24.13.0 native crash when preparing supervisor and MCP contract test fixtures from a Unicode checkout path by awaiting asynchronous directory copies (#84).
+- Stop refusing Claude → Codex callers on Windows because Windows PowerShell started slowly (#42). The caller check reads the process ancestry in a fresh Windows PowerShell that first compiles its Toolhelp helper, and the five-second fail-closed deadline covered that startup as well as the read. On a cold or contended machine the startup alone has taken 5 to 15 seconds: CI refused callers with `INSPECTION_TIMEOUT` before the script had begun (5,036 ms) and while the helper was still compiling (5,017 ms), although the read itself takes about 60 ms. The helper now reports when it is ready, and the five-second deadline starts there. Getting ready has its own 25-second ceiling, so a whole read still ends within the 30 seconds the bridge gives its other PowerShell identity reads. Either expiry still refuses the caller, and a slow start is reported as `INSPECTOR_START_TIMEOUT`. The helper also writes its JSON itself, so the timed read no longer loads PowerShell's JSON serializer.
+- Lock `ip-address` at 10.7.2 for development installs (#87). 10.5.0 misclassified IPv6 link-local and NAT64 local-use addresses. The bridge's stdio servers never load the rate-limiting code that uses it, and the published package ships no lockfile, so installs from npm resolve their own versions.
+
+## [1.19.0] - 2026-09-29
+
+### Added
+
+- Give each independent Codex Desktop task its own creation identity with an optional `requestId` UUID on `delegate_to_codex` and `start_codex_thread` (#82). Creation receipts were keyed by directory and title, or by the exact prompt when no title was given, so a second independent task with the same title returned the earlier task and its brief was never sent. A fresh `requestId` creates a separate task even with the same directory, title and prompt, and retrying with the same ID recovers the original receipt after a bridge restart without resending the prompt. Calls without `requestId` keep the previous deduplication. Legacy app-server mode rejects `requestId` before creating anything, because it cannot deduplicate creations durably.
+
+### Changed
+
+- Guide agents to open a new Codex conversation for each independent task when the user asks for one or has given standing instructions to, and to continue unfinished work, fixes and results in the task's original thread (#82). The server instructions, tool descriptions and README previously told agents to prefer an existing task and to create one only on an explicit request.
+
+### Fixed
+
+- Verify Codex → Claude Desktop senders that run inside a Codex-managed sandbox (#83). Codex Desktop 26.924 starts ordinary tasks with a `managed` permission profile, a `workspace-write` sandbox, and a `granular` approval policy, and its permission selector may offer only **Ask for approval** and **Approve for me**; the bridge accepted only the disabled full-access profile, so every send from such a task stopped with `CODEX_SENDER_CONTEXT_UNVERIFIED`. A managed profile whose file system is restricted now attests `prompting` with a `user` or `auto_review` reviewer and any approval policy, matching Claude, which counts `dontAsk` and `auto` as prompting; it can never attest `bypass`, which still requires Full access with `approval_policy: never`. The bridge still fails closed when the managed file system is unrestricted, grants write access to the file-system root, a literal root path, a glob, or an unrecognised special path, or has any unrecognised shape. A granular policy is reported as a stable `granular(<allowed categories>)` label, and `claude_bridge_status` shows the sender's permission profile and approval reviewer, which a queued send now also pins. A class mismatch against a Claude task in `bypassPermissions` names the Full access requirement.
+- Retry removing an integration test's temporary home on Windows while the bridge and the PowerShell probes it started are still exiting (#86). They keep that directory as their working directory after the SDK's close() sends SIGKILL, so the removal failed a Windows CI run with `EPERM`.
+
+## [1.18.2] - 2026-09-26
+
+### Fixed
+
+- Restore native relay compatibility with Codex Desktop 26.924 by including the required caller source in native tool requests, allowing pipe discovery and Desktop operations to recover automatically.
+
+## [1.18.1] - 2026-09-25
+
+### Fixed
+
+- Report npm installation completion with an unchanged version instead of claiming the package is already up to date after a same-version reinstall.
 - Discover Claude Desktop sessions when accumulated task configuration exceeds 32 MiB. Retain only bounded identity fields and SHA-256 fingerprints while preserving account isolation, duplicate detection, and concurrent-change checks.
 - Report Desktop task verification failures separately from missing peer endpoints in session discovery and bridge status.
 

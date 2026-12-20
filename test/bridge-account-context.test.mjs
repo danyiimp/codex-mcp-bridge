@@ -168,3 +168,26 @@ it("refuses unverified receipt-time accounts and limits candidate inspection", (
   assert.equal(bindUnsolicitedClaudeMessageAccount(f.record, { ...f.options, listSessions: () => Array(8193).fill(f.session) }), false);
   assert.equal(f.checked.length, 0);
 });
+
+it("names the provider and reason when an account became unreadable instead of only claiming it changed", () => {
+  const identity = requireBridgeAccounts(signedIn());
+  const accounts = { ...signedIn(), claude: { status: "unavailable", reason: "Claude Desktop account state is unavailable; no current account is confirmed." } };
+  assert.throws(() => assertAccountIdentity(identity, accounts), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED"
+    && /Claude is unavailable: Claude Desktop account state is unavailable/.test(error.message));
+  assert.throws(() => assertAccountIdentity(identity, signedIn("claude-b")), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED" && !/ is unavailable/.test(error.message));
+});
+
+it("Codex-only requirement ignores an unavailable Claude account and still binds Codex", () => {
+  const accounts = { claude: { status: "unavailable", fingerprint: null, reason: "not signed in" }, codex: { status: "verified", fingerprint: "c".repeat(64) } };
+  assert.throws(() => requireBridgeAccounts(accounts), (error) => error.preflight.code === "BRIDGE_ACCOUNT_UNVERIFIED");
+  const identity = requireBridgeAccounts(accounts, { providers: ["codex"] });
+  assert.deepEqual(identity, { codex: "c".repeat(64) });
+  assert.equal(sameAccountIdentity(identity, accounts), true);
+  assertAccountIdentity(identity, accounts);
+  const changed = { ...accounts, codex: { status: "verified", fingerprint: "d".repeat(64) } };
+  assert.equal(sameAccountIdentity(identity, changed), false);
+  assert.throws(() => assertAccountIdentity(identity, changed), (error) => error.code === "BRIDGE_ACCOUNT_CHANGED" && /The Codex account changed/.test(error.message));
+  assert.throws(() => requireBridgeAccounts(accounts, { providers: ["gemini"] }), TypeError);
+  assert.equal(sameAccountIdentity({}, accounts), false);
+  assert.equal(sameAccountIdentity({ codex: "c".repeat(64), other: "x" }, accounts), false);
+});

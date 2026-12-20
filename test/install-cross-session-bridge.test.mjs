@@ -27,7 +27,7 @@ it("registers the combined MCP entry in Codex and Claude Code without a CCS prof
   const packageRoot = path.join(home, "package");
   fs.mkdirSync(path.join(packageRoot, "scripts"), { recursive: true });
   const canonicalPackageRoot = fs.realpathSync.native(packageRoot);
-  fs.mkdirSync(path.join(packageRoot, "node_modules"));
+  fs.cpSync(path.join(root, "node_modules"), path.join(packageRoot, "node_modules"), { recursive: true });
   fs.cpSync(path.join(root, "src"), path.join(packageRoot, "src"), { recursive: true });
   for (const file of ["package.json", "package-lock.json"]) fs.copyFileSync(path.join(root, file), path.join(packageRoot, file));
   const installedScript = path.join(packageRoot, "scripts", "install-cross-session-bridge.mjs");

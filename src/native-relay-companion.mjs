@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -8,9 +9,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import {
-  MAX_FRAME_BYTES,
+  MAX_REQUEST_FRAME_BYTES,
+  MAX_RESPONSE_FRAME_BYTES,
+  responseTooLargeError,
   NATIVE_DISPATCH_METHOD,
   NativeToolsClient,
+  NativeDesktopRelay,
   NativeRelayError,
   RELAY_PROTOCOL_VERSION,
   ACCOUNT_RELAY_PROTOCOL_VERSION,
@@ -25,22 +29,37 @@ import {
 } from "./native-relay.mjs";
 import { IS_WINDOWS, PLATFORM_LABEL } from "./platform.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
-import { assertAccountIdentity } from "./bridge-account-context.mjs";
-import { createReloadControl } from "./reload-control.mjs";
+import { accountIdentity, assertAccountIdentity, readBridgeAccounts } from "./bridge-account-context.mjs";
+import { createReloadControl, drainPendingAccepts, exitWhenClientCloses } from "./reload-control.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { createHardenedRootPolicy } from "./hardened-root-policy.mjs";
-import { compactThreadList, compactThreadRead } from "./cross-session-tasks.mjs";
+import { compactThreadRead } from "./cross-session-tasks.mjs";
+import { releasePrivateSocketLinks, removeRelayFile, relayFileIdentity, staleSocketIdentity, verifyRelaySocketMode } from "./native-relay-files.mjs";
+
+import { NativeCreationReceipts, creationIdValid } from "./native-creation-receipts.mjs";
+import { registerRemoteCodexTools } from "./remote-codex-tools.mjs";
+import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } from "./remote-codex.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "1.18.0-csb.1";
+const VERSION = "2.8.1-csb.1";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
-function errorResponse(code, message, sent) {
-  return { ok: false, v: RELAY_PROTOCOL_VERSION, error: { code, message, ...(sent === false ? { sent: false } : {}) } };
+function hasInlineImage(item) {
+  if (!item || typeof item !== "object") return false;
+  if (/^(imagegeneration(call)?|inputimage|outputimage|image)$/i.test(String(item.type ?? "").replace(/[_-]/g, ""))) return true;
+  return Object.values(item).some(hasInlineImage);
 }
+
+function errorResponse(code, message, sent, details) {
+  const size = code === "RESPONSE_TOO_LARGE" && details ? { boundary: details.boundary, bytes: details.bytes, limit: details.limit } : {};
+  return { ok: false, v: RELAY_PROTOCOL_VERSION, error: { code, message, ...size, ...(sent === false ? { sent: false } : {}) } };
+}
+
+const RELAY_RELOADING_REFUSAL = Object.freeze({ code: "RELAY_RELOADING", message: "The native relay is reloading; no message was sent" });
+const RELAY_STOPPING_REFUSAL = Object.freeze({ code: "RELAY_STOPPING", message: "The native relay is shutting down; no message was sent" });
 
 function boundRequest(payload) {
   return payload?.v === ACCOUNT_RELAY_PROTOCOL_VERSION;
@@ -101,7 +120,7 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
   };
   const threadFor = async (executorThreadId, threadId, accountContext, projects) => {
     if (typeof threadId !== "string" || !threadId) fail("Operation has no target task");
-    const result = await call(executorThreadId, "read_thread", { threadId, hostId: "local", turnLimit: 1 }, accountContext);
+    const result = await call(executorThreadId, "read_thread", { threadId, hostId: "local", includeTurns: false }, accountContext);
     return validateThread(result?.thread, threadId, projects);
   };
   const targetIds = (operation, args, targetThreadId) => {
@@ -239,12 +258,12 @@ export function createNativeScopeAuthorizer({ dispatchDesktop, env = process.env
  */
 export async function handleRelayRequest(
   payload,
-  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = assertAccountIdentity, authorize, strict = hardenedBridgeEnabled(env) } = {},
+  { dispatch, dispatchDesktop, resolveExecutor = resolveRelayThreadId, env = process.env, assertAccount = assertAccountIdentity, authorize, creationReceipts = new NativeCreationReceipts(), strict = hardenedBridgeEnabled(env) } = {},
 ) {
   if (strict && (!boundRequest(payload) || !validProtocol(payload))) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 requests with account context", false);
   if (strict && typeof authorize !== "function") return errorResponse("NATIVE_SCOPE_UNVERIFIED", "Hardened relay requires verified current native project and task metadata; no dispatch was attempted", false);
   if (payload && typeof payload === "object" && Object.hasOwn(payload, "operation")) {
-    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, strict });
+    return handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict });
   }
   if (!payload || typeof payload !== "object" || Array.isArray(payload) ||
       Object.keys(payload).some((key) => !["v", "targetThreadId", "message", "accountContext"].includes(key)) || !validProtocol(payload)) {
@@ -264,7 +283,7 @@ export async function handleRelayRequest(
     var authorization;
     if (strict) authorization = await authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", accountContext });
   } catch (err) {
-    return errorResponse(errorCode(err), err.message, false);
+    return errorResponse(errorCode(err), err.message, false, err);
   }
 
   /**
@@ -292,34 +311,55 @@ export async function handleRelayRequest(
     }
     return { ok: true, v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined);
+    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 
-async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, strict = hardenedBridgeEnabled(env) }) {
+async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor, env, assertAccount, authorize, creationReceipts, strict = hardenedBridgeEnabled(env) }) {
   if (strict && !boundRequest(payload)) return errorResponse("RELAY_BAD_REQUEST", "Hardened relay accepts only protocol 2 Desktop operations", false);
   if (Array.isArray(payload) || ![RELAY_PROTOCOL_VERSION, ACCOUNT_RELAY_PROTOCOL_VERSION].includes(payload.v) || !validProtocol(payload) ||
-      Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext"].includes(key))) {
+      Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext", "creationReceiptId"].includes(key))) {
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
   }
   try {
     validateDesktopOperation(payload.operation, payload.arguments);
+    if (payload.creationReceiptId !== undefined && (payload.operation !== "create_thread" || !boundRequest(payload) || !creationIdValid(payload.creationReceiptId))) throw new NativeRelayError("Invalid creation receipt binding", "RELAY_BAD_REQUEST");
     let accountContext;
     try {
       accountContext = await checkAccountContext(payload, assertAccount);
     } catch (error) {
-      return errorResponse(errorCode(error), error.message, false);
+      return errorResponse(errorCode(error), error.message, false, error);
     }
     if (typeof dispatchDesktop !== "function") {
       return errorResponse("NATIVE_OPERATION_UNAVAILABLE", "This companion does not support Desktop operations; reload the native relay");
     }
     const executorThreadId = resolveExecutor(env).threadId;
+    if (payload.operation === "get_creation_receipt") {
+      if (!accountContext) throw new NativeRelayError("Creation receipts require bound accounts", "RELAY_BAD_REQUEST");
+      const row = creationReceipts.read(payload.arguments.receiptId, accountContext, payload.arguments.requestHash);
+      if (row && row.executorThreadId !== executorThreadId) throw new NativeRelayError("Creation receipt executor changed", "NATIVE_SCOPE_UNVERIFIED");
+      const original = row ? { executorThreadId, operation: "create_thread", arguments: row.args, accountContext } : { executorThreadId, operation: "list_projects", arguments: {}, accountContext };
+      if (strict) {
+        const initial = await authorize(original);
+        if (row?.state === "completed") await authorize({ ...original, phase: "return", expected: initial, result: row.result });
+      }
+      await assertAccount(accountContext);
+      return { ok: true, v: payload.v, operation: payload.operation, executorThreadId,
+        result: { status: row?.state ?? "missing", ...(row?.state === "completed" ? { result: row.result } : {}), ...(row?.state === "failed" ? { error: row.error } : {}) } };
+    }
     const request = { executorThreadId, targetThreadId: payload.arguments?.threadId, operation: payload.operation, arguments: payload.arguments, accountContext };
     const authorization = strict ? await authorize(request) : null;
     if (payload.operation === "send_message_to_thread" && payload.arguments.threadId === executorThreadId) {
       return errorResponse("RELAY_BAD_REQUEST", "The relay executor cannot receive its own relayed message");
     }
-    const nativeResult = await dispatchDesktop({
+    if (payload.operation === "navigate_to_codex_page" && payload.arguments.threadId === executorThreadId) {
+      return errorResponse("RELAY_BAD_REQUEST", "The internal relay executor has no user conversation to open");
+    }
+    // Reserve before dispatch. A disconnected caller must not discard a late
+    // result, and even identical duplicate writes must not dispatch twice.
+    const creation = payload.creationReceiptId ? creationReceipts.reserve(payload.creationReceiptId, payload.arguments, accountContext, executorThreadId) : null;
+    let nativeResult;
+    try { nativeResult = await dispatchDesktop({
       executorThreadId,
       operation: payload.operation,
       arguments: payload.arguments,
@@ -329,15 +369,23 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
     });
     const decoded = decodeNativeToolResult(nativeResult);
     const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
+    if (creation) {
+      await assertAccount(accountContext);
+      creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded });
+    }
     return {
       ok: true,
       v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION,
       operation: payload.operation,
       executorThreadId,
-      result: payload.operation === "read_thread" ? compactThreadRead(checked?.result ?? decoded) : payload.operation === "list_threads" ? compactThreadList(checked?.result ?? decoded) : checked?.result ?? decoded,
+      result: payload.operation === "read_thread" && hasInlineImage(checked?.result ?? decoded) ? compactThreadRead(checked?.result ?? decoded) : checked?.result ?? decoded,
     };
+    } catch (error) {
+      if (creation) creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } });
+      throw error;
+    }
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined);
+    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 
@@ -355,12 +403,15 @@ export class RelaySocketServer {
     resolveExecutor = resolveRelayThreadId,
     assertAccount = assertAccountIdentity,
     authorize,
+    creationReceipts = new NativeCreationReceipts(),
     requireAccountContext = false,
+    requestHandler,
     strict = hardenedBridgeEnabled(),
     protectSocket = protectCurrentUserPipe,
-    restrictSocket = (target) => {
-      if (!IS_WINDOWS) fs.chmodSync(target, 0o600);
+    restrictSocket = (target, expected) => {
+      if (!IS_WINDOWS) verifyRelaySocketMode(target, expected);
     },
+    signalExit = true,
     log: logFn = () => {},
   } = {}) {
     this.socketPath = socketPath;
@@ -369,22 +420,34 @@ export class RelaySocketServer {
     this.resolveExecutor = resolveExecutor;
     this.assertAccount = assertAccount;
     this.authorize = authorize;
+    this.creationReceipts = creationReceipts;
     this.requireAccountContext = requireAccountContext;
+    this.requestHandler = requestHandler;
     this.strict = strict;
     this.protectSocket = protectSocket;
     this.restrictSocket = restrictSocket;
     this.log = logFn;
+    this.signalExit = signalExit;
     this.server = null;
     this.started = false;
     this.connections = new Set();
     this.handlers = new Set();
     this.accepting = true;
+    this.refusal = RELAY_RELOADING_REFUSAL;
     this.closed = Promise.resolve();
     this.processHandlers = new Map();
     this.aclReady = !IS_WINDOWS || !strict;
     this.provisionalSockets = new Set();
     this.startGeneration = 0;
     this.startPromise = null;
+    this.withdrawn = false;
+    this.boundIdentity = null;
+  }
+
+  withdraw() {
+    if (!this.started || IS_WINDOWS || this.withdrawn || !this.#ownsPublicPath()) return;
+    this.withdrawn = true;
+    try { fs.rmSync(this.socketPath, { force: true }); } catch {}
   }
 
   start() {
@@ -402,6 +465,8 @@ export class RelaySocketServer {
     if (!IS_WINDOWS) fs.mkdirSync(path.dirname(this.socketPath), { recursive: true });
 
     const generation = ++this.startGeneration;
+    this.withdrawn = false;
+    this.boundIdentity = null;
     this.aclReady = !IS_WINDOWS || !this.strict;
     this.server = net.createServer((socket) => this.#handleConnection(socket));
     await this.#listen({ replaceStale: true });
@@ -419,18 +484,22 @@ export class RelaySocketServer {
         this.aclReady = true;
         for (const provisional of this.provisionalSockets) provisional.destroy();
         this.provisionalSockets.clear();
-      } else this.restrictSocket(this.socketPath);
+      } else this.restrictSocket(this.socketPath, this.boundIdentity);
       if (generation !== this.startGeneration) throw new Error("Relay socket startup was cancelled");
     } catch (err) {
       this.aclReady = !IS_WINDOWS || !this.strict;
       for (const socket of this.provisionalSockets) socket.destroy();
       this.provisionalSockets.clear();
+      if (!IS_WINDOWS && this.boundIdentity && this.#ownsPublicPath()) {
+        try { fs.rmSync(this.socketPath, { force: true }); } catch {}
+      }
+      this.boundIdentity = null;
       await this.#closeServer();
       throw new Error(`refusing to serve on ${this.socketPath}: its mode could not be restricted (${err.message})`);
     }
     this.started = true;
 
-    for (const signal of ["SIGINT", "SIGTERM"]) {
+    for (const signal of this.signalExit ? ["SIGINT", "SIGTERM"] : []) {
       const handler = () => {
         this.stop();
         process.exit(0);
@@ -468,15 +537,66 @@ export class RelaySocketServer {
    * swept, an accepted one means a live companion already has the socket and
    * this process leaves it alone.
    */
-  async #listen({ replaceStale }) {
-    try {
-      await new Promise((resolve, reject) => {
-        this.server.once("error", reject);
-        this.server.listen(this.socketPath, () => {
+  #bind(target) {
+    return new Promise((resolve, reject) => {
+      this.server.once("error", reject);
+      const previousMask = IS_WINDOWS ? null : process.umask(0o177);
+      try {
+        this.server.listen(target, () => {
           this.server.off("error", reject);
           resolve();
         });
-      });
+      } finally {
+        if (previousMask !== null) process.umask(previousMask);
+      }
+    });
+  }
+
+  #ownsPublicPath() {
+    if (!this.boundIdentity) return false;
+    try {
+      const current = fs.lstatSync(this.socketPath, { bigint: true });
+      return current.dev === this.boundIdentity.dev && current.ino === this.boundIdentity.ino;
+    } catch { return false; }
+  }
+
+  async #listenLinked(replaceStale) {
+    const privatePath = path.join(path.dirname(this.socketPath), `.${randomBytes(6).toString("hex")}.sock`);
+    try { await this.#bind(privatePath); }
+    catch (error) {
+      if (["ENAMETOOLONG", "EINVAL"].includes(error.code)) return false;
+      throw error;
+    }
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try { fs.linkSync(privatePath, this.socketPath); break; }
+        catch (error) {
+          if (error.code !== "EEXIST") throw error;
+          if (!replaceStale || attempt) throw new Error(`another native relay companion already owns ${this.socketPath}`);
+          const stale = staleSocketIdentity(this.socketPath);
+          if (stale === null) continue;
+          if (await this.#socketIsLive()) throw new Error(`another native relay companion already owns ${this.socketPath}`);
+          this.log(`removing the stale relay socket left at ${this.socketPath}`);
+          releasePrivateSocketLinks(this.socketPath, stale);
+          removeRelayFile(this.socketPath, { expected: stale });
+        }
+      }
+      const identity = fs.lstatSync(this.socketPath, { bigint: true });
+      this.boundIdentity = { dev: identity.dev, ino: identity.ino };
+    } catch (error) {
+      await this.#closeServer();
+      throw error;
+    } finally {
+      fs.rmSync(privatePath, { force: true });
+    }
+    return true;
+  }
+
+  async #listen({ replaceStale }) {
+    if (!IS_WINDOWS && await this.#listenLinked(replaceStale)) return;
+    try {
+      await this.#bind(this.socketPath);
+      if (!IS_WINDOWS) this.boundIdentity = relayFileIdentity(this.socketPath, "socket");
     } catch (err) {
       if (err.code !== "EADDRINUSE" || !replaceStale) throw err;
       if (IS_WINDOWS) {
@@ -490,7 +610,7 @@ export class RelaySocketServer {
         throw new Error(`another native relay companion already owns ${this.socketPath}`);
       }
       this.log(`removing the stale relay socket left at ${this.socketPath}`);
-      fs.rmSync(this.socketPath, { force: true });
+      removeRelayFile(this.socketPath);
       await this.#listen({ replaceStale: false });
     }
   }
@@ -526,7 +646,9 @@ export class RelaySocketServer {
     }
     if (!this.accepting) {
       socket.on("error", () => {});
-      socket.end(`${JSON.stringify(errorResponse("RELAY_RELOADING", "The native relay is reloading; no message was sent", false))}\n`);
+      socket.setTimeout(5000, () => socket.destroy());
+      socket.resume();
+      socket.end(`${JSON.stringify(errorResponse(this.refusal.code, this.refusal.message, false))}\n`);
       return;
     }
     let buffer = Buffer.alloc(0);
@@ -538,9 +660,9 @@ export class RelaySocketServer {
     socket.on("data", (chunk) => {
       if (handled) return;
       buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length > MAX_FRAME_BYTES) {
+      if (buffer.length > MAX_REQUEST_FRAME_BYTES) {
         handled = true;
-        this.#reply(socket, errorResponse("RELAY_MESSAGE_TOO_LARGE", `a relay frame may not exceed ${MAX_FRAME_BYTES} bytes`));
+        this.#reply(socket, errorResponse("RELAY_MESSAGE_TOO_LARGE", `a relay frame may not exceed ${MAX_REQUEST_FRAME_BYTES} bytes`));
         return;
       }
       const index = buffer.indexOf(10);
@@ -564,6 +686,10 @@ export class RelaySocketServer {
       this.#reply(socket, errorResponse("RELAY_BAD_REQUEST", `malformed JSON: ${err.message}`));
       return;
     }
+    if (this.requestHandler) {
+      this.#reply(socket, await this.requestHandler(payload));
+      return;
+    }
     if ((this.requireAccountContext || this.strict) && !boundRequest(payload)) {
       this.#reply(socket, errorResponse("RELAY_BAD_REQUEST", "The account relay requires protocol 2 and the original account context", false));
       return;
@@ -575,6 +701,7 @@ export class RelaySocketServer {
       assertAccount: this.assertAccount,
       authorize: this.authorize,
       strict: this.strict,
+      creationReceipts: this.creationReceipts,
     });
     if (!response.ok) this.log(`relay refused ${payload?.targetThreadId ?? "?"}: ${response.error.message}`);
     else this.log(response.operation ? `completed Desktop operation ${response.operation}` : `relayed a message into thread ${response.targetThreadId}`);
@@ -583,7 +710,13 @@ export class RelaySocketServer {
 
   #reply(socket, response) {
     if (socket.destroyed) return;
-    socket.end(`${JSON.stringify(response)}\n`);
+    let line = `${JSON.stringify(response)}\n`;
+    const bytes = Buffer.byteLength(line, "utf8");
+    if (bytes > MAX_RESPONSE_FRAME_BYTES) {
+      const error = responseTooLargeError("companion-to-bridge", bytes);
+      line = `${JSON.stringify({ ...errorResponse(error.code, error.message, undefined, error), v: response.v })}\n`;
+    }
+    socket.end(line);
   }
 
   stop() {
@@ -602,7 +735,7 @@ export class RelaySocketServer {
       catch { resolve(); }
     });
     try {
-      if (this.started && !IS_WINDOWS) fs.rmSync(this.socketPath, { force: true });
+      if (this.started && !IS_WINDOWS && !this.withdrawn && (!this.boundIdentity || this.#ownsPublicPath())) fs.rmSync(this.socketPath, { force: true });
     } catch {}
     this.started = false;
   }
@@ -673,10 +806,16 @@ export function createNativeRelayLifecycle({ nativeTools, relays, log: logFn = (
   const servers = [...new Set(relays)];
   let startups = [];
   let ownedSockets = [];
-  const inspect = () => {
+  let stopping = false;
+  const deliveryReason = () => {
     if (servers.some((relay) => relay.handlers.size)) return "Native relay requests are still active";
     if (servers.some((relay) => relay.connections.size)) return "Native relay clients are still connected";
     if (nativeTools.pending.size) return "Native Desktop dispatches are still pending";
+    return null;
+  };
+  const inspect = () => {
+    const reason = deliveryReason();
+    if (reason) return reason;
     if (nativeTools.connecting || startups.some((startup) => startup.busy)) return "Native relay startup is still pending";
     return null;
   };
@@ -690,6 +829,8 @@ export function createNativeRelayLifecycle({ nativeTools, relays, log: logFn = (
     nativeTools.close();
   };
   const activate = async () => {
+    if (stopping) throw new Error("The native relay is shutting down");
+    for (const relay of servers) relay.refusal = RELAY_RELOADING_REFUSAL;
     if (startups.length) {
       for (const relay of servers) relay.accepting = true;
       return;
@@ -706,14 +847,26 @@ export function createNativeRelayLifecycle({ nativeTools, relays, log: logFn = (
   };
   return {
     inspect,
+    deliveryReason,
     activate,
     stop,
+    refuseNewDeliveries() {
+      stopping = true;
+      for (const relay of servers) {
+        relay.refusal = RELAY_STOPPING_REFUSAL;
+        relay.accepting = false;
+      }
+    },
     async quiesce() {
       for (const relay of servers) relay.accepting = false;
       const reason = inspect();
       if (reason) throw new Error(reason);
       ownedSockets = servers.filter((relay) => relay.started).map((relay) => relay.socketPath);
+      for (const relay of servers) relay.withdraw();
+      await drainPendingAccepts();
+      const late = inspect();
       await stop();
+      if (late) throw new Error(late);
     },
     exportState: () => ({ ownedSockets }),
     restore(payload) {
@@ -725,6 +878,46 @@ export function createNativeRelayLifecycle({ nativeTools, relays, log: logFn = (
       ownedSockets = [...payload.ownedSockets];
     },
   };
+}
+
+export async function probeRelayDispatch({ env = process.env, timeoutMs = 3000, accounts = readBridgeAccounts, relay = new NativeDesktopRelay({ env, socketPath: desktopTaskSocketPath(env), accountSocketPath: accountRelaySocketPath(env) }) } = {}) {
+  try {
+    const accountContext = accountIdentity(accounts());
+    const response = await relay.requestDesktop("list_projects", {}, {
+      timeoutMs,
+      ...(accountContext ? { accountContext, beforeSend: () => assertAccountIdentity(accountContext) } : {}),
+    });
+    if (!Array.isArray(response?.result?.projects)) throw new Error("Native Desktop did not return a project list");
+    return { ready: true, checkedAt: new Date().toISOString(), scope: "shared-relay-native-dispatch" };
+  } catch (error) {
+    return { ready: false, checkedAt: new Date().toISOString(), scope: "shared-relay-native-dispatch", code: error.code ?? "NATIVE_HEALTH_CHECK_FAILED", reason: error.message };
+  }
+}
+
+export function createRelayServers({ nativeTools, env = process.env, signalExit = true, log: logFn = () => {} }) {
+  const hardened = hardenedBridgeEnabled(env);
+  if (hardened && !desktopTasksConfigured(env)) throw new Error("CODEX_BRIDGE_HARDENED=1 requires CODEX_BRIDGE_DESKTOP_TASKS=1; legacy relay listeners are disabled");
+  const dispatch = (args, options) => nativeTools.dispatch(args, options);
+  const dispatchDesktop = (args, options) => nativeTools.dispatchDesktop(args, options);
+  const shared = { signalExit, log: logFn, resolveExecutor: () => resolveRelayThreadId(env) };
+  const relay = new RelaySocketServer({ socketPath: relaySocketPath(env), dispatch, dispatchDesktop, ...shared });
+  const desktopRelay = desktopTaskSocketPath(env) === relay.socketPath ? relay : new RelaySocketServer({ socketPath: desktopTaskSocketPath(env), dispatchDesktop, ...shared });
+  const accountRelay = new RelaySocketServer({
+    socketPath: accountRelaySocketPath(env),
+    requireAccountContext: true,
+    strict: hardened,
+    dispatch,
+    dispatchDesktop,
+    authorize: hardened ? createNativeScopeAuthorizer({ dispatchDesktop, env }) : undefined,
+    ...shared,
+  });
+  const strictDesktop = hardened && desktopTasksConfigured(env);
+  const remoteRelay = new RelaySocketServer({
+    socketPath: remoteCodexSocketPath(env), strict: true,
+    requestHandler: (request) => remoteRequestResponse(request, { env, relay: remoteNativeAdapter(nativeTools, env) }),
+    ...shared,
+  });
+  return { relay, desktopRelay, accountRelay, remoteRelay, strictDesktop, relays: strictDesktop ? [accountRelay, remoteRelay] : [relay, desktopRelay, accountRelay, remoteRelay] };
 }
 
 /**
@@ -741,33 +934,9 @@ const invokedDirectly =
  * serves the MCP surface once per shim connection.
  */
 export function createNativeRelayCompanion({ nativeTools = new NativeToolsClient() } = {}) {
-  const dispatch = (args, options) => nativeTools.dispatch(args, options);
-
-  const hardened = hardenedBridgeEnabled();
-  if (hardened && !desktopTasksConfigured()) throw new Error("CODEX_BRIDGE_HARDENED=1 requires CODEX_BRIDGE_DESKTOP_TASKS=1; legacy relay listeners are disabled");
-  const relay = new RelaySocketServer({
-    socketPath: relaySocketPath(),
-    dispatch,
-    dispatchDesktop: (args, options) => nativeTools.dispatchDesktop(args, options),
-    log,
-  });
-  const desktopRelay = desktopTaskSocketPath() === relay.socketPath ? relay : new RelaySocketServer({
-    socketPath: desktopTaskSocketPath(),
-    dispatchDesktop: (args, options) => nativeTools.dispatchDesktop(args, options),
-    log,
-  });
-  const accountRelay = new RelaySocketServer({
-    socketPath: accountRelaySocketPath(),
-    requireAccountContext: true,
-    strict: hardened,
-    dispatch,
-    dispatchDesktop: (args, options) => nativeTools.dispatchDesktop(args, options),
-    authorize: hardened ? createNativeScopeAuthorizer({ dispatchDesktop: (args, options) => nativeTools.dispatchDesktop(args, options) }) : undefined,
-    log,
-  });
+  const { relay, desktopRelay, accountRelay, remoteRelay, strictDesktop, relays } = createRelayServers({ nativeTools, signalExit: false, log });
   const runtime = createRuntimeState();
-  const strictDesktop = hardened && desktopTasksConfigured();
-  const lifecycle = createNativeRelayLifecycle({ nativeTools, relays: strictDesktop ? [accountRelay] : [relay, desktopRelay, accountRelay], log });
+  const lifecycle = createNativeRelayLifecycle({ nativeTools, relays, log });
   const reload = createReloadControl({ entry: "native-relay-companion.mjs", ...lifecycle });
 
   const createServer = () => {
@@ -780,6 +949,7 @@ export function createNativeRelayCompanion({ nativeTools = new NativeToolsClient
           "launched it to deliver them into an already-open thread, so that thread keeps its writer lock.",
       },
     );
+    registerRemoteCodexTools(mcp, { nativeTools, runtime, reload });
     mcp.registerTool(
       "native_relay_status",
       {
@@ -794,35 +964,38 @@ export function createNativeRelayCompanion({ nativeTools = new NativeToolsClient
         },
       },
       async () => reload.run(async () => {
-        const listening = await (strictDesktop ? accountRelay : relay).isListening();
-        let executor = "(unconfigured)";
-        try {
-          const resolved = resolveRelayThreadId();
-          executor = `${resolved.threadId}  (from ${resolved.source})`;
-        } catch (err) {
-          executor = err.message;
-        }
-        return {
-          structuredContent: { runtime: runtime.status() },
-          content: [
-            {
-              type: "text",
-              text: [
-                `platform:       ${PLATFORM_LABEL} (${process.platform}/${process.arch})`,
-                `companion:      codex-native-relay ${VERSION}`,
-                `runtime state:  ${runtime.status().current ? "current" : "stale"} (${reload.inspect().phase}, PID ${process.pid})`,
-                 `relay socket:   ${strictDesktop ? "disabled by hardened Desktop profile" : relay.started ? relay.socketPath : `${relay.socketPath} (${listening ? "shared companion listening" : "not listening"})`}`,
-                 `desktop tasks:  ${strictDesktop ? "disabled by hardened Desktop profile" : `${desktopRelay.socketPath} (${await desktopRelay.isListening() ? "listening" : "not listening"})`}`,
-                `account relay:  ${accountRelay.socketPath} (protocol ${ACCOUNT_RELAY_PROTOCOL_VERSION}, ${await accountRelay.isListening() ? "listening" : "not listening"})`,
-                `executor:       ${executor}`,
-                `dispatch:       ${process.env.CODEX_NATIVE_RELAY_METHOD ?? NATIVE_DISPATCH_METHOD}`,
-                `native pipe:    ${nativeTools.socketPath ?? "unavailable (requires Codex Desktop)"}`,
-              ].join("\n"),
-            },
-          ],
-        };
-      }),
-    );
+      const listening = await (strictDesktop ? accountRelay : relay).isListening();
+      let executor = "(unconfigured)";
+      try {
+        const resolved = resolveRelayThreadId();
+        executor = `${resolved.threadId}  (from ${resolved.source}; internal executor task, opening it in Codex Desktop reports a missing rollout by design)`;
+      } catch (err) {
+        executor = err.message;
+      }
+      const nativeDispatch = listening ? await probeRelayDispatch() : { ready: false, reason: "Relay transport is not listening" };
+      return {
+        structuredContent: { runtime: runtime.status(), nativeDispatch },
+        content: [
+          {
+            type: "text",
+            text: [
+              `platform:       ${PLATFORM_LABEL} (${process.platform}/${process.arch})`,
+              `companion:      codex-native-relay ${VERSION}`,
+              `runtime state:  ${runtime.status().current ? "current" : "stale"} (${reload.inspect().phase}, PID ${process.pid})`,
+               `relay socket:   ${strictDesktop ? "disabled by hardened Desktop profile" : relay.started ? relay.socketPath : `${relay.socketPath} (${listening ? "shared companion listening" : "not listening"})`}`,
+               `desktop tasks:  ${strictDesktop ? "disabled by hardened Desktop profile" : `${desktopRelay.socketPath} (${await desktopRelay.isListening() ? "listening" : "not listening"})`}`,
+              `account relay:  ${accountRelay.socketPath} (protocol ${ACCOUNT_RELAY_PROTOCOL_VERSION}, ${await accountRelay.isListening() ? "listening" : "not listening"})`,
+              `remote Codex:   ${remoteRelay.socketPath} (${await remoteRelay.isListening() ? "listening" : "not listening"})`,
+              `executor:       ${executor}`,
+              `dispatch:       ${process.env.CODEX_NATIVE_RELAY_METHOD ?? NATIVE_DISPATCH_METHOD}`,
+              `native dispatch: ${nativeDispatch.ready ? "verified (read-only list_projects)" : `unavailable (${nativeDispatch.reason})`}`,
+              `native pipe:    ${nativeTools.socketPath ?? "unavailable (requires Codex Desktop)"}`,
+            ].join("\n"),
+          },
+        ],
+      };
+    }),
+  );
     return mcp;
   };
   const readySocket = () => strictDesktop ? accountRelay.socketPath : relay.started ? relay.socketPath : "socket down";
@@ -833,8 +1006,11 @@ if (invokedDirectly) {
   const { lifecycle, reload, createServer, readySocket } = createNativeRelayCompanion();
   const mcp = createServer();
   if (!reload.staged) void lifecycle.activate().catch((error) => log(`native relay startup failed: ${error.message}`));
-  mcp.server.onclose = () => { void lifecycle.stop(); };
   await mcp.connect(new StdioServerTransport());
+  const shutdown = exitWhenClientCloses({ prepare: () => lifecycle.refuseNewDeliveries(), busy: lifecycle.deliveryReason, stop: lifecycle.stop, log });
+  mcp.server.onclose = () => { void shutdown.close("MCP transport closed"); };
+  let signals = 0;
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { if (++signals > 1) process.exit(1); void shutdown.close(signal); });
   reload.listen();
   log(`ready on ${PLATFORM_LABEL} (${readySocket()})`);
 }

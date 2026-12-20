@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, it } from 'node:test';
 import { discoverClaudeConfigDirs, discoverClaudeDataDirs } from '../src/claude-config-dirs.mjs';
-import { listClaudeSessions, assertClaudeSessionProcess, PeerEndpoint, peerKeyPath, readTranscript } from '../src/peer-protocol.mjs';
+import { listClaudeSessions, assertClaudeSessionProcess, readProcessStart, PeerEndpoint, peerKeyPath, readTranscript } from '../src/peer-protocol.mjs';
 
 let root, saved;
 const envKeys = ['HOME', 'CLAUDE_CONFIG_DIR', 'CCS_HOME', 'CCS_DIR'];
@@ -23,9 +23,9 @@ afterEach(() => {
 function registry(config, id = 'current-session', name = 'sample-peer', pid = process.pid) {
   const directory = path.join(config, 'sessions');
   fs.mkdirSync(directory, { recursive: true });
-  const socket = path.join(root, `${id}.sock`);
-  fs.writeFileSync(socket, '');
-  const procStart = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).toString().trim();
+  const socket = process.platform === 'win32' ? `\\\\.\\pipe\\LOCAL\\cc-msg-${randomUUID()}` : path.join(root, `${id}.sock`);
+  if (process.platform !== 'win32') fs.writeFileSync(socket, '');
+  const procStart = readProcessStart(pid);
   const file = path.join(directory, `${pid}.json`);
   const entry = { pid, sessionId: id, name, entrypoint: 'cli', procStart, cwd: root, messagingSocketPath: socket };
   fs.writeFileSync(file, JSON.stringify(entry));
@@ -39,7 +39,7 @@ it('finds CCS profiles when the default Claude registry is empty', () => {
   const diagnostic = {};
   const [session] = listClaudeSessions({ diagnostics: diagnostic });
   assert.equal(session.sessionId, 'current-session');
-  assert.equal(session.dir, fs.realpathSync(path.join(config, 'sessions')));
+  assert.equal(session.dir, fs.realpathSync.native(path.join(config, 'sessions')));
   assert.deepEqual(session.profileSources, ['CCS:work']);
   assert(diagnostic.directories.some(row => row.sources.includes('CCS:work')));
   assertClaudeSessionProcess(session);
@@ -67,7 +67,7 @@ it('deduplicates shared registry symlinks while retaining profile provenance', (
   for (const name of ['a', 'b']) {
     const instance = path.join(root, '.ccs/instances', name);
     fs.mkdirSync(instance, { recursive: true });
-    fs.symlinkSync(path.join(shared, 'sessions'), path.join(instance, 'sessions'));
+    fs.symlinkSync(path.join(shared, 'sessions'), path.join(instance, 'sessions'), process.platform === 'win32' ? 'junction' : 'dir');
   }
   const dirs = discoverClaudeDataDirs('sessions');
   assert.equal(dirs.directories.length, 1);
@@ -79,7 +79,7 @@ it('ignores .locks, non-directory metadata and broken profile links', () => {
   registry(path.join(instances, 'work'));
   registry(path.join(instances, '.locks'), 'should-not-be-seen');
   fs.writeFileSync(path.join(instances, 'notes'), 'not a profile');
-  fs.symlinkSync(path.join(root, 'missing'), path.join(instances, 'broken'));
+  fs.symlinkSync(path.join(root, 'missing'), path.join(instances, 'broken'), process.platform === 'win32' ? 'junction' : 'dir');
   assert.deepEqual(listClaudeSessions().map(row => row.sessionId), ['current-session']);
 });
 it('keeps other profiles available if one registry cannot be read', () => {
@@ -87,7 +87,7 @@ it('keeps other profiles available if one registry cannot be read', () => {
   registry(path.join(root, '.ccs/instances/b'), 'b');
   const original = fs.readdirSync;
   fs.readdirSync = function(directory, ...args) {
-    if (String(directory) === fs.realpathSync(a.directory)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    if (String(directory) === fs.realpathSync.native(a.directory)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
     return original.call(this, directory, ...args);
   };
   try {
@@ -116,7 +116,7 @@ it('reads transcript history from the selected CCS profile', () => {
 });
 it('loads the receiver auth key from its CCS registry before sending', async () => {
   const r = registry(path.join(root, '.ccs/instances/work'));
-  fs.unlinkSync(r.socket);
+  if (process.platform !== 'win32') fs.unlinkSync(r.socket);
   const token = 'a'.repeat(32);
   fs.writeFileSync(peerKeyPath(process.pid, r.socket, r.directory), JSON.stringify({ peerToken: token, procStart: r.entry.procStart }));
   let resolveFrame;

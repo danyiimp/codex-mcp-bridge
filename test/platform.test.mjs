@@ -8,15 +8,21 @@ import { fileURLToPath } from "node:url";
 import {
   IS_WINDOWS,
   PLATFORM_LABEL,
+  claudeConfigDir,
   claudeDesktopConfigPath,
+  codexDesktopListed,
   codexThreadUrl,
+  isCodexDesktopRunning,
+  openCodexDesktopProject,
+  startCodexDesktopIfClosed,
+  openThreadInCodexApp,
   isWritableDir,
   launchAgentPath,
   resolveCodexBin,
+  resolvePackagedCodexBin,
   resolveCodexDesktopNodeBin,
   resolveWorkspacePath,
   spawnEnv,
-  openClaudeCodeComposer,
 } from "../src/platform.mjs";
 
 const realEnv = {
@@ -31,33 +37,6 @@ const realEnv = {
   CODEX_BRIDGE_SOURCE_ROOT: process.env.CODEX_BRIDGE_SOURCE_ROOT,
 };
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-platform-"));
-
-describe("Claude Desktop composer links", () => {
-  it("opens Windows links through the registered URL handler without interpolating prompt text into shell code", async () => {
-    const url = 'claude://code/new?q=%24%28Write-Output%20bad%29%26%22%27&folder=C%3A%5C';
-    let call;
-    await openClaudeCodeComposer(url, { platform: "win32", env: { SystemRoot: "C:\\Windows" }, run: async (...args) => { call = args; } });
-    assert.equal(call[0], "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    assert.deepEqual(call[1].slice(0, 3), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
-    const script = Buffer.from(call[1][3], "base64").toString("utf16le");
-    assert.match(script, /Start-Process -FilePath \$creationUrl -ErrorAction Stop/);
-    assert.ok(script.includes(Buffer.from(url, "utf8").toString("base64")));
-    assert.ok(!script.includes(url));
-    assert.equal(call[2].windowsHide, true);
-  });
-
-  it("uses native URL openers on macOS/Linux and refuses foreign URLs before launching", async () => {
-    for (const [platform, command] of [["darwin", "/usr/bin/open"], ["linux", "/usr/bin/xdg-open"]]) {
-      let call;
-      await openClaudeCodeComposer("claude://code/new?q=hello&folder=%2Fwork", { platform, run: async (...args) => { call = args; } });
-      assert.equal(call[0], command);
-      assert.equal(call[1].length, 1);
-    }
-    for (const url of ["https://claude.ai/new", "claude://code/old", "claude://user@code/new", "claude://code/new?command=bad"]) {
-      await assert.rejects(openClaudeCodeComposer(url, { run: async () => assert.fail("must not launch") }), /Invalid Claude/);
-    }
-  });
-});
 
 before(() => {
   process.env.HOME = sandbox;
@@ -85,6 +64,123 @@ after(() => {
     else process.env[key] = value;
   }
   fs.rmSync(sandbox, { recursive: true, force: true });
+});
+
+describe("Codex Desktop links on Windows", () => {
+  const desktop = String.raw`C:\Program Files\WindowsApps\OpenAI.Codex_26.1016.6573.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe`;
+
+  it("opens a task through Start-Process so a successful launch is not reported as a failure", async () => {
+    const threadId = "01a15bb7-0f83-7e60-9e06-08b4be53c66a";
+    let call;
+    const url = await openThreadInCodexApp(threadId, { activate: true, platform: "win32", env: { SystemRoot: "D:\\caller" }, run: async (...args) => { call = args; } });
+    assert.equal(url, codexThreadUrl(threadId));
+    const root = IS_WINDOWS ? process.env.SystemRoot : "C:\\Windows";
+    assert.equal(call[0].toLowerCase(), path.win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe").toLowerCase());
+    assert.equal(call[1].at(-2), "-EncodedCommand");
+    const script = Buffer.from(call[1].at(-1), "base64").toString("utf16le");
+    assert.match(script, /\$ErrorActionPreference='Stop'; Start-Process -FilePath/);
+    assert.ok(script.includes(Buffer.from(url, "utf8").toString("base64")));
+    assert.ok(!script.includes(url));
+    assert.equal(call[2].windowsHide, true);
+  });
+
+  it("recognises only the packaged Codex Desktop executable", async () => {
+    const chatgpt = String.raw`C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.0.0.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe`;
+    assert.equal(codexDesktopListed(`${chatgpt}\r\n${desktop}\r\n`), true);
+    assert.equal(codexDesktopListed(chatgpt), false);
+    assert.equal(codexDesktopListed(String.raw`C:\Users\me\Downloads\ChatGPT.exe`), false);
+    assert.equal(codexDesktopListed(""), false);
+    assert.equal(await isCodexDesktopRunning({ platform: "win32", env: {}, run: async () => ({ stdout: `${desktop}\n` }) }), true);
+    assert.equal(await isCodexDesktopRunning({ platform: "win32", env: {}, run: async () => { throw new Error("powershell missing"); } }), false);
+    assert.equal(await isCodexDesktopRunning({ platform: "linux", run: async () => assert.fail("must not probe") }), false);
+    assert.equal(await isCodexDesktopRunning({ platform: "darwin", macos: () => true }), true);
+  });
+
+  it("starts only the single packaged app after rechecking the caller when the native endpoint is down", async () => {
+    const calls = [];
+    const options = { platform: "win32", async run(file, args) {
+      if (args.at(-1).includes("Get-Process")) return { stdout: "" };
+      assert.match(args.at(-1), /Get-AppxPackage -Name OpenAI\.Codex/);
+      return { stdout: desktop };
+    }, async beforeStart() { calls.push("checked"); }, async launch(file) { calls.push(file); } };
+    assert.equal(await startCodexDesktopIfClosed(options), true);
+    assert.deepEqual(calls, ["checked", desktop]);
+    assert.equal(await startCodexDesktopIfClosed({ ...options, run: async () => ({ stdout: desktop }) }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...options, run: async () => ({ stdout: "C:\\Other\\ChatGPT.exe" }) }), false);
+    await assert.rejects(startCodexDesktopIfClosed({ ...options, beforeStart: () => { throw new Error("revoked"); } }), /revoked/);
+    assert.deepEqual(calls, ["checked", desktop]);
+  });
+
+  it("starts the installed macOS app without a prompt or a project argument", async () => {
+    const calls = [];
+    const opts = { platform: "darwin", installed: () => true, running: () => false,
+      beforeStart: () => calls.push("checked"), run: (file, args) => calls.push([file, args]) };
+    assert.equal(await startCodexDesktopIfClosed(opts), true);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, running: () => true }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, installed: () => false }), false);
+    assert.equal(await startCodexDesktopIfClosed({ ...opts, platform: "linux" }), false);
+    assert.deepEqual(calls, ["checked", ["/usr/bin/open", ["-a", "/Applications/ChatGPT.app"]]]);
+  });
+
+  it("passes the selected project as one literal argument to a verified running Windows Desktop", async () => {
+    const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(sandbox, "A & B $(label) ' ")));
+    const calls = [];
+    let checked = false;
+    await openCodexDesktopProject(cwd, {
+      platform: "win32", timeoutMs: 4321,
+      beforeOpen() { assert.equal(calls.length, 1); checked = true; },
+      async run(...args) {
+        calls.push(args);
+        if (calls.length === 1) return { stdout: `C:\\Unrelated\\ChatGPT.exe\r\n${desktop}\r\n${desktop}\r\n` };
+        assert.equal(checked, true);
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.match(calls[0][0], /WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
+    assert.ok(!calls[0][1].join(" ").includes(cwd));
+    assert.equal(calls[1][0], desktop);
+    assert.deepEqual(calls[1][1], ["--open-project", cwd]);
+    assert.equal(calls[1][2].shell, false);
+    for (const [, , options] of calls) {
+      assert.ok(options.timeout > 0 && options.timeout <= 4321);
+      assert.equal(options.windowsHide, true);
+    }
+  });
+
+  it("never launches an unverified, ambiguous or stale Windows Desktop destination", async () => {
+    const cwd = fs.realpathSync.native(sandbox);
+    for (const stdout of ["", "C:\\Other\\ChatGPT.exe", `${desktop}\n${desktop.replace("x64", "arm64")}`]) {
+      let calls = 0;
+      await assert.rejects(openCodexDesktopProject(cwd, {
+        platform: "win32", run: async () => { calls++; return { stdout }; },
+      }), /single running packaged/);
+      assert.equal(calls, 1);
+    }
+    let called = 0;
+    const run = async () => { called++; return { stdout: desktop }; };
+    await assert.rejects(openCodexDesktopProject(cwd, {
+      platform: "win32", run, beforeOpen: () => { throw new Error("Sender changed"); },
+    }), /Sender changed/);
+    await assert.rejects(openCodexDesktopProject(cwd, { platform: "win32", run, timeoutMs: 0 }), /deadline/);
+    for (const target of ["", ".", path.parse(cwd).root, cwd + path.sep + "..", cwd + "\n", cwd + " "]) {
+      await assert.rejects(openCodexDesktopProject(target, { platform: "win32", run }), /exact local project/);
+    }
+    assert.equal(called, 1);
+  });
+
+  it("targets the running macOS Desktop application explicitly and refuses unsupported hosts", async () => {
+    const cwd = fs.realpathSync.native(sandbox);
+    const calls = [];
+    const run = async (...args) => { calls.push(args); };
+    await openCodexDesktopProject(cwd, { platform: "darwin", macos: () => true, run });
+    assert.equal(calls[0][0], "/usr/bin/open");
+    assert.deepEqual(calls[0][1], ["-a", "/Applications/ChatGPT.app", cwd]);
+    assert.equal(calls[0][2].shell, false);
+    for (const platform of ["darwin", "linux"]) {
+      await assert.rejects(openCodexDesktopProject(cwd, { platform, macos: () => false, run }), /running Codex Desktop/);
+    }
+    assert.equal(calls.length, 1);
+  });
 });
 
 describe("platform facts", () => {
@@ -156,6 +252,53 @@ describe("platform facts", () => {
     assert.notEqual(resolveCodexBin(missing), missing);
   });
 
+  it("validates configured executable paths while preserving external installations", () => {
+    const directory = path.join(sandbox, "external install", "custom cli.exe");
+    const executable = path.join(sandbox, "external install", "custom executable.exe");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(executable, "fixture", { mode: 0o755 });
+    const options = { env: {}, candidates: [], packaged: () => null };
+    assert.equal(resolveCodexBin(executable, options), executable);
+    assert.equal(resolveCodexBin(undefined, { ...options, env: { CODEX_BIN: executable } }), executable);
+    for (const candidate of [directory, `${executable}\0suffix`, Buffer.from(executable), 123, ""]) {
+      assert.equal(resolveCodexBin(candidate, options), "codex");
+    }
+  });
+
+  it("uses the supplied Windows environment without leaking host discovery paths", () => {
+    const directory = path.join(sandbox, "supplied-windows");
+    const native = path.join(directory, "codex.exe");
+    const override = path.join(directory, "explicit.exe");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(native, "fixture", { mode: 0o755 });
+    fs.writeFileSync(override, "fixture", { mode: 0o755 });
+    const options = { platform: "win32", env: { PATH: `${path.join(sandbox, "missing-path")};${directory}` }, packaged: () => null };
+    assert.equal(resolveCodexBin(undefined, options), native);
+    assert.equal(resolveCodexBin(undefined, { ...options, env: { ...options.env, CODEX_CLI_PATH: override } }), override);
+    const inspected = [];
+    assert.equal(resolveCodexBin(undefined, { platform: "win32", env: {}, runnable: candidate => { inspected.push(candidate); return false; }, packaged: () => null }), "codex");
+    assert.deepEqual(inspected, []);
+  });
+
+  it("skips incomplete Windows updates and rediscovers the replacement executable", () => {
+    const local = path.join(sandbox, "update-local");
+    const root = path.join(local, "OpenAI", "Codex", "bin");
+    const older = path.join(root, "version-1", "codex.exe");
+    const newer = path.join(root, "version-2", "codex.exe");
+    const malformed = path.join(root, "version-3", "codex.exe");
+    fs.mkdirSync(path.dirname(older), { recursive: true });
+    fs.mkdirSync(path.dirname(newer), { recursive: true });
+    fs.mkdirSync(malformed, { recursive: true });
+    fs.writeFileSync(older, "fixture", { mode: 0o755 });
+    fs.utimesSync(path.dirname(older), 1000, 1000);
+    fs.utimesSync(path.dirname(newer), 2000, 2000);
+    fs.utimesSync(path.dirname(malformed), 3000, 3000);
+    const options = { platform: "win32", env: { LOCALAPPDATA: local }, packaged: () => null };
+    assert.equal(resolveCodexBin(undefined, options), older);
+    fs.writeFileSync(newer, "replacement", { mode: 0o755 });
+    assert.equal(resolveCodexBin(undefined, options), newer);
+  });
+
   it(
     "finds the versioned Codex Desktop binary on Windows",
     { skip: IS_WINDOWS ? false : "Windows Codex Desktop path regression" },
@@ -181,6 +324,134 @@ describe("platform facts", () => {
       }
     },
   );
+});
+
+describe("Claude Code config directory", () => {
+  const options = { home: sandbox, platform: "win32" };
+  const defaultDir = path.join(sandbox, ".claude");
+  const relocatedDir = path.join(sandbox, "relocated profile");
+  const worker = { CODEX_BRIDGE_WORKER: "1" };
+
+  it("prefers an explicit process setting and keeps the default for an empty setting", () => {
+    const readWindowsUserSetting = () => assert.fail("must not read the Windows setting");
+    assert.equal(claudeConfigDir({ ...options, env: { ...worker, CLAUDE_CONFIG_DIR: relocatedDir }, readWindowsUserSetting }), relocatedDir);
+    assert.equal(claudeConfigDir({ ...options, env: { ...worker, CLAUDE_CONFIG_DIR: "" }, readWindowsUserSetting }), defaultDir);
+  });
+
+  it("consults the Windows user setting only for supervised Windows workers when the process setting is absent", () => {
+    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: (...args) => {
+      assert.deepEqual(args, []);
+      return relocatedDir;
+    } }), relocatedDir);
+    assert.equal(claudeConfigDir({ ...options, env: worker, readWindowsUserSetting: () => "" }), defaultDir);
+    const readWindowsUserSetting = () => assert.fail("must not read the Windows setting");
+    assert.equal(claudeConfigDir({ ...options, env: {}, readWindowsUserSetting }), defaultDir);
+    assert.equal(claudeConfigDir({ ...options, platform: "linux", env: worker, readWindowsUserSetting }), defaultDir);
+  });
+});
+
+describe("packaged Codex binary discovery", () => {
+  it("resolves each official platform package from the optional Codex dependency", () => {
+    for (const [platform, arch, target] of [
+      ["win32", "x64", "x86_64-pc-windows-msvc"],
+      ["win32", "arm64", "aarch64-pc-windows-msvc"],
+      ["darwin", "x64", "x86_64-apple-darwin"],
+      ["darwin", "arm64", "aarch64-apple-darwin"],
+      ["linux", "x64", "x86_64-unknown-linux-musl"],
+      ["linux", "arm64", "aarch64-unknown-linux-musl"],
+      ["android", "arm64", "aarch64-unknown-linux-musl"],
+    ]) {
+      const packagePlatform = platform === "android" ? "linux" : platform;
+      const codexManifest = path.join(sandbox, "bridge", "node_modules", "@openai", "codex", "package.json");
+      const nativeRoot = path.join(path.dirname(codexManifest), "node_modules", "@openai", `codex-${packagePlatform}-${arch}`);
+      const binary = path.join(nativeRoot, "vendor", target, "bin", platform === "win32" ? "codex.exe" : "codex");
+      const resolved = resolvePackagedCodexBin({
+        platform,
+        arch,
+        resolvePackage(specifier, from) {
+          if (specifier === "@openai/codex/package.json") return codexManifest;
+          if (from === codexManifest && specifier === `@openai/codex-${packagePlatform}-${arch}/package.json`) return path.join(nativeRoot, "package.json");
+          throw new Error("Package is not hoisted");
+        },
+        exists: (candidate) => candidate === binary,
+      });
+      assert.equal(resolved, binary, `${platform}/${arch}`);
+    }
+  });
+
+  it("finds a hoisted platform package even when the wrapper package is absent", () => {
+    const nativeRoot = path.join(sandbox, "node_modules", "@openai", "codex-win32-x64");
+    const binary = path.join(nativeRoot, "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
+    assert.equal(resolvePackagedCodexBin({
+      platform: "win32",
+      arch: "x64",
+      resolvePackage(specifier, from) {
+        assert.ok(from.startsWith("file:"));
+        if (specifier === "@openai/codex-win32-x64/package.json") return path.join(nativeRoot, "package.json");
+        throw new Error("Missing wrapper");
+      },
+      exists: (candidate) => candidate === binary,
+    }), binary);
+  });
+
+  it("supports the official legacy vendor directory when the platform package is absent", () => {
+    const codexRoot = path.join(sandbox, "node_modules", "@openai", "codex");
+    const binary = path.join(codexRoot, "vendor", "aarch64-apple-darwin", "bin", "codex");
+    assert.equal(resolvePackagedCodexBin({
+      platform: "darwin",
+      arch: "arm64",
+      resolvePackage(specifier) {
+        if (specifier === "@openai/codex/package.json") return path.join(codexRoot, "package.json");
+        throw new Error("Missing optional package");
+      },
+      exists: (candidate) => candidate === binary,
+    }), binary);
+  });
+
+  it("returns no binary for unsupported systems, missing packages, or absent executables", () => {
+    for (const [platform, arch] of [["freebsd", "x64"], ["win32", "ia32"], ["linux", "riscv64"]]) {
+      assert.equal(resolvePackagedCodexBin({ platform, arch, resolvePackage: () => assert.fail("must not resolve unsupported packages") }), null);
+    }
+    assert.equal(resolvePackagedCodexBin({ platform: "win32", arch: "x64", resolvePackage: () => { throw new Error("Missing"); } }), null);
+    assert.equal(resolvePackagedCodexBin({
+      platform: "win32",
+      arch: "x64",
+      resolvePackage: () => path.join(sandbox, "missing-package", "package.json"),
+      exists: () => false,
+    }), null);
+  });
+
+  it("preserves explicit and installed native binaries ahead of the optional dependency", () => {
+    const options = {
+      platform: "win32",
+      env: { CODEX_BIN: "configured.exe" },
+      candidates: ["desktop.exe", "standalone.exe"],
+      runnable: () => true,
+      packaged: () => assert.fail("must preserve the installed native binary"),
+    };
+    assert.equal(resolveCodexBin("explicit.exe", options), "explicit.exe");
+    assert.equal(resolveCodexBin(undefined, options), "configured.exe");
+    assert.equal(resolveCodexBin(undefined, { ...options, env: {} }), "desktop.exe");
+  });
+
+  it("uses native packaged Codex before Windows command shims", () => {
+    const options = {
+      platform: "win32",
+      arch: "arm64",
+      env: {},
+      candidates: ["global.cmd", "path.BAT"],
+      runnable: () => true,
+      packaged: ({ platform, arch }) => {
+        assert.equal(platform, "win32");
+        assert.equal(arch, "arm64");
+        return "packaged.exe";
+      },
+    };
+    assert.equal(resolveCodexBin("explicit.cmd", options), "packaged.exe");
+    assert.equal(resolveCodexBin(undefined, { ...options, candidates: ["global.cmd", "path-native.exe"] }), "path-native.exe");
+    assert.equal(resolveCodexBin(undefined, { ...options, packaged: () => null }), "global.cmd");
+    assert.equal(resolveCodexBin(undefined, { ...options, packaged: () => null, runnable: () => false }), "codex");
+  });
 });
 
 describe("workspace resolution", () => {
@@ -307,6 +578,8 @@ describe("workspace resolution", () => {
         path.join(first, "in-both"),
         "the configured order decides, not the filesystem",
       );
+      assert.throws(() => resolveWorkspacePath("/Volumes/Shared/in-both", { requireUnique: true }), /Multiple usable workspace/);
+      assert.equal(resolveWorkspacePath("/Volumes/Shared/only-here", { requireUnique: true }).path, path.join(second, "only-here"));
     } finally {
       delete process.env.CODEX_BRIDGE_WORKSPACE_ROOTS;
     }
@@ -520,3 +793,17 @@ describe("resolveCodexDesktopNodeBin", () => {
     assert.equal(runtime.source, "process.execPath");
   });
 });
+
+it("percent-encodes the thread id before opening a codex:// link", async () => {
+  const calls = [];
+  const url = await openThreadInCodexApp("a b&c\"d", { platform: "win32", env: { SystemRoot: "C:\\Windows" }, run: async (...args) => { calls.push(args); } });
+  assert.equal(url, "codex://threads/a%20b%26c%22d");
+  assert.equal(calls.length, 1);
+  await assert.rejects(openThreadInCodexApp("", { platform: "win32", run: async () => {} }), /thread id is required/);
+});
+
+ it("refuses silent Windows navigation without launching a URI or changing focus", async () => {
+   await assert.rejects(openThreadInCodexApp("task", {
+     activate: false, platform: "win32", run: async () => assert.fail("must not launch Windows navigation"),
+   }), { code: "BACKGROUND_NAVIGATION_UNAVAILABLE" });
+ });
