@@ -45,7 +45,7 @@ function fixture(t, env = {}) {
   Object.assign(process.env, { CODEX_BIN: bin, CODEX_HOME: directory, FAKE_APP_SERVER_LOG: log, ...env });
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value;
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   const messages = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
   return { directory, messages };
