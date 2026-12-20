@@ -55,23 +55,6 @@ if (args[0] === "root") {
   }
   process.exitCode = exitCode;
 }
-console.log(process.env.BRIDGE_FOOTER_NATIVE_STDOUT || "npm native stdout");
-console.error("npm native stderr");
-const exitCode = Number(process.env.BRIDGE_FOOTER_EXIT || 0);
-let dryRun = process.env.BRIDGE_FOOTER_DRY_RUN === "true";
-for (const argument of args) {
-  if (["--dry-run", "--dry-run=true"].includes(argument)) dryRun = true;
-  if (["--no-dry-run", "--dry-run=false"].includes(argument)) dryRun = false;
-}
-if (exitCode === 0 && !dryRun && ["install", "i"].includes(args[0])) {
-  const metadata = path.join(root, "@danyiimp", "codex-mcp-bridge", "package.json");
-  const after = process.env.BRIDGE_FOOTER_AFTER || "1.13.2";
-  fs.mkdirSync(path.dirname(metadata), { recursive: true });
-  if (after === "missing") fs.rmSync(metadata, { force: true });
-  else if (after === "invalid") fs.writeFileSync(metadata, "{");
-  else fs.writeFileSync(metadata, JSON.stringify({ name: "@danyiimp/codex-mcp-bridge", version: after }));
-}
-process.exit(exitCode);
 `;
 
 function runFooter({ args = ["install", "-g", target], before, env = {}, application = false, prefix = false, chain = "" } = {}) {
