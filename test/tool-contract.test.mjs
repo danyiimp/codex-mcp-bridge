@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { buildFrame, parseFrame, peerKeyPath } from "../src/peer-protocol.mjs";
+import { readProcessStart, buildFrame, parseFrame, peerKeyPath } from "../src/peer-protocol.mjs";
 import { editProjectGrant, updateProjectPolicy } from "../src/project-policy.mjs";
 import { AGENT_PROMPT_GUIDANCE, PROMPT_SECTIONS } from "../src/prompt-guidance.mjs";
 
@@ -121,7 +121,7 @@ describe("Claude message receipts", () => {
         const registryFile = path.join(registryDir, `${process.pid}.json`);
         const identity = process.platform === "win32"
           ? { procStartFt: execFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_IDENTITY_TIMEOUT_MS }).toString().trim() }
-          : { procStart: execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: PROCESS_IDENTITY_TIMEOUT_MS }).toString().trim() };
+          : { procStart: readProcessStart(process.pid) };
         if (process.platform === "win32" && scenario !== "desktop-legacy-identity") {
           identity.procStart = identity.procStartFt;
           delete identity.procStartFt;
@@ -375,7 +375,7 @@ describe("Claude Desktop account switching", () => {
     ].map(JSON.stringify).join("\n") + "\n");
     const processIdentity = process.platform === "win32"
       ? { procStartFt: execFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-Command", `(Get-Process -Id ${process.pid}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_IDENTITY_TIMEOUT_MS }).toString().trim() }
-      : { procStart: execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(process.pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: PROCESS_IDENTITY_TIMEOUT_MS }).toString().trim() };
+      : { procStart: readProcessStart(process.pid) };
     const destinations = [
       { accountId: "44444444-4444-4444-8444-444444444444", taskId: "local_11111111-1111-4111-8111-111111111111", sessionId: "account-a-cli", title: "Account A task" },
       { accountId: "77777777-7777-4777-8777-777777777777", taskId: "local_88888888-8888-4888-8888-888888888888", sessionId: "account-b-cli", title: "Account B task" },
