@@ -31,7 +31,7 @@ import { readCodexAccountContext } from "./codex-account-context.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "2.8.4-csb.1";
 const FORWARD_MIN_INTERVAL_MS = 5000;
 const FORWARD_MAX_PER_SESSION = 50;
 const EXISTING_SESSION_ROUTING = "For an already-open Claude Code conversation, call list_claude_sessions with the intended expectedCwd, verify the returned title, cwd, sessionId and native taskId, then call send_to_claude_session with that exact session identity and expectedTaskId. Use read_claude_transcript when conversation context needs verification; no visual UI verification is required for a verified live session. ";

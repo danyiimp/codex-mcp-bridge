@@ -83,6 +83,11 @@ function permissions(global, project) {
   if (settings.permissionGrantsV2Migrated !== true || (wrapper.v2Migrated !== undefined && wrapper.v2Migrated !== true)) fail("Native permission migration state is unsupported");
   const globalGrants = grants(settings.globalPermissionGrants);
   const projectGrants = grants(wrapper.permissionGrants);
+  const policyKeys = ["permissionPreset", "autoExecutionPolicy", "artifactReviewMode", "browserJsExecutionPolicy", "enableTerminalSandbox", "sandboxMode", "nonWorkspaceFileAccessPolicy", "fileAccessPolicy"];
+  if (wrapper.v2Migrated === true && settings.sandboxEnabledAtV2Migration === true && object(project.settings)
+    && policyKeys.every(key => !Object.hasOwn(settings, key) && !Object.hasOwn(local, key))) {
+    return { mode: "prompting", fingerprint: hash({ migratedDefaults: true, sandboxEnabledAtV2Migration: true, globalGrants, projectGrants }) };
+  }
   const preset = Object.hasOwn(local, "permissionPreset") ? local.permissionPreset : settings.permissionPreset;
   const execution = local.autoExecutionPolicy ?? settings.autoExecutionPolicy;
   const sandbox = local.sandboxMode ?? settings.enableTerminalSandbox;
@@ -102,17 +107,35 @@ function permissions(global, project) {
   return { mode, fingerprint: hash({ preset, execution, sandbox, fileAccess, artifact, browser, globalGrants, projectGrants, globalMigration: settings.permissionGrantsV2Migrated, projectMigration: wrapper.v2Migrated }) };
 }
 
+export async function registeredAntigravityFolders(project, { canonical, platform = process.platform, stat = fs.stat }) {
+  const reason = "Native Antigravity project folders are missing, invalid or ambiguous";
+  const resources = project.projectResources?.resources;
+  if (!Array.isArray(resources) || resources.length === 0) fail(reason);
+  const folders = new Set();
+  for (const resource of resources) {
+    if (!object(resource) || Object.hasOwn(resource, "folderUri") === Object.hasOwn(resource, "gitFolder")) fail(reason);
+    const uri = Object.hasOwn(resource, "folderUri") ? resource.folderUri : resource.gitFolder?.folderUri;
+    if (typeof uri !== "string") fail(reason);
+    const url = new URL(uri);
+    if (url.protocol !== "file:" || url.search || url.hash) fail(reason);
+    const folder = await canonical(fileURLToPath(url, { windows: platform === "win32" }));
+    if (folders.has(folder) || !(await stat(folder)).isDirectory()) fail(reason);
+    folders.add(folder);
+  }
+  return folders;
+}
+
 export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
   let reason = "Native Antigravity caller metadata is missing or invalid";
   try {
     if (!object(meta)) fail(reason);
     const conversationId = meta[PREFIX + "conversation_id"];
     const workspaces = meta[PREFIX + "workspace_paths"];
-    if (typeof conversationId !== "string" || !UUID.test(conversationId) || (workspaces !== undefined && (!Array.isArray(workspaces) || workspaces.length !== 1))) fail(reason);
+    if (typeof conversationId !== "string" || !UUID.test(conversationId) || (workspaces !== undefined && (!Array.isArray(workspaces) || workspaces.length === 0))) fail(reason);
     const parent = meta[PREFIX + "parent_conversation_id"];
     const root = meta[PREFIX + "root_conversation_id"];
     if ((parent !== undefined && parent !== null && parent !== "") || (root !== undefined && root !== null && root !== "" && root !== conversationId)) fail("Nested Antigravity callers are not supported");
-    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath } = dependencies;
+    const { home = os.homedir(), platform = process.platform, parentPid = process.ppid, readAncestry = readProcessAncestry, readExecutables: executables = readExecutables, readJson: json = readAntigravityConfigurationJson, realpath = fs.realpath, stat = fs.stat } = dependencies;
     const paths = platform === "win32" ? path.win32 : path.posix;
     const canonical = async (value) => {
       if (typeof value !== "string" || value.includes("\0") || !paths.isAbsolute(value)) fail("Native workspace path is invalid");
@@ -141,26 +164,40 @@ export async function resolveAntigravitySenderContext(meta, dependencies = {}) {
     const native = await readNative(conversationId);
     if (native?.conversationId !== conversationId || native.surface !== "desktop" || !UUID.test(native.projectId)) fail(reason);
     const cwd = await canonical(native.cwd);
-    if (workspaces !== undefined && await canonical(workspaces[0]) !== cwd) fail(reason);
     const projectId = native.projectId;
     reason = "Native Antigravity project permissions could not be verified";
     const globalPath = paths.join(home, ".gemini", "config", "config.json");
     const projectPath = paths.join(home, ".gemini", "config", "projects", projectId + ".json");
     const global = await json(globalPath);
     const project = await json(projectPath);
-    const resources = project?.projectResources?.resources;
-    if (project?.id !== projectId || !Array.isArray(resources) || resources.length !== 1) fail(reason);
-    reason = "Native Antigravity project folder could not be matched to the conversation workspace";
-    const [resource] = resources;
-    if (!object(resource) || Object.hasOwn(resource, "folderUri") === Object.hasOwn(resource, "gitFolder")) fail(reason);
-    const uri = Object.hasOwn(resource, "folderUri") ? resource.folderUri : resource.gitFolder?.folderUri;
-    if (typeof uri !== "string" || await canonical(fileURLToPath(uri, { windows: platform === "win32" })) !== cwd) fail(reason);
+    if (project?.id !== projectId) fail(reason);
+    reason = "Native Antigravity project folders are missing, invalid or ambiguous";
+    const folders = await registeredAntigravityFolders(project, { canonical, platform, stat });
+    if (!folders.has(cwd)) fail("Native Antigravity conversation workspace is not a project folder");
+    const nativePaths = new Set();
+    if (native.workspacePaths !== undefined) {
+      reason = "Native Antigravity workspace list does not match the conversation and project";
+      if (!Array.isArray(native.workspacePaths) || native.workspacePaths.length < 2 || native.workspacePaths.length > folders.size) fail(reason);
+      for (const workspace of native.workspacePaths) {
+        const folder = await canonical(workspace);
+        if (!folders.has(folder) || nativePaths.has(folder) || (!nativePaths.size && folder !== cwd)) fail(reason);
+        nativePaths.add(folder);
+      }
+    }
+    reason = "Reported Antigravity workspace could not be matched to a project folder";
+    for (const workspace of workspaces ?? []) {
+      if (!folders.has(await canonical(workspace))) fail(reason);
+    }
     reason = "Native Antigravity project permissions could not be verified";
     const policy = permissions(global, project);
     const after = await readAncestry({ parentPid, platform });
     if (!validAncestry(after, parentPid) || hash(before.slice(0, appIndex + 1)) !== hash(after.slice(0, appIndex + 1))) fail("Native Antigravity host changed during verification");
     if (hash(global) !== hash(await json(globalPath)) || hash(project) !== hash(await json(projectPath))) fail("Native Antigravity permissions changed during verification");
-    return { status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: "desktop", mode: policy.mode, permissionFingerprint: policy.fingerprint };
+    return {
+      status: "verified", provider: "antigravity", id: conversationId, conversationId, cwd, projectId, surface: "desktop",
+      mode: policy.mode, permissionFingerprint: policy.fingerprint,
+      ...(nativePaths.size ? { workspaceFingerprint: hash([...nativePaths]) } : {}),
+    };
   } catch (error) {
     return { status: "unverified", provider: "antigravity", reason: error instanceof ContextError ? error.message : reason };
   }

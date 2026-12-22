@@ -44,7 +44,7 @@ import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } fro
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "2.8.4-csb.1";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function hasInlineImage(item) {

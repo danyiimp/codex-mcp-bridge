@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { constants } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { readAntigravityConfigurationJson, resolveAntigravitySenderContext } from "../src/antigravity-sender-context.mjs";
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -14,7 +15,7 @@ function fixture() {
   const global = { userSettings: { autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", enableTerminalSandbox: false, nonWorkspaceFileAccessPolicy: "AGENT_SETTING_POLICY_ALLOW", artifactReviewMode: "ARTIFACT_REVIEW_MODE_TURBO", browserJsExecutionPolicy: "BROWSER_JS_EXECUTION_POLICY_TURBO", permissionGrantsV2Migrated: true, globalPermissionGrants: { allow: ["mcp(*)"] } } };
   const project = { id: projectId, projectResources: { resources: [{ gitFolder: { folderUri: "file:///C:/Work/Project" } }] }, settings: {}, permissionGrants: { v2Migrated: true } };
   const native = { conversationId: id, cwd: "C:\\Work\\Project", projectId, surface: "desktop" };
-  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
+  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, stat: async () => ({ isDirectory: () => true }), readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
   return { meta, ancestry, images, global, project, native, deps, resolve: () => resolveAntigravitySenderContext(meta, deps) };
 }
 
@@ -97,13 +98,15 @@ test("verifies exact native caller and complete legacy unrestricted policy witho
   assert.equal(result.accountId, undefined);
 });
 
-test("rejects absent, ambiguous, forged-shaped, and nested caller metadata before native reads", async () => {
-  const cases = [null, {}, { [prefix + "conversation_id"]: "invalid" }, { [prefix + "workspace_paths"]: [] }, { [prefix + "workspace_paths"]: ["C:\\Work\\Project", "C:\\Other"] }, { [prefix + "workspace_paths"]: "C:\\Work\\Project" }, { [prefix + "parent_conversation_id"]: projectId }, { [prefix + "root_conversation_id"]: projectId }];
+test("rejects absent, malformed and nested caller metadata before native reads", async () => {
+  const cases = [null, {}, { [prefix + "conversation_id"]: "invalid" }, { [prefix + "workspace_paths"]: [] }, { [prefix + "workspace_paths"]: null }, { [prefix + "workspace_paths"]: "C:\\Work\\Project" }, { [prefix + "parent_conversation_id"]: projectId }, { [prefix + "root_conversation_id"]: projectId }];
   for (const patch of cases) {
     const f = fixture();
-    f.deps.readNative = async () => assert.fail("Invalid metadata reached native API");
+    let reads = 0;
+    f.deps.readNative = async () => { reads++; return f.native; };
     const result = await resolveAntigravitySenderContext(patch === null ? null : Object.keys(patch).length ? { ...f.meta, ...patch } : {}, f.deps);
     assert.equal(result.status, "unverified");
+    assert.equal(reads, 0);
   }
 });
 
@@ -122,8 +125,86 @@ test("derives absent workspace metadata from exact native Desktop conversation a
   assert.equal((await f.resolve()).status, "unverified");
 });
 
-test("rejects inconsistent or null workspace metadata instead of silently using native fallback", async () => {
-  for (const workspaces of [null, ["C:\\Other"], ["relative"]]) {
+test("macOS multi-root projects keep the native cwd and policy with absent, reordered or partial workspace paths", async () => {
+  const f = darwinFixture();
+  const parent = "/Users/<user>/Work";
+  f.project.settings.sandboxMode = true;
+  const expected = await f.resolve();
+  assert.equal(expected.mode, "prompting");
+  f.project.projectResources.resources.unshift({ folderUri: "file:///Users/<user>/Work" });
+  assert.deepEqual(await f.resolve(), expected);
+  for (const paths of [[parent, f.native.cwd], [f.native.cwd, parent], [parent], [f.native.cwd]]) {
+    f.meta[prefix + "workspace_paths"] = paths;
+    assert.deepEqual(await f.resolve(), expected);
+  }
+  f.native.cwd = parent;
+  assert.deepEqual(await f.resolve(), { ...expected, cwd: parent });
+});
+
+test("native multi-root conversations keep their primary folder and verify every native path without MCP paths", async () => {
+  const f = darwinFixture();
+  const primary = f.native.cwd;
+  const child = primary + "/test";
+  f.project.projectResources.resources.unshift({ gitFolder: { folderUri: "file:///Users/<user>/Work/Example%20Project/test" } });
+  f.native.workspacePaths = [primary, child];
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.cwd, primary);
+  f.meta[prefix + "workspace_paths"] = [child];
+  assert.deepEqual(await f.resolve(), sender);
+  for (const paths of [[child, primary], [primary, "/unregistered"], [primary, primary], [], null, "bad"]) {
+    f.native.workspacePaths = paths;
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
+test("Windows multi-root projects match canonical folders across aliases and casing", async () => {
+  const f = fixture();
+  const expected = await f.resolve();
+  assert.equal(expected.mode, "bypass");
+  f.project.projectResources.resources.push({ folderUri: "file:///C:/Other%20Folder" });
+  f.deps.realpath = async (value) => value === "C:\\Alias" ? "C:\\Other Folder" : value;
+  f.meta[prefix + "workspace_paths"] = ["C:\\Alias", "C:\\WORK\\project"];
+  assert.deepEqual(await f.resolve(), expected);
+});
+
+test("rejects unlisted native and reported workspaces even below a registered parent", async () => {
+  const f = fixture();
+  f.project.projectResources.resources.push({ folderUri: "file:///C:/Work" });
+  for (const path of ["C:\\Other", "C:\\Work\\Other", "C:\\Work\\Project\\src", "relative", null]) {
+    f.meta[prefix + "workspace_paths"] = [f.native.cwd, path];
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+  f.meta[prefix + "workspace_paths"] = ["C:\\Work", "C:\\Work\\Project"];
+  f.native.cwd = "C:\\Work\\Other";
+  assert.equal((await f.resolve()).status, "unverified");
+});
+
+test("validates every project folder even after a match and rejects duplicate canonical roots", async () => {
+  const folderUri = "file:///C:/Other";
+  for (const resource of [null, {}, { folderUri, gitFolder: { folderUri } }, { gitFolder: {} },
+    { folderUri: "https://example.invalid/other" }, { folderUri: folderUri + "?query" },
+    { folderUri: folderUri + "#fragment" }, { folderUri: "file:///C:/WORK/project" }]) {
+    const f = fixture();
+    f.project.projectResources.resources.push(resource);
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
+test("rejects an existing file registered as a secondary project folder", async () => {
+  const f = process.platform === "win32" ? fixture() : darwinFixture();
+  delete f.deps.stat;
+  const directory = new URL(".", import.meta.url);
+  f.native.cwd = fileURLToPath(directory);
+  f.meta[prefix + "workspace_paths"] = [f.native.cwd];
+  f.project.projectResources.resources = [{ folderUri: directory.href }];
+  assert.equal((await f.resolve()).status, "verified");
+  f.project.projectResources.resources.push({ gitFolder: { folderUri: import.meta.url } });
+  assert.equal((await f.resolve()).status, "unverified");
+});
+
+test("rejects inconsistent workspace metadata instead of silently using native fallback", async () => {
+  for (const workspaces of [["C:\\Other"], ["relative"], ["C:\\Work\\Project", "C:\\Other"]]) {
     const f = fixture();
     f.meta[prefix + "workspace_paths"] = workspaces;
     assert.equal((await f.resolve()).status, "unverified");
@@ -151,6 +232,7 @@ test("requires exact native conversation, Desktop surface, cwd and project resou
     (f) => { f.native.cwd = "C:\\Other"; },
     (f) => { f.native.projectId = "../../secrets"; },
     (f) => { f.project.id = id; },
+    (f) => { f.project.projectResources.resources = []; },
     (f) => { f.project.projectResources.resources[0].gitFolder.folderUri = "file:///C:/Other"; },
     (f) => { f.project.projectResources.resources.push(f.project.projectResources.resources[0]); },
   ]) {
@@ -222,6 +304,35 @@ test("verifies migrated presets without an explicit artifact review mode", async
   delete f.project.settings.artifactReviewMode;
   f.project.permissionGrants.permissionGrants = { deny: ["shell(*)"] };
   assert.equal((await f.resolve()).mode, "prompting");
+});
+
+test("Antigravity 2.42 migrated defaults require review and reject partial or malformed policies", async () => {
+  const f = darwinFixture();
+  const defaults = { permissionGrantsV2Migrated: true, sandboxEnabledAtV2Migration: true, globalPermissionGrants: { allow: ["mcp(*)"] } };
+  f.global.userSettings = structuredClone(defaults);
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.mode, "prompting");
+  f.global.userSettings.globalPermissionGrants.ask = ["shell(*)"];
+  const updated = await f.resolve();
+  assert.equal(updated.mode, "prompting");
+  assert.notEqual(updated.permissionFingerprint, sender.permissionFingerprint);
+  for (const change of [
+    () => { delete f.global.userSettings.sandboxEnabledAtV2Migration; },
+    () => { f.global.userSettings.sandboxEnabledAtV2Migration = "true"; },
+    () => { f.global.userSettings.permissionGrantsV2Migrated = false; },
+    () => { f.global.userSettings.permissionPreset = "AGENT_PERMISSION_PRESET_TURBO"; },
+    () => { f.global.userSettings.globalPermissionGrants = { allow: "mcp(*)" }; },
+    () => { f.global.userSettings.enableTerminalSandbox = false; },
+    () => { f.project.settings.autoExecutionPolicy = null; },
+    () => { f.project.settings.fileAccessPolicy = "AGENT_SETTING_POLICY_ALLOW"; },
+    () => { delete f.project.permissionGrants.v2Migrated; },
+  ]) {
+    f.global.userSettings = structuredClone(defaults);
+    f.project.settings = {};
+    change();
+    assert.equal((await f.resolve()).status, "unverified");
+  }
 });
 
 test("requires a known migrated preset for omitted artifact review and rejects malformed explicit modes", async () => {

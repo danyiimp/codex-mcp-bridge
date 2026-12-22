@@ -2,6 +2,44 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.8.4-csb.1] - 2026-12-22
+
+### Changed
+
+- Integrates upstream 2.8.2 through 2.8.4 while preserving the shared relay, package identity and explicit installation.
+
+## [2.8.4] - 2026-12-21
+
+### Fixed
+
+- Messages between existing Desktop sessions on different computers no longer require 2 GiB of free RAM. A single destination skips memory measurement. Automatic routing can still use available RAM to rank multiple computers, and missing readings no longer block delivery.
+- Update both computers to remove the session limit in both directions. Existing receipts remain readable. The router ignores `sessionMinFreeGiB`. Memory limits for queued background jobs are unchanged.
+
+## [2.8.3] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop conversations created with multiple folders now support incoming and outgoing native handoffs (#238). The first conversation folder determines the working directory. The bridge checks every folder against the saved project and compares the ordered list with live metadata before sending.
+- Antigravity Desktop 2.42 can omit all explicit policy fields for a migrated default profile. The bridge recognizes the observed migration markers and reports prompting mode. Partial policies still fail verification.
+- Delivery receipts for multi-folder conversations bind replies to the original workspace list. A change to the working directory or secondary folders prevents reply confirmation.
+- A receipt lookup now explains that a missing receipt and a receipt owned by another conversation are both unavailable to the caller. The tool description makes the send and read order explicit.
+
+### Upgrade
+
+Run `npx -y --ignore-scripts -p @minhspark/codex-mcp-bridge@latest codex-bridge-update`, then restart Antigravity Desktop to load the updated sidecar. Check `agent_bridge_status` in the existing conversation and use its primary directory for handoffs. Native approvals still apply.
+
+## [2.8.2] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop now verifies senders in projects with multiple folders, including a parent directory and its Git repositories (#238). The bridge checks every project folder and every reported workspace path against canonical paths. The conversation's own working directory still determines where it can send.
+
+### Verification and limits
+
+Windows and macOS tests cover mixed folder types, reordered and partial workspace lists, missing optional metadata and rejection of unregistered paths. A read-only MCP check used a real two-folder Windows project with simulated host and conversation identity. The native conversation must still identify one working directory.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Reload the `agent-bridge` server or restart Antigravity Desktop, then run `agent_bridge_status` in the project and check that the sender is verified.
+
 ## [2.8.1-csb.1] - 2026-12-20
 
 ### Added

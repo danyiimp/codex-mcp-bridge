@@ -133,6 +133,8 @@ On Windows, add `.cmd` to terminal commands. Provider quotas and tool permission
 
 ### Manage work across computers
 
+Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to message an existing idle Desktop session on another computer, even when available RAM is low or unknown. The dashboard's memory setting applies only to queued worker jobs.
+
 Run `worker-relay dashboard` inside the local project to open the operator dashboard. Add an existing macOS/Linux remote Codex profile with `worker-relay dashboard --host mac`. Run the same command again to reopen the dashboard. From a source checkout use `node scripts/worker-relay.mjs dashboard`. The dashboard listens on loopback, and the coordinator keeps scheduling when its browser windows close.
 
 Create a job with one or more sequential steps. Auto prefers this computer when a worker is ready and the OS reports at least 2 GiB of memory available to the worker. Other eligible computers are ranked by available RAM. Adjust the memory floor beside the machine list while the dashboard is running. Set the startup floor with `--min-free-gib`. Pin a job to a machine, change its destination while queued, or cancel the remaining queued steps. An active step finishes on the machine that accepted it. Later steps receive earlier results and can move when the two working trees are clean at the same Git revision. Share any required artifacts separately. Interrupted deliveries keep their original receipt ID for recovery.
@@ -296,6 +298,10 @@ This combined entrypoint has been verified on macOS with Claude Code's native `-
 - **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send a brief to a session in the mapped project. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
 Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
+
+Antigravity Desktop can send and receive in a conversation with multiple folders. The first folder in the conversation is its working directory. The bridge checks that the local inventory and live Antigravity metadata agree on the project and the ordered folders. Every folder must be registered in the project. Additional folders do not expand the set of eligible destinations.
+
+For automatic delivery to an existing idle Desktop conversation, use `list_antigravity_conversations` and `send_to_antigravity_conversation` with the exact conversation ID and primary directory. The native sidecar sends the message directly. Keep the request ID and check `read_antigravity_delivery` for the reply. Inside Antigravity, use `agent_bridge_status` to verify the sender before a return handoff. Native tool approvals still apply.
 
 Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 
