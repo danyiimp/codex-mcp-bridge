@@ -133,7 +133,7 @@ On Windows, add `.cmd` to terminal commands. Provider quotas and tool permission
 
 ### Manage work across computers
 
-Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to message an existing idle Desktop session on another computer, even when available RAM is low or unknown. The dashboard's memory setting applies only to queued worker jobs.
+Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to start new work in a Codex Desktop task on another computer, or to continue an existing idle session by its `sessionId`. The dashboard's memory setting applies only to queued worker jobs.
 
 Run `worker-relay dashboard` inside the local project to open the operator dashboard. Add an existing macOS/Linux remote Codex profile with `worker-relay dashboard --host mac`. Run the same command again to reopen the dashboard. From a source checkout use `node scripts/worker-relay.mjs dashboard`. The dashboard listens on loopback, and the coordinator keeps scheduling when its browser windows close.
 
@@ -295,7 +295,7 @@ This combined entrypoint has been verified on macOS with Claude Code's native `-
 - **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
 - **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
 - **Background work:** “Send this task to a Claude worker in this project.”
-- **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send a brief to a session in the mapped project. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
+- **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send new work to a new Codex task in the mapped project, or pass `sessionId` to continue related work. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
 Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
 
@@ -337,6 +337,8 @@ npm install -g github:danyiimp/codex-mcp-bridge#v1.18.0-csb.1
 ```
 
 Supervisor-based installs reload compatible updates when idle. Older installs or changed MCP settings need a one-time reconnect; see [upgrade instructions](https://github.com/danyiimp/codex-mcp-bridge/blob/main/REFERENCE.md#upgrading-an-install-you-already-have).
+
+On Windows use `codex-sites-connector.cmd` and a Windows project path. Open the printed pairing URL, enter the confirmation code from the connector if the page asks for it, and select **Connect this computer**. Never open a pairing link that someone else sent you. Keep Codex Desktop and the connector running.
 
 The hosted service stores account/connector identifiers, prompts, and returned results; its operator, Bui Dang Minh, can access these records. Disconnecting revokes access but does not erase history or stop dispatched tasks. Request deletion through [support](https://github.com/buidangminh23/codex-mcp-bridge/issues) without posting private content publicly. Availability follows [OpenAI's Sites access rules](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites).
 

@@ -10,6 +10,7 @@ import { backupRegularConfigFile } from "../src/project-policy.mjs";
 import { homeDir, resolveCodexBin, spawnEnv } from "../src/platform.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 const NAME = "antigravity-bridge";
 const SIDECAR = "codex-bridge";
@@ -205,7 +206,7 @@ function assertCurrent(edit) {
   if (current.text !== edit.text || current.dev !== edit.dev || current.ino !== edit.ino) throw new Error(`Configuration changed while preparing installation: ${edit.file}`);
 }
 
-export function applyJsonEdits(edits) {
+export function applyJsonEdits(edits, register = () => {}) {
   for (const edit of edits) assertCurrent(edit);
   const completed = [];
   const suffix = randomUUID();
@@ -221,12 +222,13 @@ export function applyJsonEdits(edits) {
         try {
           fs.writeFileSync(temporary, edit.next, { mode: edit.mode ?? 0o600, flag: "wx" });
           assertCurrent(edit);
-          fs.renameSync(temporary, edit.file);
+          replaceFileSync(temporary, edit.file);
         } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
       }
       completed.push(edit);
       if (snapshot(edit.file, edit.jsonLabel).text !== edit.next) throw new Error(`Configuration readback did not match the saved update: ${edit.file}`);
     }
+    register();
   } catch (error) {
     for (const edit of completed.reverse()) {
       if (snapshot(edit.file, edit.jsonLabel).text !== edit.next) continue;
@@ -272,11 +274,11 @@ export function runAntigravityInstaller(args = process.argv.slice(2), { prepareR
   }
   for (const cache of plan.runtimeCaches) prepareRuntime(root, { cache });
   for (const edit of plan.edits) assertCurrent(edit);
-  if (plan.codex) {
+  applyJsonEdits(plan.edits, () => {
+    if (!plan.codex) return;
     if (options.remove) { if (plan.codex.remove) run(["mcp", "remove", NAME]); }
     else applyStdioMcpRegistration({ name: NAME, registration: plan.codex, existing: codexExisting, run, configPath: path.join(process.env.CODEX_HOME ?? path.join(home, ".codex"), "config.toml") });
-  }
-  applyJsonEdits(plan.edits);
+  });
   if (plan.backgroundPreference?.status === "planned") plan.backgroundPreference.status = "configured";
   if (options.setup) {
     console.log(JSON.stringify({ action: options.remove ? "remove" : "install", targets: plan.targets, configured: true, liveVerified: false,

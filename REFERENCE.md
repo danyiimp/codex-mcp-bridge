@@ -4,7 +4,20 @@
 
 ### Cross-machine AI sessions
 
-From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session. The optional `host`, `agent` and `sessionId` fields constrain the recipient. For example, a Claude session on a PC can set `host` to `mac` and `agent` to `codex` to reach an eligible chat on the Mac. Omit those selectors to let the router choose among eligible sessions of the configured project.
+From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session.
+
+| Work | Call | Destination |
+| --- | --- | --- |
+| New, independent | Omit `sessionId` | A new Codex Desktop task at the mapped directory |
+| Related to an existing session | Pass its `sessionId` | That exact session |
+| Related, but the Codex session is too long | Pass its `sessionId` | A new Codex task; the receipt has `previousSessionId` |
+| Related, but the Claude session is too long | Pass its `sessionId` | Nothing is sent; the reason is reported |
+
+Set `host` when the project is mapped to several computers. A busy or missing session is reported and never replaced silently. A session is too long at 70% of its context window, measured on the receiving computer from the latest recorded token usage. Claude transcripts omit the window size, so the limit there is 700,000 tokens. An unknown length continues in the same session and appears as `sessionLength: "unknown"`.
+
+The bridge does not create Claude sessions on another computer because that requires typing into the Claude window. An SSH session in Claude Desktop can start one at a chosen directory.
+
+Creating a task requires a sender with verified full access, a signed-in desktop session and Codex Desktop running on the receiving computer. On Windows the receiver runs creation once through a temporary scheduled task in that desktop session.
 
 Use the same request ID with `read_fleet_session_delivery` in the sending conversation to retrieve its result. The receipt identifies the chosen machine and session. Registered Git worktrees can use the project's host mapping. The bridge verifies their shared Git directory and reads the native chat in its actual working directory. A pending or uncertain delivery retains its original destination. Continue reading the receipt after a timeout. Sending a second request ID starts independent work.
 
@@ -24,9 +37,7 @@ Install the bridge on both computers. Configure a project grant for each checkou
 }
 ```
 
-The router selects an eligible idle session in the same repository. It prefers exact checkout mappings. When choosing among multiple computers, available RAM is an optional ranking signal. A computer with low, zero or unknown available RAM remains eligible. A single destination needs no memory measurement.
-
-Update both computers to 2.8.4 or later to remove the memory requirement in both directions. The router ignores the former `sessionMinFreeGiB` setting. Older senders can still apply their own limit. The dashboard's memory setting applies only to queued worker jobs.
+Update both computers to 2.9.0 or later to create tasks. Available RAM does not affect session messages. Senders older than 2.8.4 can still apply their own limit. The dashboard's memory setting applies only to queued worker jobs.
 
 A Codex destination requires a verified full-access sender. A Claude destination checks its own inbound settings. Antigravity Desktop requires its native sidecar. The result of a completed read is returned through the sending conversation's MCP call.
 
@@ -63,7 +74,7 @@ Call `remote_codex` with `{"host":"mac","action":"list"}` to discover matching r
 
 `src/vscode-bridge.mjs` connects existing Claude Code and Codex extension conversations inside VS Code. It is a separate MCP registration and does not replace the Desktop bridge. Start it with `node src/vscode-bridge.mjs claude` in Claude's MCP registry and `node src/vscode-bridge.mjs codex` in Codex's registry. Set `VSCODE_BRIDGE_ALLOWED_ROOTS` to explicit project directories, separated by semicolons. Reload the VS Code window after registering both servers.
 
-Both extension conversations must use the same project directory. Call `vscode_bridge_status` from the sending extension to discover the counterpart. Claude uses `send_to_codex_vscode` and `read_codex_vscode_reply`; Codex uses `send_to_claude_vscode` and `read_claude_vscode_delivery`. Codex delivery uses the existing owner's IPC endpoint and preserves that conversation's selected permissions. Claude delivery uses its authenticated peer inbox and respects its inbound policy. Desktop callers are rejected by this registration.
+Both extension conversations must use the same project directory. Call `vscode_bridge_status` from the sending extension to discover the counterpart. Claude uses `send_to_codex_vscode` and `read_codex_vscode_reply` (when a send returned no turn ID, omit `turnId` to read the first turn that finished after it); Codex uses `send_to_claude_vscode` and `read_claude_vscode_delivery`. Codex delivery uses the existing owner's IPC endpoint and preserves that conversation's selected permissions. Claude delivery uses its authenticated peer inbox and respects its inbound policy. Desktop callers are rejected by this registration.
 
 This preview uses internal extension IPC and is currently Windows-only. A submission receipt is not a completed response. Inspect the exact turn or message receipt after a timeout; do not resend or restart the bridge to evade an unresolved delivery. Receipts are held in the current MCP process. Avoid nested calls back into a sender that is synchronously waiting for the recipient. Restricted Codex permission profiles are not yet supported by sender verification and fail closed. Live two-way validation is required after extension updates.
 
@@ -195,7 +206,7 @@ help. This is a size failure, not an instruction to reconnect or repeat a send.
 
 Desktop calls reread both applications' stored account identity on every invocation and immediately before dispatch. Switching A → B → A does not require a manual peer binding. For Codex → Claude, use `send_to_claude_session` with `target: "auto"` and the exact `expectedCwd`. It selects the current account's only live Code task there, or can [start a session](docs/daily-handoffs.md#codex-to-claude) if none is running. Supply `expectedTaskId` when several tasks match or when continuing specific work. A pinned task remains the sole destination through process restarts.
 
-Claude → Codex verifies the calling Code task through the MCP process's parent ancestry and current-account task metadata. Desktop creation, sending, renaming and navigation require the caller and destination to share a project, independently of allowed-root or thread overrides. Identical canonical directories and registered checkouts of the same Git repository can match. A sender working outside Git can use a child directory inside its own project, provided neither directory is a home or drive root and the child does not enter a separate repository. The bridge rechecks directory and repository identities and the native destination before writing. A separate clone, nested independent repository or unrelated directory fails verification.
+Claude → Codex verifies the calling Code task through the MCP process's parent ancestry and current-account task metadata. A Claude session that Claude Desktop opened over SSH has no task record on the computer where it runs. There the bridge instead requires the live CLI and its parent SSH server to run as the current user from Claude's own `~/.claude/remote` installation. The Claude account of that session may differ from the account signed in to Claude Desktop on the host. Project scope and permission checks are unchanged. macOS and Linux hosts are supported. Desktop creation, sending, renaming and navigation require the caller and destination to share a project, independently of allowed-root or thread overrides. Identical canonical directories and registered checkouts of the same Git repository can match. A sender working outside Git can use a child directory inside its own project, provided neither directory is a home or drive root and the child does not enter a separate repository. The bridge rechecks directory and repository identities and the native destination before writing. A separate clone, nested independent repository or unrelated directory fails verification.
 
 On Windows the ancestry comes from a native process snapshot taken by a short-lived Windows PowerShell helper: the helper has up to 25 seconds to start, and the snapshot itself must finish within 5 seconds. Either expiry refuses the call, reported as `INSPECTOR_START_TIMEOUT` or `INSPECTION_TIMEOUT`. An old-account process that remains alive cannot dispatch under the new login. Replies and creation receipts retain both original account fingerprints. A login change during a pending operation hides the old reply and blocks forwarding to the new account; it never repeats an uncertain send or creates a replacement task. Legacy creation receipts without account identity require inspection of their existing task before reuse.
 
@@ -239,7 +250,7 @@ Hardened mode supports ordinary replies correlated to a bridge request and prese
 
 | Requirement | Why |
 |---|---|
-| Node.js 22 or newer | the bridge uses the built-in `WebSocket` and `node --test` |
+| Node.js 22.13 or newer | the bridge uses the built-in `WebSocket` and `node --test` |
 | [Codex CLI](https://developers.openai.com/codex) (`codex`), logged in | the bridge drives its app-server |
 | An MCP client that launches stdio servers | Claude Desktop, Claude Code, or Codex itself |
 
@@ -518,16 +529,18 @@ claude mcp remove codex-bridge --scope user
 node scripts/install-codex-mcp.mjs --remove
 node scripts/install-native-relay.mjs --remove
 node scripts/install-launch-agent.mjs --uninstall
+node scripts/install-antigravity-bridge.mjs --remove
+node scripts/install-background-relay.mjs --remove
 ```
 
-Then delete the `codex-bridge` entry from `claude_desktop_config.json` (a dated `.bak-*` copy from before the install sits next to it) and remove the clone.
+`install-background-relay.mjs --remove` also removes the `worker-relay` entry and its four permissions from Antigravity. Then delete the `codex-bridge` and `codex-bridge-desktop` entries from `claude_desktop_config.json` (a dated `.bak-*` copy from before the install sits next to it) and remove the clone.
 
 **Resolving the `codex` binary:** Claude Desktop (and launchd) start MCP servers with a trimmed PATH, so `codex` is usually not on it. The bridge probes `CODEX_BIN` first, then the usual install locations for the platform, then PATH:
 
 | OS | Probe order |
 |---|---|
 | macOS / Linux | `/Applications/ChatGPT.app/Contents/Resources/codex` (macOS, when the desktop app is installed) → `~/.local/bin/codex` → `~/.npm-global/bin/codex` → `/opt/homebrew/bin/codex` → `/usr/local/bin/codex` → `~/.volta/bin` → `~/.bun/bin` → `~/.cargo/bin` → `~/.codex/packages/standalone/current/codex` |
-| Windows | `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` → `%APPDATA%\npm\codex.cmd` → `%ProgramFiles%\nodejs\codex.cmd` |
+| Windows | `CODEX_CLI_PATH` → `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` → `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe` → `codex.exe` on PATH → the executable inside an installed `@openai/codex` package → `%APPDATA%\npm\codex.cmd` → `%ProgramFiles%\nodejs\codex.cmd` |
 
 On macOS and Linux the `codex` launcher is a Node script with a `#!/usr/bin/env node` shebang, so the bridge also rebuilds `PATH` for the child process (current node directory + `/opt/homebrew/bin` + `/usr/local/bin` + system dirs). Without that step, spawning the app-server dies at the shebang.
 
@@ -811,20 +824,19 @@ The bridge reads these from the environment its MCP client hands it — there is
 | `CODEX_BRIDGE_APPROVAL` | `deny` | How to answer approval requests from Codex. `approve` is ignored unless `CODEX_BRIDGE_AUTO_APPROVE_ACK=1` is also set. |
 | `CODEX_BRIDGE_AUTO_APPROVE_ACK` | empty | Explicit acknowledgement required to enable automatic command/file approval; set to `1` only after reviewing the risk. |
 | `CODEX_BRIDGE_APPROVAL_POLICY` | `on-request` | Policy applied to threads created by the bridge. It is no longer caller-controlled. |
-| `CODEX_BRIDGE_SANDBOX` | `workspace-write` | Sandbox applied to threads created by the bridge: `read-only` or `workspace-write`; unrestricted `danger-full-access` is rejected. |
+| `CODEX_BRIDGE_SANDBOX` | `workspace-write` | Sandbox applied to threads created by the bridge: `read-only`, `workspace-write` or `danger-full-access`. |
 | `CODEX_BRIDGE_REMAP` | `1` | `0` disables cwd remapping between a shared drive and a local checkout. |
 | `CODEX_BRIDGE_PATH_MAP` | empty | Optional JSON object mapping absolute source paths to absolute target paths; use it when the same project has a known different path on another machine. |
 | `CODEX_BRIDGE_WORKSPACE_ROOTS` | `$HOME` and the bridge's parent directory | Where to look for a project by name, most preferred first, separated by `:` (`;` on Windows). Setting it replaces the derived roots rather than adding to them. |
 | `CODEX_BRIDGE_MODEL` | from `~/.codex/config.toml` | Default model for threads and turns the bridge creates, e.g. `gpt-5.6-luna`. |
 | `CODEX_BRIDGE_EFFORT` | from `~/.codex/config.toml` | Default reasoning effort: `minimal` · `low` · `medium` · `high` · `xhigh` · `ultra`. |
-| `CODEX_BRIDGE_OPEN_IN_APP` | `1` on Windows, `0` elsewhere | Open delegated or sent threads through the `codex://threads/<id>` desktop link. |
+| `CODEX_BRIDGE_OPEN_IN_APP` | `0` | Open delegated or sent threads through the `codex://threads/<id>` desktop link. |
 | `CODEX_BRIDGE_RELEASE_AFTER_TURN` | `1` on Windows, `0` elsewhere | Unsubscribe the completed thread without stopping other work; defer Desktop opening until unload is confirmed. |
 | `CODEX_BRIDGE_NATIVE_RELAY` | `auto` | Delivery backend for relayed Claude messages. `auto` uses the Codex Desktop native relay on Windows/macOS when its companion endpoint exists; `0` never does; `1` attempts it on any platform. |
 | `CODEX_RELAY_ID` | from `~/.codex/native-relay.json` | Executor thread for `codex_app.send_message_to_thread`. Not the destination — see [Codex Desktop native relay](#codex-desktop-native-relay). |
 | `CODEX_HOME` | `~/.codex` | Where `native-relay.json` lives; POSIX relay sockets also live here, while Windows uses a named pipe. |
 | `CODEX_NATIVE_RELAY_SOCKET` | Windows named pipe or `$CODEX_HOME/native-relay.sock` on macOS | Override the companion endpoint on both halves of the relay. |
-| `CODEX_BRIDGE_RELAY_WAKE` | on (macOS, Windows) | Set to `0` to stop the bridge from opening a Codex Desktop task in the background when the native relay is missing. This also turns off the relay keeper. |
-| `CODEX_BRIDGE_RELAY_KEEPER` | on (macOS), off (Windows) | The background check that starts the native relay every 30 seconds while Codex Desktop is open and the relay is missing. Set to `0` to turn it off on macOS. On Windows, opening a task always brings Codex Desktop to the front and switches it to that task, so the check runs only when set to `1`. Requests still wake the relay on demand on both platforms. |
+| `CODEX_BRIDGE_RELAY_WAKE` | on (macOS, Windows) | Set to `0` to stop the bridge from opening a Codex Desktop task in the background when the native relay is missing. |
 | `CODEX_NATIVE_RELAY_METHOD` | `tools/call` | The undocumented Codex Desktop JSON-RPC method the companion dispatches through; override only for a verified protocol change. |
 | `CODEX_NATIVE_RELAY_NAME` | `codex-native-relay` | The MCP server name `scripts/install-native-relay.mjs` registers with Codex. |
 | `CODEX_NATIVE_RELAY_NODE` | the runtime Codex Desktop ships on macOS, otherwise `process.execPath` | Node runtime `scripts/install-native-relay.mjs` registers the companion under. Codex Desktop rejects a peer whose code-signing identity is not its own, so the companion has to run under a runtime the app trusts. |

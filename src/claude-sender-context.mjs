@@ -3,6 +3,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { linuxProcessIdentity, listClaudeSessions } from "./peer-protocol.mjs";
 import { readClaudeDesktopContext } from "./claude-desktop-context.mjs";
+import { readClaudeSshContext } from "./claude-ssh-context.mjs";
+import { nativeCall } from "./native-helper.mjs";
 
 const execute = promisify(execFile);
 const MAX_ANCESTORS = 8;
@@ -244,6 +246,10 @@ export async function readProcessAncestry({ parentPid = process.ppid, platform =
 
 async function inspectProcessAncestry({ parentPid, platform, limit, run }) {
   if (platform === "win32") {
+    if (run === runProcessInspector) {
+      const native = await nativeCall(["process-ancestry", String(parentPid), String(limit)], { timeout: INSPECTION_TIMEOUT_MS, maxBuffer: INSPECTION_OUTPUT_LIMIT });
+      if (native !== undefined) return parseWindowsAncestry(JSON.stringify(native), parentPid, limit);
+    }
     const shell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = `$ErrorActionPreference='Stop'; $PSModuleAutoLoadingPreference='None'; Import-Module -Name ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')) -ErrorAction Stop; Add-Type -TypeDefinition @'\n${WINDOWS_ANCESTRY_SOURCE}\n'@\n[Console]::Error.WriteLine('${INSPECTOR_READY_MARKER}')\n[Console]::Out.Write([ClaudeProcessAncestry]::ReadJson(${parentPid},${limit}))`;
     const { stdout } = await run(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
@@ -303,7 +309,7 @@ function safeSenderDiagnostic(diagnostic) {
   return null;
 }
 
-export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, includePermissions = false } = {}) {
+export async function readClaudeSenderContext({ account, parentPid = process.ppid, readAncestry = readProcessAncestry, listSessions = listClaudeSessions, readContext = readClaudeDesktopContext, readSshContext = readClaudeSshContext, includePermissions = false } = {}) {
   if (account?.status !== "verified" || !account.fingerprint) return senderResult("unavailable", "The calling Claude account is not verified.");
   let stage = "session_registry";
   try {
@@ -328,14 +334,18 @@ export async function readClaudeSenderContext({ account, parentPid = process.ppi
     const process = ancestry.find((entry) => entry.pid === session.pid);
     if (session.processStart && session.processStart !== process.processStart) return senderResult("unavailable", "The calling Claude session's registered process identity changed.");
     stage = "task_metadata";
-    const context = readContext(session, { account });
+    const local = readContext(session, { account });
+    const remote = local.status === "missing" && !local.diagnostic ? await readSshContext(session) : null;
+    const context = remote?.status === "matched" ? remote : local;
     if (context.status !== "matched") {
       const code = context.diagnostic?.stage === "task_metadata" && METADATA_FAILURE_CODES.has(context.diagnostic.code)
         ? context.diagnostic.code
         : ["missing", "mismatch", "ambiguous"].includes(context.status) ? context.status.toUpperCase() : "UNAVAILABLE";
       return senderResult("unavailable", `The calling Claude Code session is not confirmed in the currently signed-in account. (${stage}:${code})`, { diagnostic: { stage, code } });
     }
-    return senderResult("verified", "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
+    return senderResult("verified", remote?.status === "matched"
+      ? "The calling MCP process belongs to a live Claude Code session that Claude Desktop opened over SSH on this computer."
+      : "The calling MCP process belongs to a live Claude Desktop Code session in the selected account.", {
       pid: session.pid, sessionId: session.sessionId, taskId: context.taskId, cwd: context.cwd,
       processStart: process.processStart, accountFingerprint: account.fingerprint,
       ...(includePermissions ? { mode: context.permissionClass, permissionMode: context.permissionMode } : {}),

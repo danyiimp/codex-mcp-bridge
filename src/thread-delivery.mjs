@@ -12,6 +12,9 @@ import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 
+const UNCONFIRMED_CODES = new Set(["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED", "NATIVE_DELIVERY_UNCONFIRMED"]);
+const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_STOPPING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE"]);
+
 /**
  * Which backend puts a message into a Codex thread.
  *
@@ -39,6 +42,7 @@ export const WORKSPACE_UNASSIGNED = "DESKTOP_WORKSPACE_UNASSIGNED";
 export const UNASSIGNED_WORKSPACE_GRACE_MS = 120000;
 const RELEASE_STATUSES = new Set(["completed", "interrupted", "failed"]);
 const UNMATCHED_REPLY_GRACE_MS = 3000;
+const STALE_PROJECT_LOCK_MS = 300000;
 const METADATA_READ_OPTIONS = { includeOutputs: false, maxOutputCharsPerItem: 1 };
 
 function unavailableWaitRenderer(error) {
@@ -141,6 +145,8 @@ function relayUnreachable(error) {
 }
 
 export class DesktopTaskDelivery {
+  #unsent = new WeakSet();
+
   constructor({ relay = new NativeDesktopRelay({ socketPath: desktopTaskSocketPath(), accountSocketPath: accountRelaySocketPath() }), security, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now, receipts = new DesktopTaskReceipts(), beforeRequest, accountContext, senderContext, captureResponse = captureCodexRolloutWatermark, readResponse = readCodexNativeTurnResponse, inspectResponse = inspectCodexNativeTurn, resolveResponse = readResponse === readCodexNativeTurnResponse ? resolveCodexNativeDispatchResponse : null, wakeRelay = null, openProject = null, unassignedTasks = false } = {}) {
     this.relay = relay;
     this.unassignedTasks = unassignedTasks;
@@ -183,7 +189,16 @@ export class DesktopTaskDelivery {
     return inspected.projectScope;
   }
 
-  async request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope, beforeWrite, ackTimeoutMs } = {}) {
+  async request(operation, args, options = {}) {
+    let relayed = false;
+    try { return await this.#request(operation, args, options, (value) => { relayed = value; }); }
+    catch (error) {
+      if (!relayed) this.#unsent.add(error);
+      throw error;
+    }
+  }
+
+  async #request(operation, args, { deadline, includeRelayContext = false, scopeBinding, creationReceiptId, projectScope: expectedScope, beforeWrite, ackTimeoutMs }, onRelay) {
     try {
       await this.beforeRequest?.({ operation, args });
       if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
@@ -193,6 +208,7 @@ export class DesktopTaskDelivery {
       const send = () => {
         const remaining = deadline === undefined ? undefined : deadline - this.now();
         if (remaining !== undefined && remaining <= 0) throw Object.assign(new Error("The bridge's response deadline has elapsed; this operation was not sent"), { code: "DESKTOP_RESPONSE_DEADLINE" });
+        onRelay(true);
         return this.relay.requestDesktop(operation, args, {
           ...(remaining === undefined ? {} : { timeoutMs: remaining }),
           ...(ackTimeoutMs === undefined ? {} : { ackTimeoutMs }),
@@ -203,6 +219,7 @@ export class DesktopTaskDelivery {
             beforeWrite();
           } } : {}),
           ...(this.beforeRequest || projectScope || scopeBinding ? { beforeSend: async () => {
+            onRelay(false);
             await this.beforeRequest?.({ operation, args, phase: "write" });
             if (projectScope) {
               recheckProjectScope(projectScope);
@@ -210,6 +227,7 @@ export class DesktopTaskDelivery {
             }
             await this.beforeRequest?.({ operation, args, phase: "dispatch" });
             if (scopeBinding) this.security.hardenedRoots.recheck(scopeBinding);
+            onRelay(true);
           } } : {}),
           ...(accountContext ? { accountContext } : {}),
           ...(creationReceiptId ? { creationReceiptId } : {}),
@@ -314,7 +332,7 @@ export class DesktopTaskDelivery {
       }
       return null;
     }
-    if (receipt.state === "unknown" && includeReplyReceipt && receipt.deliveryId) return {
+    if ((receipt.state === "unknown" || receipt.state === "pending" && receipt.promptHash === promptHash) && includeReplyReceipt && receipt.deliveryId) return {
       threadId: null, cwd, deliveryId: receipt.deliveryId, deliveryStatus: "unconfirmed", reused: true, name: receipt.name,
       projectId: receipt.projectId, projectName: receipt.projectName, promptChanged: receipt.promptHash !== promptHash,
     };
@@ -405,8 +423,7 @@ export class DesktopTaskDelivery {
     };
     const key = createHash("sha256").update("open-project\0").update(process.platform === "win32" ? cwd.toLowerCase() : cwd).digest("hex");
     let acquired = false;
-    try {
-      return await this.receipts.withLock(key, async () => {
+    const register = () => this.receipts.withLock(key, async () => {
         acquired = true;
         const existing = await current();
         if (existing) return existing;
@@ -423,8 +440,11 @@ export class DesktopTaskDelivery {
         });
         return waitForProject();
       });
+    try {
+      return await register();
     } catch (error) {
       if (acquired || error.cause?.code !== "EEXIST") throw error;
+      if (await this.receipts.releaseStaleLock?.(key, STALE_PROJECT_LOCK_MS)) return register();
       return waitForProject();
     }
   }
@@ -495,15 +515,15 @@ export class DesktopTaskDelivery {
         return created;
       } catch (err) {
         const cause = err.cause ?? err;
-        if (!writeStarted && !creationConfirmed && !threadId && identity.requestId && accountContext &&
-            cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false) {
+        const refused = cause instanceof NativeRelayError && cause.sent === false && cause.reachedCompanion === false;
+        if (!creationConfirmed && !threadId && identity.requestId && accountContext && (refused && (!writeStarted || BEFORE_DISPATCH_CODES.has(cause.code)) || !writeStarted && this.#unsent.has(err))) {
           const unsent = { ...receipt, state: "not_sent" };
           delete unsent.deliveryId;
           await this.receipts.write(identity.key, unsent);
           throw new Error(`${cause.message}. No creation was dispatched. Continue with the same requestId and prompt.`, { cause });
         }
         if (!creationConfirmed) await this.receipts.write(identity.key, { ...receipt, state: "unknown", ...(typeof threadId === "string" && threadId ? { threadId } : {}) }).catch(() => {});
-        if (receipt.deliveryId && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {
+        if (receipt.deliveryId && cause.reachedCompanion === true && UNCONFIRMED_CODES.has(cause.code)) {
           return { threadId: null, cwd, name, projectId: project.projectId, projectName: project.label, deliveryStatus: "unconfirmed", deliveryId: receipt.deliveryId };
         }
         throw new Error(`${err.message}. ${threadId ? `threadId: ${threadId}. ` : ""}Do not resend the prompt. The creation receipt blocks duplicate tasks even after a bridge restart.`, { cause: err });
@@ -653,7 +673,7 @@ export class DesktopTaskDelivery {
     });
     } catch (error) {
       const cause = error.cause ?? error;
-      if (onPrepared && cause.reachedCompanion === true && ["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED"].includes(cause.code)) {
+      if (onPrepared && cause.reachedCompanion === true && UNCONFIRMED_CODES.has(cause.code)) {
         return { ...delivered, deliveryNote: error.message };
       }
       throw error;
@@ -940,7 +960,7 @@ export function createThreadDelivery({
       if (releaseAfterTurn && RELEASE_STATUSES.has(turn.status) && typeof codex.releaseThread === "function") {
         try {
           const released = await codex.releaseThread(threadId);
-          if (!released?.released) log("thread release pending: " + (released.reason ?? released.status ?? "awaiting unload"));
+          if (!released?.released) log("thread release pending: " + (released?.reason ?? released?.status ?? "awaiting unload"));
         } catch (err) {
           log("thread release failed: " + err.message);
         }

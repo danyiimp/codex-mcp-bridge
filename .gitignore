@@ -10,3 +10,5 @@ node_modules/
 receipt*.json
 /sessions/
 /extensions/*.mcpb
+/native/target/
+/src/native/

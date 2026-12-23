@@ -10,6 +10,7 @@ import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { discoverClaudeDataDirs } from "./claude-config-dirs.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 const SOCKET_DIR = "/tmp/cc-socks";
 
@@ -69,7 +70,7 @@ export function parseFrame(line) {
   const frame = JSON.parse(line);
   if (frame?.type !== "user" || typeof frame.message?.content !== "string") return null;
   const raw = frame?.message?.content ?? "";
-  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/);
+  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*)<\/cross-session-message>/);
   return {
     msgId: frame.msg_id ?? null,
     from: frame.from ?? null,
@@ -107,8 +108,10 @@ function readPeerToken(socket) {
     if (IS_WINDOWS) throw new Error("No unique live session owns the destination inbox; message was not sent");
     return null;
   }
+  const keyPath = peerKeyPath(candidates[0].pid, socket, candidates[0].dir);
+  if (!IS_WINDOWS && !fs.existsSync(keyPath)) return null;
   try {
-    const key = JSON.parse(fs.readFileSync(peerKeyPath(candidates[0].pid, socket, candidates[0].dir), "utf8"));
+    const key = JSON.parse(fs.readFileSync(keyPath, "utf8"));
     if (typeof key.peerToken !== "string" || !/^[0-9a-f]{32}$/i.test(key.peerToken)) throw new Error("Invalid peer key");
     const identity = readPeerProcessIdentity(key);
     const hasIdentity = Object.hasOwn(key, "procStart") || (IS_WINDOWS && Object.hasOwn(key, "procStartFt"));
@@ -120,8 +123,7 @@ function readPeerToken(socket) {
     }
     return key.peerToken;
   } catch {
-    if (IS_WINDOWS) throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
-    return null;
+    throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
   }
 }
 
@@ -165,6 +167,8 @@ export function linuxProcessIdentity(pid) {
 export function readProcessStart(pid) {
   try {
     if (IS_WINDOWS) {
+      const native = nativeCallSync(["process-start", String(Number(pid))], { timeout: PROCESS_START_TIMEOUT_MS });
+      if (typeof native === "string") return native;
       const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${Number(pid)}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_START_TIMEOUT_MS, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
     }
@@ -237,6 +241,7 @@ export function listClaudeSessions({ includeDead = false, includeBridges = false
       name: entry.name ?? null,
       sessionId: entry.sessionId ?? null,
       bridgeSessionId: entry.bridgeSessionId ?? null,
+      ...(typeof entry.hostSessionId === "string" ? { hostSessionId: entry.hostSessionId } : {}),
       cwd: entry.cwd ?? null,
       kind: entry.kind ?? null,
       entrypoint: entry.entrypoint ?? null,
@@ -269,6 +274,7 @@ export function findClaudeSession(target, { desktopOnly = false, expectedCwd } =
     if (expectedCwd !== undefined) assertClaudeSessionCwd(session, expectedCwd);
     return session;
   }
+  if (!needle) return null;
   return (
     sessions.find((s) => String(s.pid) === needle) ??
     sessions.find((s) => s.sessionId === needle) ??
@@ -331,6 +337,30 @@ function findTranscriptFile(sessionId, cwd) {
   return guess;
 }
 
+function containedTranscript(file) {
+  try {
+    const root = fs.realpathSync.native(projectsDir());
+    const resolved = fs.realpathSync.native(file);
+    const relative = path.relative(root, resolved);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    return resolved;
+  } catch { return null; }
+}
+
+export function readTranscriptPermissionMode(sessionId, cwd) {
+  const candidate = findTranscriptFile(sessionId, cwd);
+  const file = candidate && containedTranscript(candidate);
+  if (!file) return null;
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!lines[index].includes('"permissionMode"')) continue;
+    let entry;
+    try { entry = JSON.parse(lines[index]); } catch { continue; }
+    if (entry?.sessionId === sessionId && !entry.isSidechain && typeof entry.permissionMode === "string") return entry.permissionMode;
+  }
+  return null;
+}
+
 export function readTranscript(sessionId, cwd, limit = 10) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file || !fs.existsSync(file)) return { file, messages: [] };
@@ -354,7 +384,7 @@ export function readTranscript(sessionId, cwd, limit = 10) {
           .join("\n")
       : String(content ?? "");
     if (!text.trim()) continue;
-    messages.push({ role, text: text.trim() });
+    messages.push({ role, text: text.trim(), ...(role === "assistant" && entry.isApiErrorMessage === true ? { apiError: true } : {}) });
   }
   return { file, messages: messages.slice(-limit) };
 }
@@ -386,9 +416,11 @@ function isOtherPeerInput(entry, msgId) {
     && origin.msg_id.trim().length > 0 && origin.msg_id !== msgId;
 }
 
+const OBSERVATION_END_CODES = new Set(["CLAUDE_REPLY_INTERRUPTED", "CLAUDE_RECIPIENT_API_ERROR"]);
+
 function isInterruptedDelivery(receipt) {
   return receipt?.status === "interrupted" && receipt.source === "transcript"
-    && receipt.reasonCode === "CLAUDE_REPLY_INTERRUPTED"
+    && OBSERVATION_END_CODES.has(receipt.reasonCode)
     && typeof receipt.inReplyTo === "string" && receipt.inReplyTo.length > 0
     && Number.isFinite(receipt.observedAt)
     && Array.isArray(receipt.interruptedBy) && receipt.interruptedBy.length > 0
@@ -520,12 +552,12 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
 
 // Interruption closes reply observation, not execution. Never attach a later
 // user turn's answer to the original request or claim its side effects stopped.
-export function readTranscriptOutcome(sessionId, cwd, msgId) {
+export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false } = {}) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file) return null;
   let lines;
   try { lines = fs.readFileSync(file, "utf8").split("\n"); }
-  catch { return null; }
+  catch (error) { if (strict) throw error; return null; }
   const entries = [];
   const roots = [];
   const ids = new Set();
@@ -693,9 +725,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
     }
     openLeaves.delete(parentUuid);
     openLeaves.add(entry.uuid);
-    if (role !== "assistant" || !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
+    const apiError = entry.isApiErrorMessage === true;
+    if (role !== "assistant" || !apiError && !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
     if (outstanding.size > 0) continue;
     const text = Array.isArray(content) ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : typeof content === "string" ? content : "";
+    if (apiError) {
+      return { status: "interrupted", source: "transcript", inReplyTo: msgId,
+        reasonCode: "CLAUDE_RECIPIENT_API_ERROR",
+        reason: `Claude stopped with an API error instead of a reply: ${JSON.stringify(text.trim().slice(0, 300) || "no details")}. Reply waiting ended. Work done before the error may already be complete, and Claude can continue it in a later turn. Inspect the existing task before sending a follow-up; do not resend the original action.`,
+        interruptedBy: [entry.uuid], backgroundTaskIds: [] };
+    }
     if (text.trim()) return { status: "reply_received", reply: { text: text.trim(), msgId: entry.uuid, source: "transcript", inReplyTo: msgId, absorbed } };
   }
   if (!ambiguous && interruptions.length && [...openLeaves].every((id) => passiveLeaves.has(id))) {
@@ -710,6 +749,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
 }
 
 const RELOAD_DRAIN_MS = 1000;
+const liveEndpoints = new Set();
+const handledEvents = new Set();
+
+function stopWithProcess(event, handler) {
+  if (handledEvents.has(event)) return;
+  handledEvents.add(event);
+  process.on(event, handler);
+}
+
+const stopLiveEndpoints = () => { for (const endpoint of [...liveEndpoints].reverse()) endpoint.stop(); };
 
 /**
  * Registers this process as a peer that Claude sessions can see in their agent
@@ -745,7 +794,8 @@ export class PeerEndpoint {
     this.activityRevision = 0;
     this.reloadPaused = false;
     this.intakeClosed = false;
-    this.processHandlersRegistered = !processHandlers;
+    this.processHandlers = processHandlers;
+    this.registry = null;
     this.signalExit = signalExit;
     this.strict = hardenedBridgeEnabled(env);
     this.protectSocket = protectSocket ?? (hardenedBridgeEnabled(env) ? protectCurrentUserPipe : null);
@@ -795,6 +845,26 @@ export class PeerEndpoint {
   }
 
   async #startOnce() {
+    if (!IS_WINDOWS) {
+      const taken = new Set([...liveEndpoints].filter((endpoint) => endpoint !== this).map((endpoint) => endpoint.socketPath));
+      this.socketPath = peerSocketPath(this.pid);
+      for (let index = 2; taken.has(this.socketPath); index += 1) this.socketPath = path.join(SOCKET_DIR, `${this.pid}-${index}.sock`);
+    }
+    liveEndpoints.add(this);
+    try { await this.#listen(); }
+    catch (error) {
+      if (!this.started) {
+        if (this.server?.listening) {
+          await this.#closeServer();
+          this.#removeRegistration();
+        }
+        liveEndpoints.delete(this);
+      }
+      throw error;
+    }
+  }
+
+  async #listen() {
     this.#sweepDeadBridges();
     const procStart = readProcessStart(this.pid) ?? "";
     const peerToken = crypto.randomBytes(16).toString("hex");
@@ -852,15 +922,14 @@ export class PeerEndpoint {
     fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
     fs.writeFileSync(this.keyPath, JSON.stringify({ peerToken, ...processIdentity }), { mode: 0o600 });
 
-    if (!this.processHandlersRegistered) {
+    if (this.processHandlers) {
       for (const signal of this.signalExit ? ["SIGINT", "SIGTERM"] : []) {
-        process.on(signal, () => {
-          this.stop();
+        stopWithProcess(signal, () => {
+          stopLiveEndpoints();
           process.exit(0);
         });
       }
-      process.on("exit", () => this.stop());
-      this.processHandlersRegistered = true;
+      stopWithProcess("exit", stopLiveEndpoints);
     }
 
     this.started = true;
@@ -1008,8 +1077,10 @@ export class PeerEndpoint {
       try { const stat = fs.statSync(file, { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
       catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
+      let outcome;
+      try { outcome = readTranscriptOutcome(sessionId, cwd, msgId, { strict: true }); }
+      catch { continue; }
       pending.transcriptStamp = stamp;
-      const outcome = readTranscriptOutcome(sessionId, cwd, msgId);
       if (outcome?.reply) this.#receiveMessage({ ...outcome.reply, fromSocket: pending.targetSocket });
       else if (outcome?.status === "interrupted") {
         this.deliveryReceipts.set(msgId, { ...outcome, fromSocket: pending.targetSocket, observedAt: Date.now() });
@@ -1048,7 +1119,7 @@ export class PeerEndpoint {
     if (this.started && this.registry) {
       this.registry.name = name;
       if (codex) this.registry.codex = codex;
-      fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
+      if (this.#advertised()) fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
       this.log(`peer renamed to "${name}"`);
     }
     return this.name;
@@ -1406,8 +1477,20 @@ export class PeerEndpoint {
     this.transcriptPollingPaused = true;
   }
 
+  #advertised() {
+    try { return JSON.parse(fs.readFileSync(this.registryPath, "utf8")).messagingSocketPath === this.socketPath; }
+    catch { return false; }
+  }
+
   #removeRegistration() {
-    for (const file of [this.socketPath, this.registryPath, this.keyPath]) {
+    if (!liveEndpoints.delete(this)) return;
+    const remaining = [...liveEndpoints].findLast((endpoint) => endpoint.started && endpoint.registry && endpoint.registryPath === this.registryPath);
+    if (!remaining && this.#advertised()) {
+      try { fs.rmSync(this.registryPath, { force: true }); } catch {}
+    } else if (remaining && this.#advertised()) {
+      try { fs.writeFileSync(remaining.registryPath, JSON.stringify(remaining.registry), { mode: 0o600 }); } catch {}
+    }
+    for (const file of [this.socketPath, this.keyPath]) {
       if (!file) continue;
       try { fs.rmSync(file, { force: true }); } catch {}
     }

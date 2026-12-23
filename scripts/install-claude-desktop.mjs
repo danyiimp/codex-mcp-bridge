@@ -4,18 +4,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
-import { IS_WINDOWS, PLATFORM_LABEL, claudeDesktopConfigPath, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { IS_WINDOWS, PLATFORM_LABEL, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { activeClaudeDesktopConfigPath } from "../src/desktop-account-context.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
 import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 exitForVersionRequest(import.meta.url);
 
 const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? claudeDesktopConfigPath());
+const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? activeClaudeDesktopConfigPath());
 const entryOption = process.argv.indexOf("--entry-name");
 const requestedEntryName = entryOption < 0 ? undefined : process.argv[entryOption + 1];
 if (entryOption >= 0 && !["codex-bridge", "codex-bridge-desktop"].includes(requestedEntryName)) throw new Error("--entry-name must be codex-bridge or codex-bridge-desktop");
@@ -78,7 +80,13 @@ function readConfig() {
 }
 
 const original = readConfig();
-const cfg = original ? JSON.parse(original.data.toString("utf8")) : {};
+const parseConfig = (data) => {
+  const text = data.toString("utf8").replace(/^\uFEFF/, "");
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); }
+  catch (cause) { throw new Error(`Invalid JSON in ${cfgPath}`, { cause }); }
+};
+const cfg = original ? parseConfig(original.data) : {};
 if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Desktop configuration must be a JSON object");
 if (cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers))) throw new Error("Desktop mcpServers must be a JSON object");
 if (setup && cfg.preferences !== undefined && (!cfg.preferences || typeof cfg.preferences !== "object" || Array.isArray(cfg.preferences))) throw new Error("Desktop preferences must be a JSON object");
@@ -190,7 +198,7 @@ if (setup) cfg.preferences = { ...cfg.preferences, menuBarEnabled: true };
 
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers[entryName].env }) });
 
-const changed = original === null || JSON.stringify(JSON.parse(original.data.toString("utf8"))) !== JSON.stringify(cfg);
+const changed = original === null || JSON.stringify(parseConfig(original.data)) !== JSON.stringify(cfg);
 function configSibling(suffix) {
   const directory = path.resolve(path.dirname(cfgPath));
   const file = path.resolve(directory, `${path.basename(cfgPath)}.${suffix}`);
@@ -211,14 +219,14 @@ if (changed) {
     if (original === null ? current !== null : current === null || !original.data.equals(current.data) || original.version.some((value, index) => value !== current.version[index])) {
       throw new Error("Desktop configuration changed during installation; retry after the other writer finishes");
     }
-    fs.renameSync(temporary, cfgPath);
+    replaceFileSync(temporary, cfgPath);
   } finally {
     try { fs.unlinkSync(temporary); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
   }
 }
 const saved = readConfig();
-if (saved === null || JSON.stringify(JSON.parse(saved.data.toString("utf8"))) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
+if (saved === null || JSON.stringify(parseConfig(saved.data)) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
 
 log(`platform: ${PLATFORM_LABEL}`);
 log(`${changed ? "updated" : "unchanged"} ${cfgPath} (entry ${entryName})`);
