@@ -40,6 +40,7 @@ jobs:
           deno-version: v2.x
       - run: deno test --allow-env supabase/functions/bridge-usage/contract-check.ts supabase/functions/bridge-stats/contract-check.ts
   test:
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

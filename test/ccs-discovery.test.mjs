@@ -9,12 +9,12 @@ import { discoverClaudeConfigDirs, discoverClaudeDataDirs } from '../src/claude-
 import { listClaudeSessions, assertClaudeSessionProcess, readProcessStart, PeerEndpoint, peerKeyPath, readTranscript } from '../src/peer-protocol.mjs';
 
 let root, saved;
-const envKeys = ['HOME', 'CLAUDE_CONFIG_DIR', 'CCS_HOME', 'CCS_DIR'];
+const envKeys = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'CCS_HOME', 'CCS_DIR'];
 beforeEach(() => {
   saved = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'ccs-regression-'));
   for (const key of envKeys) delete process.env[key];
-  process.env.HOME = root;
+  process.env[process.platform === 'win32' ? 'USERPROFILE' : 'HOME'] = root;
 });
 afterEach(() => {
   for (const key of envKeys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
