@@ -2,6 +2,87 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.10.12-csb.1] - 2026-12-24
+
+### Changed
+
+- Brought in upstream 2.10.7 through 2.10.12, including reply tracking, receipt handling and Windows helper fixes. The shared relay and separate profile registrations are preserved.
+
+## [2.10.12] - 2026-12-23
+
+### Fixed
+
+- **On Windows, the native helper could read a few bytes past a malformed permission entry** while checking who can access a private file. It now checks the size of every entry and refuses the file when one does not fit.
+
+## [2.10.11] - 2026-12-23
+
+### Fixed
+
+- **A Claude session blocked by a message lost before 2.10.10 stayed blocked after the update.** Older receipts without a send time now become `uncertain` too, so the session can receive handoffs again.
+- **A retried handoff that the other computer refused never got a final result.** It now settles as `failed`, with nothing sent, once no earlier attempt can still arrive.
+- Stopping an update with Ctrl+C removes its lock, and running the updater with `sudo` no longer creates a settings folder owned by root.
+
+## [2.10.10] - 2026-12-23
+
+### Fixed
+
+- **A handoff to another computer that was never sent showed `running` forever:** this happened when the chosen session became busy or closed just before delivery, and later handoffs then skipped that session. The receipt now says `failed` and that nothing was sent, and the session is free again. If the write may have started, the outcome stays `uncertain` as before.
+- **A handoff that the receiving Claude session refused** also stayed `running`, because the bridge stopped listening before the refusal arrived. It now listens for up to 5 seconds after sending.
+- **Two bridge processes could queue the same message twice** for a closed Claude session when both checked for duplicates at the same moment. The check and the write now happen under one lock.
+- **Retrying a handoff did nothing when SSH dropped before the other computer recorded it.** Within an hour, retrying the same request now sends it. The receiving computer still accepts each request only once.
+- **A session stayed blocked when a Claude message never arrived or its receiver stopped early:** a message still missing from an idle Claude session after a minute is now `uncertain`, and an abandoned reservation ends after 10 minutes, so later handoffs can use the session.
+- **Creating a Codex task stayed blocked after a brief account check failure**, although nothing had been created. The same request can now continue.
+- **Two updates running at once could remove the installed bridge.** A second `codex-bridge-update` now stops before changing anything, and a failed update also names the `npx` command that restores the bridge.
+- A damaged runtime copy now names the folder to delete, and on macOS a disabled Codex app-server launch agent can be installed again.
+
+## [2.10.9] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned while its agents were still working:** the bridge waited for background shell commands only. It now also waits for background agents, workflows, and agents resumed or messaged with `SendMessage`.
+- **Finished Claude replies that never came back:** the wait no longer breaks when a background task ends after a Claude restart, when an agent sends its report, when a local command such as `/model` or `/compact` runs, or when Claude Code adds a reminder after compacting the conversation.
+- **Another command's result is not used as the reply:** when an older background task finishes during the wait, its message is skipped.
+
+## [2.10.8] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned as the final reply:** when Claude started a background command together with another tool call, the bridge lost track of that command and stopped at a line such as "Started the build, waiting for it". It now waits for the command to finish.
+- **Repeating an Antigravity CLI send after its session ended** returns the saved receipt. Before, it said `not_sent` even for a completed request, which invited doing the work twice.
+- **Relay settings survive a failed read:** when `native-relay.json` is briefly locked, the bridge reads it again and stops rather than saving over it. Setup also keeps a saved `desktopTasks: false` when the file is linked or cannot be read.
+- **`read_codex_thread`** now says that Desktop mode returns at most 10 turns.
+
+## [2.10.7] - 2026-12-23
+
+### Fixed
+
+- **Replies that were finished but never came back:**
+  - A Codex reply was withheld when Codex had also sent an asynchronous message or question during the same turn.
+  - A Codex reply was withheld when tool output pushed the turn past 16 MB. Only the records needed to verify the reply now count toward the limit.
+  - A Claude reply was missed when Claude used a skill, or stopped its own background command, before answering.
+  - A Codex reply in VS Code was missed when another turn was started in the same task, and the task then refused new messages.
+  - A Codex reply from another machine was reported as uncertain when it had Windows line endings or decomposed letters.
+  - A finished background Codex or Claude worker could wait until its time limit when a leftover process kept its output open.
+- **Failed handoffs now give the reason:** when Claude refuses, denies, expires or drops a message sent between machines, or Antigravity fails to deliver it, the handoff ends as failed with that reason instead of staying open or saying nothing.
+- **New Claude sessions on Windows with default settings:** opening a session no longer fails when Windows does not allow script files to run. The two PowerShell fallbacks for storage and pipe permissions start the same way.
+- **Setup and updates:**
+  - Setup tries again when another program changes a configuration file at the same moment, instead of ending the update.
+  - Setup no longer stops at an unreadable `native-relay.json`; that file is kept as a copy and replaced safely.
+  - A rollback no longer overwrites Codex settings that another program changed in the meantime.
+  - On macOS, reinstalling the launch agent waits for the previous one to stop. Before, macOS refused the new one and the service was gone.
+  - The updater finds bridge paths written in single quotes and keeps an update marked as pending when it was handed over.
+- **Background relay on Windows:** a lock left by a crash is released when its process number now belongs to an unrelated system process.
+- **Antigravity:** senders in folders with non-ASCII names are recognised without the native helper, and an existing request can be read again while four CLI sessions are open.
+- **Pairing page:** prompts of the advertised length are accepted in every language. A temporary link left by a crash no longer blocks the connector.
+- **Fleet dashboard:** the Claude Desktop app from the Microsoft Store package or on macOS is no longer listed as a Claude Code CLI session.
+- **Byte order marks:** fleet configuration and project policy files saved with one are accepted.
+- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found. With `localhost`, only the address that answers is used.
+- **Codex app-server on Windows in another language:** the listening process is found when `netstat` does not print `LISTENING`.
+- **Project folders with accents on macOS:** a folder with accented letters in its name is recognised in the folder panel and the trust dialog. macOS reports the same name with its letters decomposed, so the bridge treated it as a different folder.
+- **Home folder on Windows:** the bridge uses the Windows user profile, as Claude Code does, when `HOME` points somewhere else such as a network drive. Before, it found no Claude sessions. Bridge receipts and settings that were saved under `HOME` in that case are not moved.
+- **A folder that Codex saved under two spellings** no longer blocks workspace trust on Windows when both entries are trusted.
+- **npm in PowerShell:** with the optional install footer, `npm run build -- --watch` keeps its `--`. PowerShell removed it, so npm took the flag for itself.
+
 ## [2.10.6-csb.1] - 2026-12-23
 
 ### Changed

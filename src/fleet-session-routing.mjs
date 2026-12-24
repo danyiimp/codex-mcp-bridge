@@ -112,6 +112,10 @@ function describe(requestId, route, result) {
     ...(previous ? { previousSessionId: previous.id, newSessionReason: "previous_session_too_long" } : {}) };
 }
 
+const RESEND_MS = 60 * 60 * 1000;
+const REFUSAL_SETTLE_MS = 15 * 60 * 1000;
+const REFUSALS = ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"];
+
 export function createFleetSessionRouter({ config = sessionHostConfiguration, authorize = authorizedProject, identify = repositoryIdentity,
   capture = captureProjectScope, recheck = recheckProjectScope, contact = exchange, receipts = () => new SessionReceipts("source"), env = process.env } = {}) {
   async function run(action, { sender: raw, checkSender, requestId, prompt, host = "auto", agent = "auto", sessionId }) {
@@ -165,7 +169,7 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
           if (choice.length === "too_long") route = creationRoute(choice.host, { agent: choice.target.agent, previous: { id: choice.target.id, title: choice.title } }, choice.canCreate);
           else {
             if (choice.requiresMinFreeBytes) sendFields.minFreeBytes = 1;
-            route = { host: choice.host, target: choice.target, length: choice.length };
+            route = { host: choice.host, target: choice.target, length: choice.length, sentAt: Date.now(), ...sendFields.minFreeBytes ? { minFreeBytes: 1 } : {} };
           }
         }
         await check(route);
@@ -179,13 +183,36 @@ export function createFleetSessionRouter({ config = sessionHostConfiguration, au
       const creating = route.create && action === "send";
       const frame = { version: 1, nonce: randomUUID(), action: creating ? "create" : dispatch ? "send" : "read", cwd: route.host.cwd, repository,
         sender, ...(route.create ? { create: route.create } : { target: route.target }), requestId, ...(dispatch || creating ? sendFields : {}) };
-      let result;
-      try { result = await contact(route.host, frame); }
+      let result, resent = false;
+      try {
+        try { result = await contact(route.host, frame); }
+        catch (error) {
+          if (action !== "send" || frame.action !== "read" || error.code !== "FLEET_SESSION_MISSING" || !(Date.now() - route.sentAt < RESEND_MS)) throw error;
+          await check(route);
+          store.update(requestId, "uncertain", describe(requestId, route, { status: "uncertain" }));
+          const latest = store.get(requestId, owner);
+          if (terminal(latest.state)) return describe(requestId, route, latest.result);
+          resent = true;
+          result = await contact(route.host, { ...frame, nonce: randomUUID(), action: "send", prompt, ...(route.minFreeBytes ? { minFreeBytes: route.minFreeBytes } : {}) });
+        }
+      }
       catch (error) {
         await check(route);
-        const declined = dispatch && ["FLEET_SESSION_BUSY", "FLEET_SESSION_MEMORY", "FLEET_SESSION_INPUT"].includes(error.code);
+        const current = store.get(requestId, owner);
+        if (terminal(current.state)) return describe(requestId, route, current.result);
+        if (!resent && error.code === "FLEET_SESSION_MISSING" && Date.now() - current.result?.refusedAt > REFUSAL_SETTLE_MS) {
+          const refused = describe(requestId, route, { status: "failed", output: "Nothing was sent. The destination refused this request and has no receipt for it" });
+          store.update(requestId, refused.status, refused, "uncertain");
+          return refused;
+        }
+        const refusal = REFUSALS.includes(error.code);
+        const declined = dispatch && current.state === "reserved" && refusal;
         const reply = describe(requestId, route, { status: declined ? "failed" : "uncertain", output: String(error.message).slice(0,512), ...(known ? { target: known } : {}) });
-        if (declined) store.update(requestId, reply.status, reply);
+        if (resent && refusal) store.update(requestId, "uncertain", { ...reply, refusedAt: Date.now() }, "uncertain");
+        if (declined) {
+          store.update(requestId, reply.status, reply, "reserved");
+          if (!terminal(store.get(requestId, owner).state)) return { ...reply, status: "uncertain" };
+        }
         return reply;
       }
       await check(route);

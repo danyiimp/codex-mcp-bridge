@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import { IS_MACOS, LAUNCH_AGENT_LABEL, launchAgentPath, resolveCodexBin, spawnEnv } from "../src/platform.mjs";
 
@@ -16,6 +17,15 @@ const domain = `gui/${process.getuid()}`;
 function bootout() {
   try {
     execFileSync("launchctl", ["bootout", `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: "pipe" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function loaded() {
+  try {
+    execFileSync("launchctl", ["print", `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: "pipe" });
     return true;
   } catch {
     return false;
@@ -83,8 +93,9 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 
 fs.writeFileSync(plistPath, plist, "utf8");
 bootout();
-execFileSync("launchctl", ["bootstrap", domain, plistPath], { stdio: "inherit" });
+for (let attempt = 0; attempt < 80 && loaded(); attempt += 1) await sleep(250);
 execFileSync("launchctl", ["enable", `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: "pipe" });
+execFileSync("launchctl", ["bootstrap", domain, plistPath], { stdio: "inherit" });
 
 console.log(`installed ${plistPath}`);
 console.log(`endpoint: ${url}`);
