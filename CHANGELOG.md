@@ -2,6 +2,50 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [2.12.3-csb.1] - 2026-12-25
+
+### Changed
+
+- Integrated the upstream multi-profile and planning changes while preserving the fork’s shared relay, explicit installation and separate account checks.
+
+## [2.12.3] - 2026-12-25
+
+### Fixed
+
+- **Empty Windows process-ancestry snapshots while `language_server` is still alive no longer stop the Antigravity sidecar with exit code `0`:** `createAntigravityParentGuard` probes whether the parent PID is still alive before classifying an empty ancestry response as parent loss, treating live-parent empty snapshots as transient inspection failures (`not_sent`) instead of permanent shutdowns.
+- **Transient Windows spawn errors no longer disable `bridge-native.exe` for the rest of a long-running sidecar process:** once a helper binary has been verified in the current process, temporary errors do not latch it off permanently, and missing private copies (`ENOENT`) clear the path cache so the next check reinstalls the helper instead of falling back to cold PowerShell C# compilation every 5 seconds.
+- **Hot-reloading the Antigravity sidecar on Windows no longer crashes immediately with `EADDRINUSE`:** `serveAntigravityDesktop` retries transient `EADDRINUSE` named-pipe binds within a bounded window while the retiring sidecar releases its pipe.
+- **Managed Antigravity sidecar definitions now use `restart_policy: "always"`:** fresh installs and automatic setup migrate legacy `"on-failure"` sidecar entries to `"always"` (while preserving explicit custom settings such as `"never"`) so Antigravity always restarts `codex-bridge` if it stops while `language_server` is running.
+
+## [2.12.2] - 2026-12-25
+
+### Fixed
+
+- **A single slow process-ancestry check no longer shuts down the Antigravity sidecar permanently:** transient inspection timeouts or helper errors refuse the active request with `not_sent`, keep the sidecar running, and reset after the next confirmed parent check. Reaching the consecutive-failure limit exits with status `1` so `on-failure` restarts the sidecar, while confirmed parent exit or PID reuse still exits cleanly with status `0`.
+- **Unreachable sidecars and unavailable providers are no longer hidden behind empty or partial lists:** `list_antigravity_conversations`, `list_antigravity_deliveries`, and `list_agent_tasks` now return `{ partial: true, items, unavailable }` naming each failed source with its diagnostic code and reason whenever another source still answers, and return an error naming all failed sources when none can be checked. `antigravity_bridge_status` with `includeSummary: true` also reports summary unavailability explicitly.
+- **Busy, waiting, or unknown-activity Claude sessions are no longer reported as `idle` or `ready`:** `list_agent_tasks` filters, `agent_bridge_status` readiness counts, and automatic destination selection now require a confirmed `idle` state and compatible permissions (`ready: true`).
+- **Durable Codex reply-observation failures and missing observation files are surfaced honestly:** `send_to_agent_task` writes the durable Codex observation binding before dispatch and stops with `not_sent` if storage fails, `create_agent_task` reports non-durable tracking when post-creation persistence fails, and `read_agent_delivery` preserves the stored delivery receipt with `ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE` recovery guidance instead of failing without the record.
+
+## [2.12.1] - 2026-12-25
+
+### Changed
+
+- **`plan_work` keeps backend work on Codex while any Codex account has quota left**, and moves it to Claude when they are all out. Before, it went to Antigravity, and could leave Codex early when quota was low or several tasks were planned at once.
+
+## [2.12.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` splits a job across Claude, Codex and Antigravity.** It assigns each task by the kind of work, the quota left on every signed-in account, and the newest suitable model that account offers. Tasks that change the same files never run at once, and reviews go to a different agent when one is available. It only plans: the calling agent then sends the work with the existing tools. Quota comes from Quota Control on the same computer; without it, tasks are assigned by fit alone.
+
+## [2.11.0] - 2026-12-24
+
+### Added
+
+- **Every signed-in Claude Desktop account can use the bridge.** A second Claude window that keeps its data in its own `Claude-<name>` folder is recognised as itself. It can send to Codex and Antigravity and receive from them, and each message stays bound to the account that owns the session. Before, only the first account was accepted.
+- **A second Codex account can be registered** with `codex-bridge-add-account <name>`, for a Codex window that keeps its data in `~/.codex-<name>`. It gets its own relay and its own entries, so the two accounts never share a connection. The command refuses a folder that is signed out or signed in to the same account.
+- **Antigravity can create Codex and Claude tasks, wait for replies, read conversation history and list earlier deliveries** (#260).
+
 ## [2.10.12-csb.1] - 2026-12-24
 
 ### Changed

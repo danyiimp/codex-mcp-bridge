@@ -2,6 +2,26 @@
 
 [Quick start](README.md)
 
+### Split work across agents
+
+`plan_work` is available in Claude, Codex and Antigravity. The calling agent splits the job into tasks and the tool decides who does each one. It is read-only: the agent then sends the work with the usual tools, so every send keeps its own project, account and permission checks.
+
+Each task has a `kind` (`architecture`, `backend`, `frontend`, `debugging`, `review`, `tests`, `docs`, `research`, `visual`) and a `difficulty`:
+
+| Difficulty | Claude | Codex | Antigravity (Gemini) |
+|---|---|---|---|
+| `critical` | `fable`, or `opus` when the account has no Fable quota | strongest current model, `xhigh` | first family the app lists, highest effort |
+| `complex` | `opus` | strongest current model, `high` | first family, `high` |
+| `routine` | `sonnet` | everyday model, `medium` | first family, `medium` |
+| `mechanical` | `haiku` | light model, `low` | first family, `low` |
+
+Codex models are read from that account's own model list, so a new model is used as soon as Codex offers it. Models described as previous generation or legacy are skipped.
+
+- **Quota** comes from [Quota Control](https://github.com/buidangminh23/quota-control) on the same computer (`127.0.0.1:6736`). An account with nothing left is skipped, and one below 20% ranks lower. Backend work is the exception: it stays on Codex while any Codex account has quota, then moves to Claude. Without Quota Control, tasks are assigned by fit alone.
+- **Waves:** tasks in the same wave can run together. Tasks that depend on each other, or change the same files, are placed in different waves.
+- **Actions:** `dispatch` can be sent, `ask_user` needs the user's approval first, and `wait` means every account is out of quota until `resetsAt`.
+- **`modelApplied: false`** means the bridge cannot set the model there. Claude Desktop sessions and Antigravity Desktop conversations keep the model selected in the app, so the row is a recommendation.
+
 ### Cross-machine AI sessions
 
 From the sending conversation, call `send_to_fleet_session` with a new UUID in `requestId` and the task in `prompt`. The bridge verifies the calling session.
@@ -213,6 +233,30 @@ On Windows the ancestry comes from a native process snapshot taken by a short-li
 Claude detection reads its Desktop sign-in snapshot, including Windows Store installations. Codex detection currently supports file-backed ChatGPT login identity in `auth.json`; keyring, automatic/ephemeral credential storage, API keys, and external tokens return an unavailable state. These local records establish routing identity, not a fresh server authentication check. During logout or an incomplete sign-in, dispatch stops; the next call inspects the records again. The bridge returns fingerprints and status, never tokens or email addresses.
 
 After installing this update, reconnect both MCP clients once. Codex may defer its MCP reload until the next active turn; verify the loaded version and `runtime state: current` from that task. Subsequent account changes are detected without a source reload. Account-bound requests use protocol v2 through a separate `-accounts-v2` companion endpoint, so a previous companion holding the legacy socket does not need to be killed and cannot silently ignore the identity checks. Automatically discovered native relay endpoints are discarded after disconnect so the next request discovers the new endpoint; explicit endpoint overrides remain fixed.
+
+### Using several accounts at the same time
+
+Several Claude Desktop accounts and several Codex Desktop accounts can stay signed in on one computer. The bridge identifies each session by the account that owns it and never moves a message to another account.
+
+**Claude.** Nothing to set up. Besides the main data folder, the bridge reads sibling folders named `Claude-<name>`, for example a window started with `--user-data-dir` pointing to `Claude-Work`. A session is accepted only when exactly one signed-in account owns it. `new` and automatic selection use the main account; name the task or session to reach another one.
+
+**Codex.** Start the second Codex window with `CODEX_HOME` set to `~/.codex-<name>` and its own app data folder, sign in to the other account there, then run:
+
+```
+codex-bridge-add-account <name>
+```
+
+The name takes lowercase letters and digits. The command adds these entries and leaves the first account unchanged:
+
+| Where | Entry |
+|---|---|
+| Claude Code | `codex-bridge-<name>` |
+| Antigravity | `agent-bridge-<name>` |
+| The second Codex | `claude-bridge`, `codex-native-relay`, `antigravity-bridge` |
+
+Reopen the second Codex window once, and start a new Claude Code session. Automatic setup updates only the first account, so run the command again if the bridge moves to another folder.
+
+**Antigravity.** The app stores one sign-in per operating system user and allows one running copy, so only one Antigravity account can be active at a time. The bridge follows whichever account is signed in.
 
 ## Architecture
 
@@ -690,6 +734,43 @@ Uncertain delivery is never retried automatically or routed through another back
 | `native_relay_status` | Reports the local socket the companion listens on, the executor thread it dispatches through, and the dispatch method in force. | read-only |
 
 The companion carries no work of its own. Its job is the socket and the dispatch; everything a human asks for still goes through the two bridges above.
+
+## Tools — `antigravity-bridge` and `agent-bridge`
+
+`antigravity-bridge` runs inside Codex and Claude to inspect and send authorized handoffs to Antigravity Desktop (through its app-launched native sidecar) or to bridge-owned headless Antigravity CLI streaming sessions in the same project. `agent-bridge` runs inside Antigravity Desktop to discover, create, message, and read Codex Desktop tasks and connected Claude Desktop Code sessions in the same project.
+
+| Server | Tool | What it does | Hints |
+|---|---|---|---|
+| `antigravity-bridge` | `antigravity_bridge_status` | Checks sidecar connectivity and supported routes (`includeSummary: true` adds project conversation counts or a structured summary diagnostic). | read-only |
+| `antigravity-bridge` | `list_antigravity_conversations` | Lists Desktop conversations and owned CLI sessions in the sender's project (`surface`, `searchTerm`, `idleOnly`, `limit`). | read-only |
+| `antigravity-bridge` | `read_antigravity_conversation` | Reads status and bounded recent public messages of an exact Desktop conversation or owned CLI session. | read-only |
+| `antigravity-bridge` | `send_to_antigravity_conversation` | Sends one authorized handoff to an existing Desktop conversation or owned CLI session (`conversationId` may be omitted only when one idle target matches; supports `waitSec`). | destructive |
+| `antigravity-bridge` | `start_antigravity_cli_session` | Starts a bridge-owned headless CLI streaming session and sends the initial prompt (`waitSec` optional). | destructive |
+| `antigravity-bridge` | `read_antigravity_delivery` | Reads an owned delivery receipt and observes correlated native Desktop replies (`waitSec` optional). | read-only |
+| `antigravity-bridge` | `list_antigravity_deliveries` | Lists recent owned inbound delivery receipts across Desktop and CLI (`surface`, `status`, `limit`). | read-only |
+| `antigravity-bridge` | `close_antigravity_cli_session` | Closes an idle CLI session owned by the caller. | destructive |
+| `agent-bridge` | `agent_bridge_status` | Verifies the calling Antigravity Desktop conversation and outbound capabilities (`checkReadiness: true` probes live Codex and Claude readiness). | read-only |
+| `agent-bridge` | `list_agent_tasks` | Lists Codex Desktop tasks and Claude Desktop sessions in the caller's project (`target`, `searchTerm`, `status`, `limit`). | read-only |
+| `agent-bridge` | `create_agent_task` | Creates a new Codex Desktop or Claude Desktop task in the caller's project and sends the initial prompt (`waitSec` optional). | destructive |
+| `agent-bridge` | `send_to_agent_task` | Sends an authorized handoff to an existing Codex task or connected Claude Desktop session (`conversationId` may be omitted only when a single `ready: true` task matches; supports `waitSec`). | destructive |
+| `agent-bridge` | `read_agent_delivery` | Reads an owned outbound delivery receipt and correlated Codex rollout or Claude transcript reply (`waitSec` optional). | read-only |
+| `agent-bridge` | `list_agent_deliveries` | Lists recent owned outbound delivery receipts in the caller's project (`target`, `status`, `limit`). | read-only |
+| `agent-bridge` | `read_agent_task` | Reads an exact Codex task or Claude session state and bounded recent messages or turn output. | read-only |
+| `agent-bridge` | `plan_work` | Splits a job across signed-in Claude, Codex, and Antigravity accounts by task kind, difficulty, quota, and file overlap without dispatching work. | read-only |
+
+### Listing result shape and partial availability
+
+`list_antigravity_conversations`, `list_antigravity_deliveries`, and `list_agent_tasks` share one result contract so an empty project is never confused with an unreachable sidecar or unavailable provider:
+
+- **All requested sources succeeded:** returns a JSON array of matching rows (`[]` means every requested source was checked and had no matching entries).
+- **Some sources succeeded and at least one failed** (for example `surface: "all"` when the Desktop sidecar is unreachable, or `target: "all"` when one provider is signed out or has no matching saved local Codex project): returns `{ "partial": true, "items": [...], "unavailable": [{ "source": "desktop" | "cli" | "codex" | "claude", "code": "...", "reason": "..." }] }`.
+- **Every requested source failed:** returns a tool error (`isError: true`) with structured bridge diagnostics naming every failed source.
+
+### Readiness, activity state, and sidecar parent checks
+
+For outbound targets, `row.state` is `"idle"`, `"running"`, `"waiting"`, `"unknown"`, or `"dormant"`. A Claude session whose activity is missing or unrecognized reports `state: "unknown"` and `ready: false`. Only confirmed `"idle"` tasks with compatible permissions set `ready: true`, match `status: "ready"`, count toward `readiness.<provider>.ready`, or qualify for automatic destination selection when `conversationId` is omitted. `status: "idle"` matches `row.state === "idle"`, and `status: "busy"` matches `row.state === "running"` or `"waiting"`.
+
+The app-launched Antigravity sidecar checks its parent `language_server` process identity before handling requests and on a 5-second timer. A confirmed parent exit or PID reuse closes the sidecar with exit status `0`. An empty ancestry read while the parent PID is still alive (or any transient process-inspection timeout or helper error) refuses the active request with `deliveryState: "not_sent"`, keeps the sidecar listening, and resets the failure count on the next verified check; reaching six consecutive inspection failures exits with status `1`. Managed sidecar definitions use `restart_policy: "always"` (migrating legacy `"on-failure"` entries while preserving explicit custom values such as `"never"`) so the host always restarts the sidecar if it stops unexpectedly. On Windows, `serveAntigravityDesktop` retries transient `EADDRINUSE` named-pipe binds briefly while a replaced sidecar releases the pipe.
 
 ## macOS notes
 

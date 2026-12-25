@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { releasePrivateSocketLinks, relayFileIdentity, removeRelayFile, staleSocketIdentity } from "./native-relay-files.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -57,7 +58,7 @@ export function callAntigravityDesktop(request, { directory = antigravityBridgeD
       if (error) {
         error.deliveryState ??= dispatched ? "unknown" : "not_sent";
         error.phase ??= dispatched ? "dispatch" : "connect";
-        error.diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt"].includes(request?.operation) });
+        error.diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt", "list-receipts"].includes(request?.operation) });
         reject(error);
       } else resolve(result);
     };
@@ -84,7 +85,7 @@ export function callAntigravityDesktop(request, { directory = antigravityBridgeD
   });
 }
 
-export async function serveAntigravityDesktop(handler, { directory = antigravityBridgeDirectory() } = {}) {
+export async function serveAntigravityDesktop(handler, { directory = antigravityBridgeDirectory(), listenRetryMs = 2500, listenRetryStepMs = 75 } = {}) {
   ensureBridgeDirectory(directory);
   const socketPath = antigravitySocket(directory);
   let ready = false;
@@ -113,17 +114,32 @@ export async function serveAntigravityDesktop(handler, { directory = antigravity
         if (Buffer.byteLength(frame) > LIMIT) throw Object.assign(new Error("Sidecar response exceeds size limit"), { code: "ANTIGRAVITY_RESPONSE_TOO_LARGE", phase: "response" });
         socket.end(frame);
       } catch (error) {
-        const diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt"].includes(request?.operation), deliveryState: error.deliveryState ?? "unknown" });
+        const diagnostic = bridgeDiagnostic(error, { component: "antigravity-sidecar", operation: request?.operation, requestId: request?.requestId, conversationId: request?.conversationId, readOnly: ["status", "list", "read", "receipt", "list-receipts"].includes(request?.operation), deliveryState: error.deliveryState ?? "unknown" });
         socket.end(JSON.stringify({ error: diagnostic.reason, code: diagnostic.code, phase: diagnostic.phase, deliveryState: diagnostic.deliveryState, diagnostic }) + "\n");
       }
     });
   });
   const privatePath = process.platform === "win32" ? socketPath : path.join(directory, `.${crypto.randomBytes(6).toString("hex")}.sock`);
   let identity;
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(privatePath, () => { server.off("error", reject); resolve(); });
-  });
+  const retryBudget = process.platform === "win32" && Number.isFinite(listenRetryMs) && listenRetryMs > 0 ? listenRetryMs : 0;
+  const deadline = Date.now() + retryBudget;
+  let stepMs = Number.isFinite(listenRetryStepMs) && listenRetryStepMs > 0 ? Math.max(10, listenRetryStepMs) : 75;
+  while (true) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => { server.off("listening", onListening); reject(error); };
+        const onListening = () => { server.off("error", onError); resolve(); };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(privatePath);
+      });
+      break;
+    } catch (error) {
+      if (process.platform !== "win32" || error?.code !== "EADDRINUSE" || Date.now() >= deadline) throw error;
+      await delay(Math.min(stepMs, Math.max(10, deadline - Date.now())));
+      stepMs = Math.min(300, stepMs * 2);
+    }
+  }
   try {
     if (process.platform === "win32") await protectCurrentUserPipe(socketPath);
     else {

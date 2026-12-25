@@ -45,14 +45,15 @@ function fixture(t) {
     env: {},
     readAccounts: () => accounts,
     assertAccounts(identity) {
+      if (state.assertAccounts) return state.assertAccounts(identity);
       assert.equal(identity.codex, accounts.codex.fingerprint);
       if (Object.hasOwn(identity, "claude")) assert.equal(identity.claude, accounts.claude.fingerprint);
       if (state.accountChanged) throw new Error("Account changed");
     },
     listSessions: () => { state.onListSessions?.(); return state.sessions; },
-    listTasks: () => state.tasks ?? [],
+    listTasks: (account) => state.listTasks?.(account) ?? state.tasks ?? [],
     openTask: async () => assert.fail("must not open an app or chat to load a relay"),
-    readContext: () => desktop,
+    readContext: (session, account) => state.readContext ? state.readContext(session, account) : desktop,
     readInbound: () => inbound,
     assertProcess(candidate) { assert.equal(candidate.processStart, "fixture-start"); },
     peerFactory(settings) { state.peerSettings = settings; return peer; },
@@ -441,4 +442,461 @@ test("target reload rejects missing or mismatched receipt ownership before start
     assert.equal(next.state.peerStarted, 0);
     assert.equal(next.state.peerCalls.length, 0);
   }
+});
+
+test("list supports target all, searchTerm, status filters and partial provider availability", async (t) => {
+  const f = fixture(t);
+  f.thread.status = { type: "idle", activeFlags: [] };
+  f.state.sessions[0].activity = "idle";
+  const all = await f.backend.list({ target: "all", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(all.length, 2);
+  assert.equal(all.some((r) => r.target === "codex" && r.conversationId === f.thread.id && r.ready === true), true);
+  assert.equal(all.some((r) => r.target === "claude" && r.conversationId === f.session.sessionId && r.ready === true && r.compatible === true), true);
+  const filtered = await f.backend.list({ target: "all", sender: f.sender, searchTerm: "Codex", status: "ready", limit: 1 });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].target, "codex");
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "signed out" };
+  const codexOnly = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(codexOnly.partial, true);
+  assert.equal(codexOnly.items.length, 1);
+  assert.equal(codexOnly.items[0].target, "codex");
+  assert.equal(codexOnly.unavailable[0].source, "claude");
+  assert.equal(codexOnly.unavailable[0].code, "BRIDGE_ACCOUNT_UNVERIFIED");
+});
+
+test("Codex send binds watermark, observes correlated replies across reload, and supports create + turn inspection", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-codex-obs-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const project = { projectId: "p1", projectKind: "local", hostId: "local", path: cwd };
+  const threadId = crypto.randomUUID();
+  const createdThreadId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const createdTurnId = crypto.randomUUID();
+  const threads = [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "Existing", status: { type: "idle", activeFlags: [] } }];
+  let creationReceiptStatus = "missing";
+  const makeRelay = () => ({
+    async requestDesktop(name, args, options) {
+      await options.beforeSend();
+      if (name === "list_projects") return { result: { projects: [project] } };
+      if (name === "list_threads") return { result: { threads, pinnedThreads: [] } };
+      if (name === "read_thread") {
+        const found = threads.find((item) => item.id === args.threadId);
+        return { executorThreadId: "exec-1", result: { thread: found, turns: [{ id: found?.id === createdThreadId ? createdTurnId : turnId }] } };
+      }
+      if (name === "send_message_to_thread") return { result: { success: true } };
+      if (name === "get_creation_receipt") {
+        return { executorThreadId: "exec-1", result: creationReceiptStatus === "missing" ? { status: "missing" } : { status: "completed", result: { threadId: createdThreadId, hostId: "local", status: "accepted" } } };
+      }
+      if (name === "create_thread") {
+        creationReceiptStatus = "completed";
+        threads.push({ id: createdThreadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: args.title, status: { type: "idle", activeFlags: [] } });
+        return { result: { threadId: createdThreadId } };
+      }
+      throw new Error(`Unexpected ${name}`);
+    },
+  });
+  const opts = {
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [],
+    listTasks: () => [],
+    captureWatermark: ({ threadId: tid }) => ({ status: "available", threadId: tid, size: 10, prefixSha256: "0".repeat(64) }),
+    observeDispatch: (binding) => ({ status: "completed", threadId: binding.threadId, turnId, text: "Codex correlated answer", source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [{ id: "a1", text: "Codex correlated answer" }] }),
+    observeCreation: (binding) => ({ status: "completed", threadId: binding.threadId, turnId: createdTurnId, text: "Codex created answer", source: "codex_desktop_rollout", replySha256: "2".repeat(64), assistantItems: [{ id: "a2", text: "Codex created answer" }] }),
+    inspectTurn: ({ threadId: tid, turnId: trn }) => ({ status: "completed", threadId: tid, turnId: trn, text: "Specific turn text", assistantItems: [{ id: "a3", text: "Specific turn text" }] }),
+    relay: makeRelay(),
+  };
+  const backend = createAntigravityOutboundTargets(opts);
+  const reqId = crypto.randomUUID();
+  const sent = await backend.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Check", sender, beforeSend: async () => sender });
+  assert.equal(sent.codexTracked, true);
+
+  await backend.quiesce();
+  const exported = backend.exportReloadState();
+  const restored = createAntigravityOutboundTargets(opts);
+  restored.restoreReloadState(exported);
+  await restored.activate();
+  t.after(() => restored.close());
+
+  const reply = await restored.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
+  assert.equal(reply.status, "reply_received");
+  assert.equal(reply.reply, "Codex correlated answer");
+
+  const inspected = await restored.read({ target: "codex", threadId, turnId, cwd, sender });
+  assert.equal(inspected.text, "Specific turn text");
+
+  const createReqId = crypto.randomUUID();
+  const created = await restored.create({ target: "codex", requestId: createReqId, cwd, prompt: "New work", name: "Created task", sender, beforeSend: async () => sender });
+  assert.equal(created.threadId, createdThreadId);
+  assert.equal(created.newTask, true);
+  const createReply = await restored.read({ target: "codex", threadId: createdThreadId, requestId: createReqId, cwd, sender });
+  assert.equal(createReply.status, "reply_received");
+  assert.equal(createReply.reply, "Codex created answer");
+});
+
+test("durable Codex observations and Claude transcript recovery survive full process restart", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-crash-recover-")));
+  const obsDir = path.join(cwd, "obs");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "bypass", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const project = { projectId: "p1", projectKind: "local", hostId: "local", path: cwd };
+  const threadId = crypto.randomUUID();
+  const turnId = crypto.randomUUID();
+  const claudeSessionId = crypto.randomUUID();
+  const claudeTaskId = `local_${crypto.randomUUID()}`;
+  const msgId = crypto.randomUUID();
+  const relay = {
+    async requestDesktop(name, args, options) {
+      await options.beforeSend();
+      if (name === "list_projects") return { result: { projects: [project] } };
+      if (name === "list_threads") return { result: { threads: [{ id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }], pinnedThreads: [] } };
+      if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { id: threadId, kind: "codex", hostId: "local", projectId: "p1", cwd, title: "T", status: { type: "idle", activeFlags: [] } }, turns: [{ id: turnId }] } };
+      if (name === "send_message_to_thread") return { result: { success: true } };
+      throw new Error(`Unexpected ${name}`);
+    },
+  };
+  const shared = {
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    listSessions: () => [],
+    listTasks: () => [{ taskId: claudeTaskId, fileTaskId: claudeTaskId, cliSessionId: claudeSessionId, cwd, title: "Dormant Claude", isArchived: false }],
+    readClaudeTranscript: () => ({ messages: [{ role: "assistant", text: "previous dormant answer" }] }),
+    readClaudeOutcome: (sid, _cwd, mid) => sid === claudeSessionId && mid === msgId ? { status: "reply_received", reply: { inReplyTo: msgId, text: "recovered after crash" } } : { status: "missing" },
+    captureWatermark: ({ threadId: tid }) => ({ status: "available", threadId: tid, size: 10, prefixSha256: "0".repeat(64) }),
+    observeDispatch: (binding) => ({ status: "completed", threadId: binding.threadId, turnId, text: "Codex survived restart", source: "codex_desktop_rollout", replySha256: "1".repeat(64), assistantItems: [{ id: "a1", text: "Codex survived restart" }] }),
+    relay,
+  };
+  const first = createAntigravityOutboundTargets(shared);
+  const reqId = crypto.randomUUID();
+  await first.send({ target: "codex", threadId, requestId: reqId, cwd, prompt: "Persist me", sender, beforeSend: async () => sender });
+  await first.close();
+
+  const restarted = createAntigravityOutboundTargets(shared);
+  t.after(() => restarted.close());
+  const codexReply = await restarted.read({ target: "codex", threadId, requestId: reqId, cwd, sender });
+  assert.equal(codexReply.status, "reply_received");
+  assert.equal(codexReply.reply, "Codex survived restart");
+
+  const claudeRecovered = await restarted.read({ target: "claude", msgId, sessionId: claudeSessionId, cwd, sender });
+  assert.equal(claudeRecovered.status, "reply_received");
+  assert.equal(claudeRecovered.reply, "recovered after crash");
+  assert.equal(claudeRecovered.source, "transcript-recovery");
+
+  await assert.rejects(
+    restarted.read({ target: "claude", msgId, sessionId: crypto.randomUUID(), cwd, sender }),
+    { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" },
+  );
+
+  const dormantHistory = await restarted.read({ target: "claude", sessionId: claudeSessionId, taskId: claudeTaskId, includeTranscript: true, cwd, sender });
+  assert.equal(dormantHistory.status, "dormant");
+  assert.equal(dormantHistory.messages[0].text, "previous dormant answer");
+
+  const probe = await restarted.readiness({ sender });
+  assert.equal(probe.accounts.codex, "verified");
+  assert.equal(probe.codex.ready, 1);
+  assert.equal(probe.claude.dormant, 1);
+});
+
+test("create supports starting a new Claude Desktop session and delivering the initial prompt", async (t) => {
+  const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-create-claude-")));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const id = crypto.randomUUID();
+  const sender = { provider: "antigravity", id, conversationId: id, cwd, mode: "prompting", permissionFingerprint: "f".repeat(64) };
+  const accounts = { codex: { status: "verified", fingerprint: "a".repeat(64) }, claude: { status: "verified", fingerprint: "b".repeat(64) } };
+  const newSessionId = crypto.randomUUID();
+  const newTaskId = `local_${crypto.randomUUID()}`;
+  const msgId = crypto.randomUUID();
+  let prepared = false;
+  const peer = {
+    async start() {},
+    async sendAndWait(_socket, _text, options) {
+      await options.beforeSend();
+      await options.onPrepared?.(msgId);
+      return { msgId, delivery: { status: "sent_unconfirmed" } };
+    },
+    readDelivery(mid) { return { msgId: mid, status: "reply_received", reply: "new claude session answer" }; },
+    stop() {},
+    closed: Promise.resolve(),
+  };
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    readAccounts: () => accounts,
+    assertAccounts() {},
+    readInbound: () => ({ value: null, source: null }),
+    peerFactory: () => peer,
+    prepareClaudeStart: async () => ({
+      session: { sessionId: newSessionId, socket: "new-socket", cwd, desktop: { taskId: newTaskId, permissionClass: "prompting", permissionMode: "default" } },
+      assertReady() {},
+      onPrepared: async () => { prepared = true; },
+      onUnsent: async () => {},
+    }),
+  });
+  t.after(() => backend.close());
+  const created = await backend.create({ target: "claude", requestId: crypto.randomUUID(), cwd, prompt: "Start fresh Claude task", sender, beforeSend: async () => sender });
+  assert.equal(prepared, true);
+  assert.equal(created.newTask, true);
+  assert.equal(created.sessionId, newSessionId);
+  assert.equal(created.taskId, newTaskId);
+  assert.equal(created.msgId, msgId);
+  const reply = await backend.read({ target: "claude", msgId, sender });
+  assert.equal(reply.reply, "new claude session answer");
+});
+
+test("persistCodexReceipt prunes expired observation files and stale temporary files", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-prune-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const baseTime = 1_800_000_000_000;
+  let clock = baseTime;
+  const oldJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const recentJson = path.join(obsDir, `${crypto.randomUUID()}.json`);
+  const oldTmp = path.join(obsDir, `${crypto.randomUUID()}.json.stale.tmp`);
+  fs.writeFileSync(oldJson, "{}");
+  fs.writeFileSync(recentJson, "{}");
+  fs.writeFileSync(oldTmp, "{}");
+  const thirtyOneDaysAgo = new Date(baseTime - 31 * 24 * 60 * 60 * 1000);
+  const twoDaysAgo = new Date(baseTime - 2 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(oldJson, thirtyOneDaysAgo, thirtyOneDaysAgo);
+  fs.utimesSync(recentJson, twoDaysAgo, twoDaysAgo);
+  fs.utimesSync(oldTmp, twoDaysAgo, twoDaysAgo);
+
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    now: () => clock,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") return { result: { success: true } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  const reqId = crypto.randomUUID();
+  const sent = await backend.send({ target: "codex", threadId: f.thread.id, requestId: reqId, cwd: f.cwd, prompt: "Trigger prune", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(sent.conversationId, f.thread.id);
+  assert.equal(fs.existsSync(oldJson), false);
+  assert.equal(fs.existsSync(oldTmp), false);
+  assert.equal(fs.existsSync(recentJson), true);
+  assert.equal(fs.existsSync(path.join(obsDir, `${reqId}.json`)), true);
+});
+
+test("D3: busy, waiting, and unknown-activity Claude sessions are excluded from ready and idle filters and readiness ready counts", async (t) => {
+  const f = fixture(t);
+  const list = (status) => f.backend.list({ target: "claude", sender: f.sender, status });
+
+  assert.equal((await list("all"))[0].state, "unknown");
+  assert.equal((await list("all"))[0].ready, false);
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+  assert.equal((await list("busy")).length, 0);
+
+  f.state.sessions[0].activity = "starting";
+  assert.equal((await list("all"))[0].state, "unknown");
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+
+  f.state.sessions[0].activity = "busy";
+  assert.equal((await list("busy")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+  assert.equal((await list("idle")).length, 0);
+  const busyReadiness = await f.backend.readiness({ sender: f.sender });
+  assert.deepEqual({ idle: (await list("idle")).length, ready: busyReadiness.claude.ready }, { idle: 0, ready: 0 });
+
+  f.state.sessions[0].activity = "waiting";
+  assert.equal((await list("all"))[0].state, "waiting");
+  assert.equal((await list("busy")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+
+  f.state.sessions[0].activity = "idle";
+  assert.equal((await list("idle")).length, 1);
+  assert.equal((await list("ready")).length, 1);
+  assert.equal((await f.backend.readiness({ sender: f.sender })).claude.ready, 1);
+
+  f.desktop.permissionClass = "bypass";
+  assert.equal((await list("idle")).length, 1);
+  assert.equal((await list("ready")).length, 0);
+  const mismatchReadiness = await f.backend.readiness({ sender: f.sender });
+  assert.equal(mismatchReadiness.claude.ready, 0);
+  assert.equal(mismatchReadiness.claude.compatible, 0);
+});
+
+test("D4: listing all targets surfaces partial provider failures with diagnostic code and reason and rejects naming all failures when every provider fails", async (t) => {
+  const f = fixture(t);
+  f.state.sessions[0].activity = "idle";
+  f.state.projects = [];
+  const partialCodexDown = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(partialCodexDown.partial, true);
+  assert.equal(partialCodexDown.items.length, 1);
+  assert.equal(partialCodexDown.items[0].target, "claude");
+  assert.equal(partialCodexDown.unavailable.length, 1);
+  assert.equal(partialCodexDown.unavailable[0].source, "codex");
+  assert.match(partialCodexDown.unavailable[0].code, /^[A-Z][A-Z0-9_]+$/);
+  assert.match(partialCodexDown.unavailable[0].reason, /project/i);
+
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Claude signed out" };
+  await assert.rejects(
+    f.backend.list({ target: "all", sender: f.sender }),
+    (error) => /codex/i.test(error.message) && /claude/i.test(error.message) && Array.isArray(error.unavailable) && error.unavailable.length === 2,
+  );
+});
+
+test("S1: failed observation persistence on Codex send fails closed before dispatch and on Codex create reports non-durable tracking", async (t) => {
+  const f = fixture(t);
+  const obsDir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-obs-fail-"));
+  t.after(() => fs.rmSync(obsDir, { recursive: true, force: true }));
+  const sendReqId = crypto.randomUUID();
+  fs.mkdirSync(path.join(obsDir, `${sendReqId}.json`));
+  let dispatched = 0;
+  const backend = createAntigravityOutboundTargets({
+    env: {},
+    observationDirectory: obsDir,
+    readAccounts: () => f.accounts,
+    assertAccounts() {},
+    captureWatermark: () => ({ status: "available" }),
+    relay: {
+      async requestDesktop(name, args, options) {
+        await options.beforeSend?.();
+        if (name === "list_projects") return { result: { projects: [f.project] } };
+        if (name === "list_threads") return { result: { threads: [f.thread], pinnedThreads: [] } };
+        if (name === "read_thread") return { executorThreadId: "exec-1", result: { thread: { ...f.thread, status: { type: "idle", activeFlags: [] } }, turns: [{ id: "t1" }] } };
+        if (name === "send_message_to_thread") { dispatched++; return { result: { success: true } }; }
+        if (name === "get_creation_receipt") return { executorThreadId: "exec-1", result: { status: "completed", result: { threadId: f.thread.id, hostId: "local", firstTurn: { status: "accepted" } } } };
+        throw new Error(`Unexpected ${name}`);
+      },
+    },
+  });
+  t.after(() => backend.close());
+  await assert.rejects(
+    backend.send({ target: "codex", threadId: f.thread.id, requestId: sendReqId, cwd: f.cwd, prompt: "Must not dispatch without durable observation", sender: f.sender, beforeSend: f.beforeSend }),
+    (error) => error.deliveryState === "not_sent" && error.code === "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED",
+  );
+  assert.equal(dispatched, 0);
+
+  const createReqId = crypto.randomUUID();
+  fs.mkdirSync(path.join(obsDir, `${createReqId}.json`));
+  const created = await backend.create({ target: "codex", requestId: createReqId, cwd: f.cwd, prompt: "Created thread with blocked observation write", sender: f.sender, beforeSend: f.beforeSend });
+  assert.equal(created.codexObservationDurable, false);
+  assert.equal(created.replyObservation.code, "ANTIGRAVITY_OBSERVATION_PERSIST_FAILED");
+});
+
+test("Claude sessions of a second signed-in account are listed, read and sent to with their own account", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const other = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 902, socket: "second-socket" };
+  const contexts = new Map([
+    [f.state.sessions[0].sessionId, { account: f.accounts.claude, value: f.desktop }],
+    [other.sessionId, { account: second, value: { ...f.desktop, taskId: crypto.randomUUID(), title: "Second account", accountFingerprint: second.fingerprint } }],
+  ]);
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.sessions.push(other);
+  f.state.readContext = (session, account) => {
+    const entry = contexts.get(session.sessionId);
+    return entry.account.fingerprint === account.fingerprint ? entry.value : { status: "missing" };
+  };
+  f.state.assertAccounts = (identity) => assert.ok([f.accounts.claude.fingerprint, second.fingerprint].includes(identity.claude));
+  const rows = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.deepEqual(rows.map((row) => row.title).sort(), ["Fixture Claude", "Second account"]);
+  const { taskId } = contexts.get(other.sessionId).value;
+  const sent = await f.backend.send({ target: "claude", sessionId: other.sessionId, taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender });
+  assert.deepEqual(sent.accountContext, { claude: second.fingerprint, codex: f.accounts.codex.fingerprint });
+  assert.equal(f.state.peerCalls[0].socket, "second-socket");
+  assert.equal((await f.backend.read({ target: "claude", sessionId: other.sessionId, taskId, sender: f.sender })).title, "Second account");
+  await assert.rejects(f.backend.send({ target: "claude", sessionId: other.sessionId, taskId: f.desktop.taskId, cwd: f.cwd, prompt: "hello", sender: f.sender, beforeSend: async () => f.sender }), /identity or current account does not match/);
+  assert.equal(f.state.peerCalls.length, 1);
+});
+
+test("a dormant task is attributed to the account that saved it", async (t) => {
+  const f = fixture(t);
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const taskId = `local_${crypto.randomUUID()}`;
+  const task = { taskId, fileTaskId: taskId, isArchived: false, cliSessionId: crypto.randomUUID(), cwd: f.cwd, title: "Saved elsewhere" };
+  f.accounts.claudeProfiles = [f.accounts.claude, second];
+  f.state.assertAccounts = () => {};
+  f.state.listTasks = (account) => account.fingerprint === second.fingerprint ? [task] : [];
+  assert.equal((await f.backend.read({ target: "claude", sessionId: task.cliSessionId, taskId, sender: f.sender })).title, "Saved elsewhere");
+  assert.equal((await f.backend.list({ target: "claude", sender: f.sender, status: "dormant" })).length, 1);
+});
+
+test("multi-account Claude listing and readiness apply activity states across all profiles and isolate a failing account without hiding others", async (t) => {
+  const f = fixture(t);
+  const primary = f.accounts.claude;
+  const second = { status: "verified", fingerprint: "c".repeat(64) };
+  const idleSession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 902, socket: "second-idle", activity: "idle" };
+  const busySession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 903, socket: "second-busy", activity: "busy" };
+  const unknownSession = { ...f.state.sessions[0], sessionId: crypto.randomUUID(), pid: 904, socket: "second-unknown" };
+  const contexts = new Map([
+    [idleSession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second idle", accountFingerprint: second.fingerprint }],
+    [busySession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second busy", accountFingerprint: second.fingerprint }],
+    [unknownSession.sessionId, { ...f.desktop, taskId: crypto.randomUUID(), title: "Second unknown", accountFingerprint: second.fingerprint }],
+  ]);
+  f.accounts.claudeProfiles = [primary, second];
+  f.state.sessions = [idleSession, busySession, unknownSession];
+  f.state.readContext = (session, account) => {
+    if (account.fingerprint !== second.fingerprint) return { status: "missing" };
+    return contexts.get(session.sessionId) ?? { status: "missing" };
+  };
+  f.state.assertAccounts = (identity) => {
+    assert.equal(identity.codex, f.accounts.codex.fingerprint);
+    if (Object.hasOwn(identity, "claude")) assert.ok([primary.fingerprint, second.fingerprint].includes(identity.claude));
+  };
+  f.state.listTasks = (account) => {
+    if (account.fingerprint === primary.fingerprint) throw new Error("Primary task store unreadable");
+    return [];
+  };
+
+  const claudeOnly = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.equal(claudeOnly.partial, true);
+  assert.equal(claudeOnly.unavailable.length, 1);
+  assert.equal(claudeOnly.unavailable[0].source, "claude");
+  assert.match(claudeOnly.unavailable[0].reason, /unreadable/i);
+  const byTitle = new Map(claudeOnly.items.map((row) => [row.title, row]));
+  assert.equal(byTitle.get("Second idle").state, "idle");
+  assert.equal(byTitle.get("Second idle").ready, true);
+  assert.equal(byTitle.get("Second busy").state, "running");
+  assert.equal(byTitle.get("Second busy").ready, false);
+  assert.equal(byTitle.get("Second unknown").state, "unknown");
+  assert.equal(byTitle.get("Second unknown").ready, false);
+
+  const allTargets = await f.backend.list({ target: "all", sender: f.sender });
+  assert.equal(allTargets.partial, true);
+  assert.equal(allTargets.unavailable.length, 1);
+  assert.equal(allTargets.unavailable[0].source, "claude");
+  assert.equal(allTargets.items.some((row) => row.target === "codex"), true);
+  assert.equal(allTargets.items.filter((row) => row.target === "claude").length, 3);
+
+  const probe = await f.backend.readiness({ sender: f.sender });
+  assert.equal(probe.accounts.claude, "verified");
+  assert.equal(probe.claude.available, true);
+  assert.equal(probe.claude.partial, true);
+  assert.equal(probe.claude.total, 3);
+  assert.equal(probe.claude.idle, 1);
+  assert.equal(probe.claude.busy, 1);
+  assert.equal(probe.claude.ready, 1);
+  assert.equal(probe.claude.compatible, 3);
+  assert.equal(probe.claude.unavailable.length, 1);
+
+  f.accounts.claude = { status: "unavailable", fingerprint: null, reason: "Primary signed out" };
+  f.state.listTasks = () => [];
+  const secondaryOnly = await f.backend.list({ target: "claude", sender: f.sender });
+  assert.equal(Array.isArray(secondaryOnly), true);
+  assert.equal(secondaryOnly.length, 3);
+  const secondaryProbe = await f.backend.readiness({ sender: f.sender });
+  assert.equal(secondaryProbe.accounts.claude, "verified");
+  assert.equal(secondaryProbe.claude.ready, 1);
 });
