@@ -5,6 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runBackgroundDaemon } from "../src/background-relay-daemon.mjs";
+import { desktopRelayEnvironments, relayHostEnabled } from "../src/desktop-relay-host.mjs";
 import { BackgroundRelay, serveBackgroundRelay } from "../src/background-relay.mjs";
 import { callBackgroundRelay, relayConnection } from "../src/background-relay-client.mjs";
 import { BACKGROUND_AGENTS, configureRelay, readRelayConfiguration, relayFailure, relayPaths, writeRelayJson } from "../src/background-relay-config.mjs";
@@ -432,6 +434,39 @@ test("Windows background relay protects its real pipe before accepting authentic
   assert.equal(status.desktopRequired, false);
 });
 
+test("the running daemon hosts a Codex account that enables its relay later", { skip: process.platform !== "win32", timeout: 60000 }, async t => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "relay-daemon-")));
+  const primary = path.join(directory, ".codex");
+  const second = path.join(directory, ".codex-acc2");
+  const env = { ...process.env, AGENT_RELAY_DIRECTORY: path.join(directory, "relay"), USERPROFILE: directory, HOME: directory, CODEX_HOME: primary };
+  delete env.CODEX_BRIDGE_HARDENED;
+  const { paths, ...config } = configureRelay({ env });
+  writeRelayJson(paths.config, { ...config, providers: Object.fromEntries(BACKGROUND_AGENTS.map(name => [name, { enabled: false, executable: null }])) });
+  const started = [];
+  const stopped = [];
+  const relayHosts = { desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost({ env: hostEnv }) {
+    if (relayHostEnabled(hostEnv)) started.push(hostEnv.CODEX_HOME);
+    return { async stop() { stopped.push(hostEnv.CODEX_HOME); } };
+  } };
+  let exited;
+  const exit = new Promise(resolve => { exited = resolve; });
+  const daemon = await runBackgroundDaemon({ env, exit: exited, relayHosts });
+  t.after(async () => { daemon.stop(); await exit; fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5 }); });
+  assert.deepEqual(started, []);
+  for (const home of [primary, second]) {
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "native-relay.json"), JSON.stringify({ relayThreadId: randomUUID(), desktopTasks: true }));
+  }
+  await until(() => started.length === 2, 15000);
+  assert.deepEqual([...started].sort(), [primary, second].sort());
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.equal(started.length, 2);
+  assert.equal(daemon.relay.accepting, true);
+  daemon.stop();
+  assert.equal(await exit, 0);
+  for (const home of [primary, second]) assert.ok(stopped.includes(home));
+});
+
 test("cross-agent capacity returns an unsent error instead of deadlocking behind parent workers", async t => {
   const box = await fixture(t, { hold: true });
   await box.send({ agent: "codex" });
@@ -501,4 +536,37 @@ test("client transport keeps failed connect and interrupted authentication unsen
   t.after(() => new Promise(resolve => dropping.close(resolve)));
   await assert.rejects(callBackgroundRelay("send", { requestId: randomUUID() }, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent", sent: false });
   await assert.rejects(callBackgroundRelay("status", {}, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent" });
+});
+
+test("old finished receipts make room for new work and never block a restart", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 4 } });
+  await box.relay.initialize();
+  const ids = [];
+  for (let index = 0; index < 7; index += 1) {
+    const receipt = await box.send({ prompt: `task ${index}` });
+    ids.push(receipt.requestId);
+    await until(() => box.relay.jobs.get(receipt.requestId)?.status === "completed");
+  }
+  assert.ok(box.relay.jobs.size <= 4);
+  assert.equal(box.relay.jobs.has(ids[0]), false);
+  assert.equal(box.relay.jobs.has(ids.at(-1)), true);
+  const stored = fs.readdirSync(box.config.paths.jobs).filter(name => name.endsWith(".json"));
+  assert.equal(stored.length, box.relay.jobs.size);
+  const restarted = box.makeRelay({ maxRecords: 2 });
+  await restarted.initialize();
+  assert.ok(restarted.jobs.size <= 2);
+});
+
+test("one request ID spelled in upper and lower case runs once", async t => {
+  const f = await fixture(t);
+  await f.relay.initialize();
+  const requestId = randomUUID();
+  const actor = { kind: "local-client", id: "user" };
+  const input = { agent: "codex", cwd: f.project, prompt: "once" };
+  const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
+  const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.equal(first.requestId, requestId);
+  assert.equal(second.workerId, first.workerId);
+  await until(() => f.relay.jobs.get(requestId).status === "completed");
+  assert.equal(f.runs.length, 1);
 });

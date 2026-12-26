@@ -6,13 +6,15 @@ import { desktopDirectory } from "./desktop-workspace.mjs";
 import { sameFileIdentity } from "./file-identity.mjs";
 import { onboardingPaths } from "./project-onboarding.mjs";
 import { backupRegularConfigFile, directoryBinding, readRegularConfigFile, repositoryBinding } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const normalize = value => process.platform === "win32" ? path.normalize(value).replace(/^\\\\\?\\(?=[a-z]:\\)/i, "") : value;
 const samePath = (left, right) => path.isAbsolute(left) && path.relative(normalize(left), normalize(right)) === "";
 const stat = file => fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-const sameEntry = (left, right) => sameFileIdentity(left, right) && left.birthtimeNs === right.birthtimeNs;
+const sameEntry = (left, right) => Boolean(left && right) && sameFileIdentity(left, right);
 
 function jsonFields(text, start = 0) {
   const token = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/g;
@@ -48,11 +50,13 @@ function claudeTrust(raw, cwd, env) {
   const projects = config.projects && jsonFields(text, root.fields.get("projects"));
   const entry = directory => {
     const keys = Object.keys(config.projects ?? {}).filter(key => samePath(key, directory));
-    if (keys.length > 1) throw new Error("Ambiguous Claude workspace trust paths");
+    const canonical = directory.split(path.sep).join("/");
+    if (keys.length > 1 && (!keys.includes(canonical) || config.projects[canonical]?.hasTrustDialogAccepted !== true)) throw new Error("Ambiguous Claude workspace trust paths");
     if (!keys.length) return null;
-    const project = config.projects[keys[0]];
+    const key = keys.length > 1 ? canonical : keys[0];
+    const project = config.projects[key];
     if (!object(project)) throw new Error("Invalid Claude project entry");
-    const location = jsonFields(text, projects.fields.get(keys[0]));
+    const location = jsonFields(text, projects.fields.get(key));
     if (Object.hasOwn(project, "hasTrustDialogAccepted") && project.hasTrustDialogAccepted !== true) {
       throw new Error("Claude workspace trust was declined or is invalid");
     }
@@ -68,7 +72,7 @@ function claudeTrust(raw, cwd, env) {
   return projects ? insertField(text, projects, key, trusted) : insertField(text, root, "projects", { [key]: trusted });
 }
 
-function codexTrust(raw, cwd) {
+function codexTrust(raw, cwd, only) {
   const text = raw ?? "";
   if (/\r(?!\n)/.test(text)) throw new Error("Invalid Codex configuration line ending");
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
@@ -84,8 +88,13 @@ function codexTrust(raw, cwd) {
       projects = true;
       continue;
     }
-    if (!samePath(parts[1], cwd)) continue;
-    if (key !== undefined && key !== parts[1]) throw new Error("Ambiguous Codex workspace trust paths");
+    if (!samePath(parts[1], cwd) || only !== undefined && parts[1] !== only) continue;
+    if (key !== undefined && key !== parts[1]) {
+      if ([key, parts[1]].every((name) => codexTrust(text, cwd, name) === text)) {
+        continue;
+      }
+      throw new Error("Ambiguous Codex workspace trust paths");
+    }
     key = parts[1];
     if (value && parts.length === 3) {
       if (fields.has(parts[2])) throw new Error("Duplicate Codex project key");
@@ -161,7 +170,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
   if ((app === "claude" && !samePath(selected, configFile)) || (policyFile && samePath(selected, policyFile))) {
     throw new Error("Invalid workspace configuration path");
   }
-  const edit = app === "claude" ? claudeTrust : codexTrust;
+  const edit = app === "claude" ? claudeTrust : (text, directory) => codexTrust(text, directory);
   const result = { app, cwd: project.path, changed: false };
   const check = () => {
     const verified = recheck();
@@ -183,7 +192,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     }
   };
   const lock = file + ".bridge-setup.lock";
-  const owner = writePrivate(lock, randomUUID());
+  const owner = acquireFileLock(lock);
   const suffix = randomUUID();
   const temporary = file + ".pending-" + suffix;
   let before, pending, committed = false;
@@ -200,8 +209,8 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     }
     pending = writePrivate(temporary, text);
     verify();
-    if (!unchanged(lock, owner) || !unchanged(temporary, pending) || !unchanged(file, before)) throw new Error("Workspace settings changed concurrently");
-    fs.renameSync(temporary, file);
+    if (!owner.held() || !unchanged(temporary, pending) || !unchanged(file, before)) throw new Error("Workspace settings changed concurrently");
+    replaceFileSync(temporary, file);
     committed = true;
     verify();
     if (!unchanged(file, pending)) throw new Error("Saved workspace trust failed readback");
@@ -215,7 +224,7 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
           const restore = writePrivate(temporary, before.text);
           try {
             if (!unchanged(file, pending) || !unchanged(temporary, restore)) throw new Error("Concurrent configuration change");
-            fs.renameSync(temporary, file);
+            replaceFileSync(temporary, file);
           } finally { removeOwned(temporary, restore.identity); }
         }
       } catch { error.onboarding = { status: "partial_needs_review", remainingFiles: [file], backups: result.backup ? [result.backup] : [] }; }
@@ -223,6 +232,6 @@ export function trustDesktopWorkspace(cwd, { app, env = process.env, recheck = (
     throw error;
   } finally {
     removeOwned(temporary, pending?.identity);
-    removeOwned(lock, owner.identity);
+    owner.release();
   }
 }

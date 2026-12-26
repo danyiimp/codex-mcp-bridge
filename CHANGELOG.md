@@ -2,6 +2,420 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+## [2.15.2-csb.1] - 2026-12-26
+
+### Changed
+
+- Integrated the upstream session and worktree fixes while keeping the shared relay, fork package identity and explicit installation.
+
+## [2.15.2] - 2026-12-25
+
+### Fixed
+
+- **Antigravity handoffs now match registered Git worktrees of the same repository** in both directions (`antigravity-bridge` and `agent-bridge`), while unrelated repositories, nested separate repositories, non-root subdirectories, unregistered or tampered worktrees, and mid-flight scope changes are refused before dispatch (`not_sent`). Automatic selection without a `conversationId` stays in the exact `args.cwd` on inbound sends and the sender's exact directory on outbound sends, `create_agent_task` stays in the sender's directory, and delivery receipts stay bound to the exact sender.
+- **Antigravity prompt schema limits match Desktop behavior:** `create_antigravity_conversation` advertises a 30,000-character maximum, and `send_to_antigravity_conversation` states the 30,000-character Desktop limit (including the handoff header) while keeping the 65,536-character CLI limit.
+- **An Antigravity receipt no longer takes a progress note for the final reply.** When Antigravity ended a turn to wait for a background command or a subagent, the receipt reported `reply_received` with that note. It now follows the background work that the handoff started and returns the reply given after it. A background result that arrives in the middle of a turn no longer makes the reply ambiguous. If another message arrived while the work was still running, the reply stays unconfirmed.
+
+## [2.15.1] - 2026-12-25
+
+### Fixed
+
+- **A receipt for a new Antigravity conversation now says which model really answered.** The bridge checked the model only at creation, before Antigravity had recorded it, so `modelApplied` stayed `false` even when the requested model ran. It now reads the recorded model together with the reply, and `model` names the actual model when Antigravity used another one.
+
+## [2.15.0] - 2026-12-25
+
+### Added
+
+- **Codex and Claude can create an Antigravity Desktop conversation** with `create_antigravity_conversation`, with an optional title and model. The receipt says which model was requested and reports `modelApplied: true` only when the bridge read that model back. `plan_work` now sends Antigravity tasks this way. Restart Antigravity once after updating so that its sidecar supports this.
+- **Antigravity CLI can send work to Codex and Claude** through `agent-bridge`. The bridge verifies the installed `agy` program, its conversation and its permission mode. It reports `bypass` only when the session was started with `--dangerously-skip-permissions` and no sandbox, mode, ask rule or deny rule applies.
+- **An exited Antigravity CLI session can be resumed** by the sender that started it, in the same project, by passing its `conversationId` to `start_antigravity_cli_session`.
+- **Messages to an existing Antigravity Desktop conversation can carry a title.** They stay marked as agent messages. A model cannot be chosen there, because Antigravity allows that only for messages sent as the user.
+
+### Fixed
+
+- **Sending to Claude from Antigravity no longer needs a signed-in Codex account.**
+- **Delivery receipts stay readable when the Antigravity sidecar stops,** and `list_antigravity_deliveries` returns the stored ones as a partial result.
+- **The Claude Desktop handshake accepts a collapsed sidebar in more layouts** and still refuses to send while the window shows Claude mode, a cloud session or a ticked worktree.
+- **A pending message from a Claude-only setup no longer blocks bridge updates** until its reply arrives.
+
+## [2.14.0] - 2026-12-25
+
+### Added
+
+- **`send_to_claude_session` can start work in a second Claude Desktop window on macOS:** `claudeAccount` takes a name or fingerprint from the new `claudeAccounts` list in `list_claude_sessions`. The window must be a separate copy of the app that is already open with its own `--user-data-dir`. Without the field, the main window is used as before.
+
+### Fixed
+
+- **Starting a Claude Desktop session on macOS no longer fails with `app_unverified` when two Claude windows are open.** The bridge finds the window by its account data folder and addresses every step to that process. Sessions moved to their own windows or shown side by side no longer block it, even when one covers the Send button. It refuses an account window that is closed, two windows it cannot tell apart, and a copy that Anthropic did not sign.
+- **A copy of Claude Desktop is no longer listed as a Claude Code process** or accepted as the Claude Code CLI for background workers.
+
+## [2.13.1] - 2026-12-25
+
+### Changed
+
+- **Optional usage statistics are sent to a new service at `bridge-stats.minhspark.com`,** a Cloudflare Worker that replaces the paused previous one. Reporting is still off by default and sends the same fields: a random installation ID, UTC day, version and OS. Rows are deleted after 90 days and only totals can be read. Installations that enabled reporting need this version for their reports to arrive.
+
+### Fixed
+
+- **The "Used by" badge has a working source again:** Libraries.io started to require an API key, so the number now comes from the GitHub dependents page.
+
+## [2.13.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` can plan again after a wave or a failure:** send the same tasks with `status`, `doneBy` and `failure`. Finished tasks are not assigned again, an account that ran out is skipped for that task (`spentAccounts`), and a failed route goes last. The tool still stores nothing.
+- **A poor result is retried on a stronger model,** one tier up on the same agent, then on the next agent. When no stronger option is left, the row asks the user.
+- **Capacity:** tasks accept `size`, parallel tasks are divided over the accounts of an agent by remaining quota, and `summary.warnings` names an account planned beyond its quota. The costs are estimates and never block a task.
+- **Every row names a `fallback`** with its agent, account, model and route, or says why there is none, and `checkBeforeNext` says what to verify before the next wave.
+- **`area: "backend"` keeps backend debugging and tests on Codex** under the same rule as backend work; `area: "frontend"` uses the frontend order.
+- **The plan has a `summary`** with waves, tasks per account, estimated share and warnings.
+
+### Changed
+
+- **Some existing plans get different assignments without using any new field:** load counts per wave instead of over the whole plan, accounts of one agent share tasks by remaining quota, and critical tasks avoid an account below 20% when another is usable.
+- **`plan_work` rejects unknown task fields** and names them, so a misspelled `dependsOn` or `irreversible` no longer disappears.
+- **Tasks that change files but do not list them run apart from other writing tasks.**
+- **The id of a Claude account other than the main one now names its folder,** for example `claude-acc2`, and the text copy of the result is no longer indented.
+
+### Fixed
+
+- **An author no longer reviews its own work while another agent has quota,** whatever the load, and also for backend reviews.
+- **An account last read at 0% stays out until its reset time** even when the reading is out of date.
+- **Accounts that the conversation cannot use are named with their remaining quota** instead of being ignored, and Codex is no longer offered a Claude account that the send would refuse.
+- **Globs and absolute paths are matched to the files they cover,** so two writers of one file no longer share a wave.
+- **Antigravity is offered only when its bridge is registered and a Gemini model is available.**
+- **Review, architecture and debugging tasks never get a light model,** and a row without a model tells the agent to omit it.
+- **The `quota` field says whether readings are live, partial or unavailable,** and the largest plans no longer block the bridge for seconds.
+
+## [2.12.4] - 2026-12-25
+
+### Fixed
+
+- **An Antigravity send is no longer reported as not sent after it was accepted:** with `waitSec`, a failed sender check or receipt read after dispatch now reports `deliveryState: "unknown"` and `retrySafe: false` on `send_to_antigravity_conversation`, `start_antigravity_cli_session`, `send_to_agent_task` and `create_agent_task`, and a brief sidecar parent-check failure keeps polling and returns the last known receipt. A retry without `conversationId` whose receipt lookup loses the sidecar also reports `unknown` instead of `not_sent`.
+- **Errors returned by a running Antigravity sidecar keep their real cause:** a failure such as a locked conversation database shows its own code and message instead of `ANTIGRAVITY_SIDECAR_UNAVAILABLE`, and the request that makes the sidecar shut down receives its `not_sent` refusal before the connection closes.
+- **Codex replies are found after an uncertain send from Antigravity:** `read_agent_delivery` and `waitSec` now use the observation saved before dispatch when the outcome is unknown or the bridge stopped before saving it.
+- **Antigravity no longer picks a destination from an incomplete task list:** `send_to_agent_task` without `conversationId` stops with `ANTIGRAVITY_RECIPIENT_UNVERIFIED` and names each source it could not check. With Codex signed out, `list_agent_tasks` returns the Claude tasks as a partial result and `agent_bridge_status` reports `claude.sendBlocked`.
+- **Antigravity CLI sessions release their slots and report refused prompts honestly:** exited sessions no longer count toward the limit of four or block hot reload, a close that timed out can be retried, and a follow-up refused by a busy or closed session is recorded as not sent.
+- **Antigravity Desktop listing and long prompts:** conversations are no longer hidden by more than 100 newer ones in other projects, and a prompt whose native process cannot start on Windows is reported as not sent with advice to shorten it.
+- **Reusing an existing Codex Desktop task no longer fails when its reply receipt belongs to another Claude session or was pruned:** `delegate_to_codex` and `start_codex_thread` return the verified `threadId`, `send_to_codex_thread` keeps the `deliveryId` when a send fails after the prompt was written, and a failed rename in legacy app-server mode keeps the new thread.
+- **An MCP client that disconnects while calls are running no longer crashes the supervisor:** a late reply to the closed pipe used to end it with an unhandled `EPIPE`, which on Windows also stopped the other accepted calls.
+- **Background and native relay:** on Windows a Codex account added while the background relay is running is hosted without a restart, and the native relay no longer hangs up on a caller whose request takes longer than 30 seconds.
+- **`send_to_claude_session` with target `auto` starts a session when only another signed-in Claude account has one open in the project.**
+- **`plan_work` moves backend work to Claude whenever every Codex account is out of quota,** and to Antigravity only when Claude has no quota left either.
+- **Setup and install:** setup retries when a running Claude Code session rewrites `~/.claude.json`, a failed Codex CLI download no longer fails `npm install -g`, enabling full access keeps comments in `config.toml` and saves a backup first, and hardened mode accepts allowed roots that differ only by case on case-sensitive systems.
+
+## [2.12.3-csb.1] - 2026-12-25
+
+### Changed
+
+- Integrated the upstream multi-profile and planning changes while preserving the fork’s shared relay, explicit installation and separate account checks.
+
+## [2.12.3] - 2026-12-25
+
+### Fixed
+
+- **Empty Windows process-ancestry snapshots while `language_server` is still alive no longer stop the Antigravity sidecar with exit code `0`:** `createAntigravityParentGuard` probes whether the parent PID is still alive before classifying an empty ancestry response as parent loss, treating live-parent empty snapshots as transient inspection failures (`not_sent`) instead of permanent shutdowns.
+- **Transient Windows spawn errors no longer disable `bridge-native.exe` for the rest of a long-running sidecar process:** once a helper binary has been verified in the current process, temporary errors do not latch it off permanently, and missing private copies (`ENOENT`) clear the path cache so the next check reinstalls the helper instead of falling back to cold PowerShell C# compilation every 5 seconds.
+- **Hot-reloading the Antigravity sidecar on Windows no longer crashes immediately with `EADDRINUSE`:** `serveAntigravityDesktop` retries transient `EADDRINUSE` named-pipe binds within a bounded window while the retiring sidecar releases its pipe.
+- **Managed Antigravity sidecar definitions now use `restart_policy: "always"`:** fresh installs and automatic setup migrate legacy `"on-failure"` sidecar entries to `"always"` (while preserving explicit custom settings such as `"never"`) so Antigravity always restarts `codex-bridge` if it stops while `language_server` is running.
+
+## [2.12.2] - 2026-12-25
+
+### Fixed
+
+- **A single slow process-ancestry check no longer shuts down the Antigravity sidecar permanently:** transient inspection timeouts or helper errors refuse the active request with `not_sent`, keep the sidecar running, and reset after the next confirmed parent check. Reaching the consecutive-failure limit exits with status `1` so `on-failure` restarts the sidecar, while confirmed parent exit or PID reuse still exits cleanly with status `0`.
+- **Unreachable sidecars and unavailable providers are no longer hidden behind empty or partial lists:** `list_antigravity_conversations`, `list_antigravity_deliveries`, and `list_agent_tasks` now return `{ partial: true, items, unavailable }` naming each failed source with its diagnostic code and reason whenever another source still answers, and return an error naming all failed sources when none can be checked. `antigravity_bridge_status` with `includeSummary: true` also reports summary unavailability explicitly.
+- **Busy, waiting, or unknown-activity Claude sessions are no longer reported as `idle` or `ready`:** `list_agent_tasks` filters, `agent_bridge_status` readiness counts, and automatic destination selection now require a confirmed `idle` state and compatible permissions (`ready: true`).
+- **Durable Codex reply-observation failures and missing observation files are surfaced honestly:** `send_to_agent_task` writes the durable Codex observation binding before dispatch and stops with `not_sent` if storage fails, `create_agent_task` reports non-durable tracking when post-creation persistence fails, and `read_agent_delivery` preserves the stored delivery receipt with `ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE` recovery guidance instead of failing without the record.
+
+## [2.12.1] - 2026-12-25
+
+### Changed
+
+- **`plan_work` keeps backend work on Codex while any Codex account has quota left**, and moves it to Claude when they are all out. Before, it went to Antigravity, and could leave Codex early when quota was low or several tasks were planned at once.
+
+## [2.12.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` splits a job across Claude, Codex and Antigravity.** It assigns each task by the kind of work, the quota left on every signed-in account, and the newest suitable model that account offers. Tasks that change the same files never run at once, and reviews go to a different agent when one is available. It only plans: the calling agent then sends the work with the existing tools. Quota comes from Quota Control on the same computer; without it, tasks are assigned by fit alone.
+
+## [2.11.0] - 2026-12-24
+
+### Added
+
+- **Every signed-in Claude Desktop account can use the bridge.** A second Claude window that keeps its data in its own `Claude-<name>` folder is recognised as itself. It can send to Codex and Antigravity and receive from them, and each message stays bound to the account that owns the session. Before, only the first account was accepted.
+- **A second Codex account can be registered** with `codex-bridge-add-account <name>`, for a Codex window that keeps its data in `~/.codex-<name>`. It gets its own relay and its own entries, so the two accounts never share a connection. The command refuses a folder that is signed out or signed in to the same account.
+- **Antigravity can create Codex and Claude tasks, wait for replies, read conversation history and list earlier deliveries** (#260).
+
+## [2.10.12-csb.1] - 2026-12-24
+
+### Changed
+
+- Brought in upstream 2.10.7 through 2.10.12, including reply tracking, receipt handling and Windows helper fixes. The shared relay and separate profile registrations are preserved.
+
+## [2.10.12] - 2026-12-23
+
+### Fixed
+
+- **On Windows, the native helper could read a few bytes past a malformed permission entry** while checking who can access a private file. It now checks the size of every entry and refuses the file when one does not fit.
+
+## [2.10.11] - 2026-12-23
+
+### Fixed
+
+- **A Claude session blocked by a message lost before 2.10.10 stayed blocked after the update.** Older receipts without a send time now become `uncertain` too, so the session can receive handoffs again.
+- **A retried handoff that the other computer refused never got a final result.** It now settles as `failed`, with nothing sent, once no earlier attempt can still arrive.
+- Stopping an update with Ctrl+C removes its lock, and running the updater with `sudo` no longer creates a settings folder owned by root.
+
+## [2.10.10] - 2026-12-23
+
+### Fixed
+
+- **A handoff to another computer that was never sent showed `running` forever:** this happened when the chosen session became busy or closed just before delivery, and later handoffs then skipped that session. The receipt now says `failed` and that nothing was sent, and the session is free again. If the write may have started, the outcome stays `uncertain` as before.
+- **A handoff that the receiving Claude session refused** also stayed `running`, because the bridge stopped listening before the refusal arrived. It now listens for up to 5 seconds after sending.
+- **Two bridge processes could queue the same message twice** for a closed Claude session when both checked for duplicates at the same moment. The check and the write now happen under one lock.
+- **Retrying a handoff did nothing when SSH dropped before the other computer recorded it.** Within an hour, retrying the same request now sends it. The receiving computer still accepts each request only once.
+- **A session stayed blocked when a Claude message never arrived or its receiver stopped early:** a message still missing from an idle Claude session after a minute is now `uncertain`, and an abandoned reservation ends after 10 minutes, so later handoffs can use the session.
+- **Creating a Codex task stayed blocked after a brief account check failure**, although nothing had been created. The same request can now continue.
+- **Two updates running at once could remove the installed bridge.** A second `codex-bridge-update` now stops before changing anything, and a failed update also names the `npx` command that restores the bridge.
+- A damaged runtime copy now names the folder to delete, and on macOS a disabled Codex app-server launch agent can be installed again.
+
+## [2.10.9] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned while its agents were still working:** the bridge waited for background shell commands only. It now also waits for background agents, workflows, and agents resumed or messaged with `SendMessage`.
+- **Finished Claude replies that never came back:** the wait no longer breaks when a background task ends after a Claude restart, when an agent sends its report, when a local command such as `/model` or `/compact` runs, or when Claude Code adds a reminder after compacting the conversation.
+- **Another command's result is not used as the reply:** when an older background task finishes during the wait, its message is skipped.
+
+## [2.10.8] - 2026-12-23
+
+### Fixed
+
+- **An interim Claude message was returned as the final reply:** when Claude started a background command together with another tool call, the bridge lost track of that command and stopped at a line such as "Started the build, waiting for it". It now waits for the command to finish.
+- **Repeating an Antigravity CLI send after its session ended** returns the saved receipt. Before, it said `not_sent` even for a completed request, which invited doing the work twice.
+- **Relay settings survive a failed read:** when `native-relay.json` is briefly locked, the bridge reads it again and stops rather than saving over it. Setup also keeps a saved `desktopTasks: false` when the file is linked or cannot be read.
+- **`read_codex_thread`** now says that Desktop mode returns at most 10 turns.
+
+## [2.10.7] - 2026-12-23
+
+### Fixed
+
+- **Replies that were finished but never came back:**
+  - A Codex reply was withheld when Codex had also sent an asynchronous message or question during the same turn.
+  - A Codex reply was withheld when tool output pushed the turn past 16 MB. Only the records needed to verify the reply now count toward the limit.
+  - A Claude reply was missed when Claude used a skill, or stopped its own background command, before answering.
+  - A Codex reply in VS Code was missed when another turn was started in the same task, and the task then refused new messages.
+  - A Codex reply from another machine was reported as uncertain when it had Windows line endings or decomposed letters.
+  - A finished background Codex or Claude worker could wait until its time limit when a leftover process kept its output open.
+- **Failed handoffs now give the reason:** when Claude refuses, denies, expires or drops a message sent between machines, or Antigravity fails to deliver it, the handoff ends as failed with that reason instead of staying open or saying nothing.
+- **New Claude sessions on Windows with default settings:** opening a session no longer fails when Windows does not allow script files to run. The two PowerShell fallbacks for storage and pipe permissions start the same way.
+- **Setup and updates:**
+  - Setup tries again when another program changes a configuration file at the same moment, instead of ending the update.
+  - Setup no longer stops at an unreadable `native-relay.json`; that file is kept as a copy and replaced safely.
+  - A rollback no longer overwrites Codex settings that another program changed in the meantime.
+  - On macOS, reinstalling the launch agent waits for the previous one to stop. Before, macOS refused the new one and the service was gone.
+  - The updater finds bridge paths written in single quotes and keeps an update marked as pending when it was handed over.
+- **Background relay on Windows:** a lock left by a crash is released when its process number now belongs to an unrelated system process.
+- **Antigravity:** senders in folders with non-ASCII names are recognised without the native helper, and an existing request can be read again while four CLI sessions are open.
+- **Pairing page:** prompts of the advertised length are accepted in every language. A temporary link left by a crash no longer blocks the connector.
+- **Fleet dashboard:** the Claude Desktop app from the Microsoft Store package or on macOS is no longer listed as a Claude Code CLI session.
+- **Byte order marks:** fleet configuration and project policy files saved with one are accepted.
+- **Codex app-server on an IPv6 address:** the process that listens on `[::1]` is now found. With `localhost`, only the address that answers is used.
+- **Codex app-server on Windows in another language:** the listening process is found when `netstat` does not print `LISTENING`.
+- **Project folders with accents on macOS:** a folder with accented letters in its name is recognised in the folder panel and the trust dialog. macOS reports the same name with its letters decomposed, so the bridge treated it as a different folder.
+- **Home folder on Windows:** the bridge uses the Windows user profile, as Claude Code does, when `HOME` points somewhere else such as a network drive. Before, it found no Claude sessions. Bridge receipts and settings that were saved under `HOME` in that case are not moved.
+- **A folder that Codex saved under two spellings** no longer blocks workspace trust on Windows when both entries are trusted.
+- **npm in PowerShell:** with the optional install footer, `npm run build -- --watch` keeps its `--`. PowerShell removed it, so npm took the flag for itself.
+
+## [2.10.6-csb.1] - 2026-12-23
+
+### Changed
+
+- Integrated the upstream Windows helper and session updates while retaining the shared relay and per-profile registrations.
+
+## [2.10.6] - 2026-12-23
+
+### Fixed
+
+- **A project that Claude recorded twice was refused:** on Windows, Claude's settings can hold the same folder under two spellings, with backslashes and with forward slashes. The bridge now reads the entry Claude itself uses. Setup still refuses to write workspace trust while that entry is not accepted, and says to accept the trust prompt in Claude Code first.
+- **No more advice to retry a read that cannot succeed:** after the Claude or Codex account changed, `wait_codex_reply` explained the change and then still suggested trying again. It now only explains how to read the reply.
+
+## [2.10.5] - 2026-12-23
+
+### Fixed
+
+- **Opening a new Claude Desktop session on Windows could stop with `desktop_accessibility_unavailable`:** the window can change while the bridge reads it, for example right after "Trust this workspace?" closes. The bridge now reads the window again within the same time limit. It still never presses Send twice. Checked on a real Windows desktop with the sidebar collapsed and other sessions running beside the new one.
+- **A failed Codex turn now says why:** a turn that ended because of the usage limit, an expired sign-in, a withdrawn network permission, a safety check or a manual stop is reported with that reason. The original error text still stays out of the message.
+
+## [2.10.4] - 2026-12-23
+
+### Fixed
+
+- **A Claude error was passed on as Claude's answer:** when Claude stopped with `You've hit your 5-hour limit`, `Prompt is too long` or a sign-in error, the bridge returned that line as a normal reply. It now reports `CLAUDE_RECIPIENT_API_ERROR` with Claude's own message, says that work done before the error may already be complete, and does not suggest sending again.
+- **New Claude Desktop sessions looked stuck when Claude was out of quota:** the bridge kept reporting `CLAUDE_DESKTOP_HANDSHAKE_PENDING` and asked for another try. It now stops at once with `CLAUDE_DESKTOP_RECIPIENT_API_ERROR` and shows the limit and its reset time.
+- **Reading a Codex reply after switching accounts:** the error now says which account changed and names the Codex task to look at, instead of "another sender or account". The reply itself still stays with the account that sent the message.
+- **Status checks interrupted by a bridge restart:** a request that only reads is now reported as safe to call again. Requests that can send still say that the outcome is unknown.
+- **One extra connection attempt at the end of a relay call:** the bridge no longer starts an attempt in the last moment before the time limit.
+
+## [2.10.3] - 2026-12-23
+
+### Fixed
+
+- **Saving a task receipt could fail with `EPERM` on Windows:** Windows refuses to replace a file while another process has it open. The bridge tried 12 times with growing pauses and could miss every moment the file was free. It now tries more often with short random pauses, within about the same time limit. In a test with a file that was open almost all the time, failures went from 2 in 60 to none and the slowest save from 3 seconds to 0.3 seconds.
+
+## [2.10.2] - 2026-12-23
+
+### Fixed
+
+- **New Claude Desktop sessions failed while the sidebar was collapsed (macOS and Windows):** the Code switch is hidden with the sidebar, so the bridge refused its own draft. It now accepts the draft when the sidebar is collapsed and every other check passes.
+- **Choosing a project folder on macOS:** when the folder panel opens somewhere else, the bridge starts from the closest place in the panel's sidebar. The "Go to Folder" shortcut did not open in tests on a real Mac and is now only a fallback. Folders that macOS shows under a translated name, such as `/Users`, are recognized.
+- **New projects on macOS:** the bridge no longer waits until time runs out when "Trust this workspace?" replaces the message box, and it waits for the Trust button to become available.
+- **Clearer reasons:** when time runs out, the bridge reports the requirement that was not met, or `inspection_timeout`. `inspection_limit` now only means the window has too many elements.
+
+## [2.10.1] - 2026-12-23
+
+### Fixed
+
+- **Healthy task receipts reported as corrupt on macOS and Linux:** when one bridge process replaced a Desktop task receipt at the moment another part read it, the read could fail with `unsafe or corrupt. Do not resend creation`. The receipt was fine. The bridge now reads it again.
+
+## [2.10.0] - 2026-12-22
+
+### Changed
+
+- **Windows checks no longer start PowerShell:** the npm package now carries a small Rust program for Windows x64 and ARM64. It checks process identity, storage and pipe permissions, and lists processes and windows. Each check takes about 20 ms; starting PowerShell took 400 to 1,100 ms.
+- Installing and updating work as before. If Windows blocks the program, or none is packaged for the processor, the bridge uses PowerShell as in earlier versions. Set `CODEX_BRIDGE_NATIVE=0` to always use PowerShell. macOS and Linux are unchanged.
+- The program runs from a private copy under `~/.codex/bridge-native`, so npm can replace the package while the bridge is running.
+
+### Added
+
+- `node scripts/install-background-relay.mjs --remove` removes the background service and the Antigravity `worker-relay` entry.
+
+### Fixed
+
+- **New Claude Desktop sessions on macOS:** the folder panel can open in a location unrelated to the project, such as an external drive. The bridge now uses the panel's **Go to Folder** once to reach the project's parent folder, then selects the exact folder as before. It used to stop with `folder_path_unavailable` or `folder_panel_changed`. If selection fails, the bridge closes the panel it opened, so a retry is not blocked by `dialog_present`. A slow Mac gets 45 seconds instead of 30.
+- **Messages wrongly blocked for good:** a send or a new session that failed before anything left the bridge can now be retried with the same `requestId`. This covers a Desktop app that could not be opened, a relay that was reloading, and a message over the size limit. A send whose result is unknown is still never repeated.
+- **Possible duplicate sends:** if the signed-in account changed right after Codex accepted a message, the relay reported it as not sent. It now reports the result as unknown, so the message is not sent twice.
+- `CODEX_BRIDGE_APPROVAL_POLICY=on-failure` now means `on-request`. Codex removed that value and rejected every new thread.
+- **`list_codex_threads` with `cwd`** works again when the bridge uses the Codex app-server. Codex rejected every such request.
+- **Codex app-server turns:** after `turn/start` times out, the bridge waits for the late answer before it starts another turn, so a prompt is not run twice. A thread is no longer reported busy for good.
+- **VS Code:** a Codex send that never returned a turn ID no longer blocks the conversation. Read the reply without `turnId` to get the first turn that finished after it.
+- **Moved installs:** setup accepts its own `worker-relay` entry after Node or the package moved to another folder. It stopped with `WORKER_MCP_COLLISION` before.
+- **First install with `npm install -g`:** when one part cannot be configured, setup reports it and npm keeps the package. npm used to delete it while Claude still pointed at it. `codex-bridge-setup` still exits with an error.
+- **Codex installed by npm on Windows:** the installers use the packaged `codex.exe` instead of failing on `codex.cmd`.
+- **npm footer:** PowerShell profiles that begin with `using` or `param` keep working. A profile that is not saved as UTF-8 is refused and left unchanged.
+- **Full access setup:** `approval_policy` written as a table or dotted key is replaced. It left a `config.toml` that Codex could not read.
+- **Background relay:** the service is moved cleanly on macOS and Linux, survives a failed `systemctl enable`, and works in Windows folders with accented names. `worker-relay list` works with many long results.
+- **Files locked by another Windows program:** settings, receipts and trust files are replaced with a few retries. A lock left by a process that ended is cleared. So is a lock older than ten minutes whose process ID now belongs to another program.
+- **Updater:** it installs into the npm folder the bridge really runs from, and reports an install that did not change the version.
+- **`stop_codex_app_server` on Linux** finds `lsof` in `/usr/bin`, and says so when it is not installed.
+- **Replies after a cross-machine send:** sending work to a Claude session could remove the bridge's own reply address, so later replies did not arrive until a restart. Each connection now keeps its own address.
+- **Sessions stuck as busy:** if the receiving app restarted before its reply was read, the idle session refused every later handoff. It is released once the reply has stayed unreadable for two minutes. The original receipt stays.
+- **Background worker limit:** the relay stopped accepting work after 1,024 receipts, and could then fail to start. The oldest finished receipts are now removed.
+- **Creation refused before sending:** if the bridge stopped a new Codex task before sending it, the same `requestId` can continue. It was recorded as possibly created and blocked for good.
+- **Fleet dashboard:** a step refused because the other computer is updating or its queue is full is tried again. A job whose result can no longer be confirmed can be deleted.
+- **Settings:** the inbound policy reads Claude's managed settings from `C:\Program Files\ClaudeCode` and `managed-settings.d`, and accepts files saved with a BOM.
+- **`codex-bridge-update` on macOS and Linux:** run by its own name, it could not find npm and stopped with `UPDATE_NPM_NOT_FOUND`. It now looks where macOS and Linux keep npm, then on PATH.
+- **Installers:** they find the configuration of a Microsoft Store Claude Desktop. The npm footer no longer moves a BOM into the middle of a PowerShell profile, and repairs one it moved before. The Git Bash footer can verify the installed version.
+- **Self-update:** a failed file check no longer stops the MCP server. Windows retries when another program briefly locks the new files. A postponed update is checked every 5 seconds instead of every second.
+- The saved startup handshake is used again with clients that request a newer MCP version.
+- A VS Code connection that never answers is closed. Updating an existing managed Codex policy on Windows keeps its access rules.
+
+## [2.9.2] - 2026-12-22
+
+### Fixed
+
+- **Sending to another computer:** a prompt over 65,536 bytes is refused before anything is sent, with a message that says so. If a creation attempt stops partway and a later one fails, the receipt says `uncertain` instead of claiming nothing was created.
+- **Inbox keys on macOS and Linux:** a damaged Claude inbox key now stops the send with an error, as on Windows. It was ignored before. A missing key still works as before.
+- **Leftover locks:** a bridge process that crashed could leave a lock that blocked later work. Old locks for creating tasks, queued Claude messages and telemetry are now released.
+- **Queued Claude messages:** the same text can be sent again one hour after it was delivered. Two bridge processes can no longer update one queued message at the same time.
+- **Installers:** a failed Codex registration restores the Antigravity configuration. The macOS relay service recognizes a service disabled in `launchctl`. A Claude Desktop configuration saved with a BOM is accepted.
+- **Full access setup:** `codex-full-access` reads multi-line TOML values correctly and replaces the file in one step, so an interrupted run cannot leave it half written.
+- A failed one-time Windows task for a new session is removed, and the task expires on its own.
+
+### Changed
+
+- The bridge checks for its own updates with far fewer file reads. It compares the full installation only when the package changes, or every 30 seconds.
+- Old records are removed: desktop replies and ChatGPT connector entries after 30 days, and finished cross-machine receipts beyond the latest 1,000. Finished receipts no longer keep the prompt.
+
+### Security
+
+- Pairing a computer with the ChatGPT plugin now uses a confirmation code. The connector prints it, and the updated pairing page asks for it. A pairing link sent by someone else is not enough on its own.
+
+## [2.9.1] - 2026-12-22
+
+### Fixed
+
+- Claude sessions that Claude Desktop opens over SSH can now send work from a macOS or Linux host. They were refused with `SENDER_UNVERIFIED (task_metadata:MISSING)`, because Desktop keeps their task record on the computer that opened them. The bridge now verifies the live CLI and the SSH server that started it. Any Claude account is accepted; project scope and permission checks still apply.
+
+### Limitations
+
+- The host still needs signed-in Claude Desktop and Codex Desktop apps for native handoffs.
+- SSH sessions on a Windows host, and Antigravity sessions opened over SSH, are still refused.
+- An SSH session can send work and read replies. It cannot yet be selected as a recipient.
+
+## [2.9.0] - 2026-12-22
+
+### Added
+
+- `send_to_fleet_session` can create a new Codex Desktop task on another computer, at the project directory mapped for it, and deliver the prompt directly. No window is typed into. The sender must have verified full access.
+- The same `requestId` resumes the original creation after a timeout, a lost SSH reply or a stopped process. It never creates a second task.
+
+### Changed
+
+- **Default routing changed.** Without `sessionId`, work now goes to a new Codex task. Earlier versions picked any idle session in the project. Pass `sessionId` to continue related work in that exact session.
+- A Codex session that has used 70% of its recorded context window is treated as too long. Follow-up work goes to a new task, and the receipt names the previous session. A Claude session above that limit is reported and nothing is sent. Claude transcripts do not record the window size, so the bridge treats a session as too long only from 700,000 tokens. If the length is unknown, the session continues.
+- New work for a project mapped to several computers needs an explicit `host`. Free RAM no longer affects routing.
+
+### Limitations
+
+- The bridge cannot create a Claude session on another computer without typing into its window, so it refuses that request. Use an SSH session in Claude Desktop, choose `agent: "codex"`, or continue an open Claude session.
+
+### Upgrade
+
+Update both computers. A receiver older than 2.9.0 is asked to update before anything is created.
+
+## [2.8.4-csb.1] - 2026-12-22
+
+### Changed
+
+- Integrates upstream 2.8.2 through 2.8.4 while preserving the shared relay, package identity and explicit installation.
+
+## [2.8.4] - 2026-12-21
+
+### Fixed
+
+- Messages between existing Desktop sessions on different computers no longer require 2 GiB of free RAM. A single destination skips memory measurement. Automatic routing can still use available RAM to rank multiple computers, and missing readings no longer block delivery.
+- Update both computers to remove the session limit in both directions. Existing receipts remain readable. The router ignores `sessionMinFreeGiB`. Memory limits for queued background jobs are unchanged.
+
+## [2.8.3] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop conversations created with multiple folders now support incoming and outgoing native handoffs (#238). The first conversation folder determines the working directory. The bridge checks every folder against the saved project and compares the ordered list with live metadata before sending.
+- Antigravity Desktop 2.42 can omit all explicit policy fields for a migrated default profile. The bridge recognizes the observed migration markers and reports prompting mode. Partial policies still fail verification.
+- Delivery receipts for multi-folder conversations bind replies to the original workspace list. A change to the working directory or secondary folders prevents reply confirmation.
+- A receipt lookup now explains that a missing receipt and a receipt owned by another conversation are both unavailable to the caller. The tool description makes the send and read order explicit.
+
+### Upgrade
+
+Run `npx -y --ignore-scripts -p @minhspark/codex-mcp-bridge@latest codex-bridge-update`, then restart Antigravity Desktop to load the updated sidecar. Check `agent_bridge_status` in the existing conversation and use its primary directory for handoffs. Native approvals still apply.
+
+## [2.8.2] - 2026-12-20
+
+### Fixed
+
+- Antigravity Desktop now verifies senders in projects with multiple folders, including a parent directory and its Git repositories (#238). The bridge checks every project folder and every reported workspace path against canonical paths. The conversation's own working directory still determines where it can send.
+
+### Verification and limits
+
+Windows and macOS tests cover mixed folder types, reordered and partial workspace lists, missing optional metadata and rejection of unregistered paths. A read-only MCP check used a real two-folder Windows project with simulated host and conversation identity. The native conversation must still identify one working directory.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Reload the `agent-bridge` server or restart Antigravity Desktop, then run `agent_bridge_status` in the project and check that the sender is verified.
+
 ## [2.8.1-csb.1] - 2026-12-20
 
 ### Added

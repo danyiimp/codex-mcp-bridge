@@ -126,6 +126,20 @@ test("AI session inventory excludes dormant, foreign and duplicate sessions and 
   assert.match(inventory.note, /Antigravity/);
   assert.match(inventory.note, /Recent snapshot/);
   assert.doesNotMatch(inventory.note, /Private diagnostic/);
+
+  const olderProjectConvId = randomUUID();
+  let antigravityArgs = "not-called";
+  const manyOtherRows = Array.from({ length: 120 }, () => ({ conversationId: randomUUID(), cwd: os.tmpdir(), title: "Other", status: "CASCADE_RUN_STATUS_RUNNING" }));
+  const deepInventory = await listFleetSessions(project, {
+    codex: () => ({ rows: [] }),
+    claude: () => ({ rows: [] }),
+    antigravity: (args) => {
+      antigravityArgs = args;
+      return [...manyOtherRows, { conversationId: olderProjectConvId, cwd: project, title: "Older project task", status: "CASCADE_RUN_STATUS_RUNNING" }];
+    },
+  });
+  assert.equal(antigravityArgs, undefined);
+  assert.deepEqual(deepInventory.sessions, [{ id: olderProjectConvId, agent: "antigravity", title: "Older project task", status: "running" }]);
 });
 
 test("AI session inventory uses the mapped project on each host and rechecks permission before returning", async () => {
@@ -184,6 +198,12 @@ test("desktop window inventory handles lack of titles or an interactive session"
 test("process inventory keeps only agent, CI, dev-server and hidden code runs without leaking arguments", async () => {
   assert.equal(describeCodeProcess("explorer", "C:\\Windows\\explorer.exe"), null);
   assert.equal(describeCodeProcess("MsMpEng", ""), null);
+  assert.equal(describeCodeProcess("Claude", String.raw`"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe"`), null);
+  assert.equal(describeCodeProcess("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"), null);
+  assert.equal(describeCodeProcess("Claude", "/Users/<user>/Applications/Claude Two.app/Contents/MacOS/Claude --user-data-dir=/Users/<user>/Library/Application Support/Claude-Two"), null);
+  for (const cli of ["/Users/<user>/Library/Application Support/Claude/claude-code/2.1.0/claude.app/Contents/MacOS/claude --resume", String.raw`C:\Users\fixture\.local\bin\claude.exe`]) {
+    assert.equal(describeCodeProcess("claude", cli)?.agent, "claude");
+  }
   assert.equal(describeCodeProcess("Antigravity", "Antigravity.exe --type=renderer"), null);
   assert.equal(describeCodeProcess("pwsh", "pwsh.exe -Command \"echo secret_token=abc\""), null);
   const ci = describeCodeProcess("node", "node --test --token=supersecret test/app.test.mjs");

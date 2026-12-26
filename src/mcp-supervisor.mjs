@@ -10,7 +10,7 @@ import { isMainModule, stableInstallPath } from "./install-paths.mjs";
 import { CLIENT_CLOSE_DRAIN_MS, CLIENT_CLOSE_STOP_MS } from "./reload-control.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
-import { isManagedInstall, readCurrentInstall } from "./current-install.mjs";
+import { currentInstallFile, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
@@ -35,6 +35,15 @@ export function supervisorInterval(value, fallback) {
   if (parsed < 100) return 100;
   if (parsed > 2147483647) return 2147483647;
   return parsed;
+}
+
+export function installationMarker(files, ...roots) {
+  const watched = [...files, ...new Set(roots.filter(Boolean))].flatMap((entry, index) => index < files.length ? [entry]
+    : ["package.json", "package-lock.json", "src", path.join("node_modules", ".package-lock.json")].map((name) => path.join(entry, name)));
+  return watched.map((file) => {
+    const info = fs.statSync(file, { throwIfNoEntry: false });
+    return info ? `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : "-";
+  }).join("|");
 }
 
 export function clientToolListState(connected, current, relisted) {
@@ -138,11 +147,13 @@ class Worker {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.controlPending.delete(id); reject(new Error(`Worker ${action} timed out`)); }, timeout);
       this.controlPending.set(id, { resolve, reject, timer });
-      this.process.send({ type: "bridge:control", id, action, data }, (error) => {
-        if (!error) return;
-        const pending = this.controlPending.get(id);
-        if (pending) { clearTimeout(timer); this.controlPending.delete(id); reject(error); }
-      });
+      const refuse = (error) => {
+        if (!error || !this.controlPending.delete(id)) return;
+        clearTimeout(timer);
+        reject(error);
+      };
+      try { this.process.send({ type: "bridge:control", id, action, data }, refuse); }
+      catch (error) { refuse(error); }
     });
   }
 
@@ -193,7 +204,9 @@ export async function runSupervisor(entry, options = {}) {
     return;
   }
   const log = (message) => process.stderr.write(`[bridge-supervisor] ${message}\n`);
-  const output = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  process.stderr.on("error", () => {});
+  let outputClosed = false;
+  const output = (message) => { if (!outputClosed) process.stdout.write(`${JSON.stringify(message)}\n`); };
   const snapshot = (source, settings) => Object.assign(createReleaseSnapshot(source, settings), { sourceRoot: source });
   const workerEnv = (release) => {
     const claudeDataRoot = followed()?.claudeDataRoot;
@@ -208,6 +221,7 @@ export async function runSupervisor(entry, options = {}) {
     if (pipe) env.CODEX_APP_TOOLS_PIPE_PATH = pipe;
   }
   const pollMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_POLL_MS, 1000);
+  const inspectMs = Math.max(pollMs, supervisorInterval(env.CODEX_BRIDGE_RELOAD_INSPECT_MS, env.CODEX_BRIDGE_RELOAD_POLL_MS === undefined ? 30000 : pollMs));
   const settleMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_SETTLE_MS, 1500);
   const pruneDelayMs = supervisorInterval(env.CODEX_BRIDGE_RUNTIME_PRUNE_DELAY_MS, 60000);
   let active;
@@ -223,6 +237,8 @@ export async function runSupervisor(entry, options = {}) {
   let observedRouting = null;
   let observedAt = 0;
   let retryAt = 0;
+  let inspectAt = 0;
+  let marker = null;
   let reason = null;
   let reloads = 0;
   let recoveries = 0;
@@ -314,7 +330,10 @@ export async function runSupervisor(entry, options = {}) {
       const inFlight = worker.clientPending.size > 0 || [...reverse.values()].some((pending) => pending.worker === worker);
       for (const [id, pending] of worker.clientPending) {
         requests.delete(idKey(pending.id));
-        output(errorMessage(pending.id, `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`, { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, deliveryState: "unknown" }));
+        const readOnly = pending.method !== "tools/call" || (currentTools ?? connectedTools)?.find((tool) => tool.name === pending.tool)?.annotations?.readOnlyHint === true;
+        output(errorMessage(pending.id, readOnly ? `${error.message}. This request only reads and sent nothing. Call it again.`
+          : `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`,
+        { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, ...(readOnly ? { readOnly } : { deliveryState: "unknown" }) }));
         worker.clientPending.delete(id);
       }
       for (const [id, pending] of reverse) if (pending.worker === worker) reverse.delete(id);
@@ -426,6 +445,12 @@ export async function runSupervisor(entry, options = {}) {
       }
       return;
     }
+    const installed = installationMarker(followInstall ? [currentInstallFile(env)] : [], installRoot, active.release.sourceRoot);
+    const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
+    if (settled && installed === marker && Date.now() < inspectAt) return;
+    if (installed === marker && Date.now() < retryAt && routingConfiguration() === observedRouting) return;
+    marker = installed;
+    inspectAt = Date.now() + inspectMs;
     let source;
     let revision;
     let routing;
@@ -441,7 +466,7 @@ export async function runSupervisor(entry, options = {}) {
     const previous = active;
     try {
       const state = await previous.control("inspect");
-      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; return; }
+      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; retryAt = Date.now() + Math.min(5000, pollMs * 5); return; }
       const release = snapshot(source, { expectedRevision: revision, lease: true });
       candidate = spawn(release, routing);
       const initialized = await candidate.rpc("initialize", initializeParams);
@@ -594,6 +619,11 @@ export async function runSupervisor(entry, options = {}) {
     dispatch(message);
   }, (error) => { log(error.message); void shutdown(); });
   process.stdin.on("end", () => { void shutdown(); });
+  process.stdout.on("error", (error) => {
+    if (!outputClosed) log(`MCP client output closed: ${error.message}`);
+    outputClosed = true;
+    void shutdown();
+  });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void shutdown(); });
   const preparationStarted = performance.now();
   log(`preparing ${entry} runtime`);
@@ -622,7 +652,7 @@ export async function runSupervisor(entry, options = {}) {
     log(`answered the MCP handshake from the saved copy; worker ready after ${Math.round(performance.now() - preparationStarted)} ms`);
   }
   for (const message of queue.splice(0)) dispatch(message);
-  timer = setInterval(() => { void check(); }, pollMs);
+  timer = setInterval(() => { check().catch((error) => log(`update check failed: ${error.message}`)); }, pollMs);
   schedulePrune();
   log(`supervising ${entry}; installed updates activate after pending work completes`);
 }

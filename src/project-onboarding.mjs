@@ -3,6 +3,9 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { directoryBinding, repositoryBinding, editProjectGrant, readProjectPolicy, parseProjectPolicy, createProjectScope, readRegularConfigFile, backupRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
+import { homeDir } from "./platform.mjs";
 
 const MAX_CONFIG_BYTES = 8 * 1024 * 1024;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
@@ -13,7 +16,7 @@ export function onboardingPaths(env = process.env, { requirePolicy = true, allow
   if (env.CODEX_BRIDGE_HARDENED === "1" && !allowHardened) throw new Error("Project onboarding cannot change a hardened deployment's pinned roots.");
   const policyFile = env.CODEX_BRIDGE_PROJECT_POLICY && path.isAbsolute(env.CODEX_BRIDGE_PROJECT_POLICY) ? env.CODEX_BRIDGE_PROJECT_POLICY : null;
   if (!policyFile && requirePolicy) throw new Error("Configure the shared CODEX_BRIDGE_PROJECT_POLICY before onboarding projects.");
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const configFile = env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, ".claude.json") : path.join(home, ".claude.json");
   if (!path.isAbsolute(configFile)) throw new Error("Claude configuration directory must be absolute.");
   if (policyFile && samePath(configFile, policyFile)) throw new Error("Trust configuration and project policy must be separate files.");
@@ -44,14 +47,17 @@ function target(cwd, options) {
   return { directory, root, repo, key: root.path.split(path.sep).join("/") };
 }
 
-function trustEntry(config, project) {
+function trustEntry(config, project, inspect) {
   if (config.projects !== undefined && !object(config.projects)) throw new Error("Invalid Claude projects configuration");
   const keys = Object.keys(config.projects ?? {}).filter(k => path.isAbsolute(k) && samePath(k, project.root.path));
-  if (keys.length > 1) throw new Error("Ambiguous duplicate Claude trust paths; review them before onboarding");
-  const key = keys[0] ?? project.key;
+  const canonical = keys.includes(project.key);
+  if (keys.length > 1 && !canonical) throw new Error("Ambiguous duplicate Claude trust paths; review them before onboarding");
+  const key = canonical ? project.key : keys[0] ?? project.key;
   const entry = config.projects?.[key];
   if (entry !== undefined && !object(entry)) throw new Error("Invalid Claude project configuration");
-  return { key, trusted: entry?.hasTrustDialogAccepted === true };
+  const trusted = entry?.hasTrustDialogAccepted === true;
+  if (keys.length > 1 && !trusted && !inspect) throw new Error("Ambiguous duplicate Claude trust paths; accept the trust prompt for this project in Claude Code before onboarding");
+  return { key, trusted };
 }
 
 function denied(policy, project) {
@@ -78,7 +84,7 @@ function load(cwd, options, { inspect = false } = {}) {
   const project = target(cwd, { ...options, home: files.home });
   const configRaw = read(files.configFile);
   const config = parse(configRaw);
-  const trust = trustEntry(config, project);
+  const trust = trustEntry(config, project, inspect);
   return { files, project, configRaw, config, trust, policyRegistration: options.policyRegistration, evaluateAuthorization: options.evaluateAuthorization, ...loadPolicy(files.policyFile, project, options, inspect) };
 }
 
@@ -210,8 +216,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
   try {
     for (const file of [files.configFile + ".bridge-setup.lock", files.policyFile + ".lock"].sort()) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const fd = fs.openSync(file, "wx", 0o600);
-      locks.push({ file, fd });
+      locks.push(acquireFileLock(file));
     }
     const state = load(cwd, options);
     if (state.denials.length && !reauthorize) throw new Error("Project access was revoked. Re-onboarding does not clear a revocation; reauthorize=true requires the user's explicit request.");
@@ -250,7 +255,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
     for (const item of changes) {
       checkTarget();
       if (read(item.file) !== item.before) throw new Error("Configuration changed concurrently; no overwrite attempted");
-      fs.renameSync(item.temp, item.file);
+      replaceFileSync(item.temp, item.file);
       changed.push(item);
       options.afterWrite?.(item.file);
     }
@@ -267,7 +272,7 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
           const temp = `${item.file}.rollback-${suffix}`;
           pending.push(temp);
           fs.writeFileSync(temp, item.before, { flag: "wx", mode: 0o600 });
-          fs.renameSync(temp, item.file);
+          replaceFileSync(temp, item.file);
         }
       } catch { remaining.push(item.file); }
     }
@@ -275,6 +280,6 @@ export function prepareBridgeProject({ cwd, reauthorize = false, taskCards = fal
     throw error;
   } finally {
     for (const file of pending) { try { fs.rmSync(file, { force: true }); } catch {} }
-    for (const lock of locks.reverse()) { fs.closeSync(lock.fd); fs.rmSync(lock.file); }
+    for (const lock of locks.reverse()) lock.release();
   }
 }

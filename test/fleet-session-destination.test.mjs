@@ -23,6 +23,7 @@ function fixture(t) {
   function wrote(text) {
     assert.equal(controls.prepared.length, 1);
     controls.writes.push(text);
+    if (controls.failAfterWrite) throw Object.assign(new Error("The connection closed"), { deliveryState: "unknown" });
   }
   const api = createSessionDestinations({
     accounts: () => ({ codex: account(), claude: account() }),
@@ -36,7 +37,7 @@ function fixture(t) {
       return { result, executorThreadId: executor };
     } },
     watermark: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "available" }; },
-    observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: "native response", replySha256: digest(controls.substitute ? "another" : "native response") }; },
+    observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: controls.codexText ?? "native response", replySha256: digest(controls.substitute ? "another" : (controls.codexText ?? "native response").replace(/\r\n?/g, "\n").normalize("NFC")) }; },
     claudeAccount: account,
     claudeSessions: () => [{ sessionId: taskId, entrypoint: "claude-desktop", alive: true, pid: 11, processStart: "native-process", socket: "native-socket", cwd: controls.nativeCwd, activity: status() }],
     claudeContext: () => ({ status: "matched", accountFingerprint: account().fingerprint, taskId: "local_" + taskId, cwd: controls.nativeCwd, title: "Existing task", permissionClass: "bypass" }),
@@ -46,13 +47,14 @@ function fixture(t) {
       async sendAndWait(socket, text, options) {
         const msgId = randomUUID();
         await options.onPrepared(msgId);
-        await options.beforeSend();
+        try { await options.beforeSend(); } catch (error) { error.sent = false; throw error; }
         wrote(text);
         peerMessage = msgId;
-        return { msgId };
+        return { msgId, ...(controls.delivery && options.timeoutMs >= 1000 ? { delivery: controls.delivery } : {}) };
       },
     }),
-    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
+    now: () => Date.now() + (controls.elapsed ?? 0),
+    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.silent) return controls.arrived ? null : { status: "missing" }; if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
     antigravity: async request => {
       if (request.operation === "fleet-status") return { instanceId: controls.rotate ? randomUUID() : instanceId };
       assert.equal(request.instanceId, instanceId);
@@ -60,11 +62,13 @@ function fixture(t) {
       if (request.operation === "read") return agRow();
       if (request.operation === "send") {
         assert.equal(request.expectedProjectId, "project");
+        if (controls.busy) throw Object.assign(new Error("Conversation is busy"), { deliveryState: "not_sent" });
         wrote(request.prompt);
         assert.equal(request.cwd, controls.nativeCwd);
         sidecarReceipt = { requestId: request.requestId, conversationId: taskId, cwd: controls.nativeCwd, sender: request.sender, status: "pending" };
         return sidecarReceipt;
       }
+      if (controls.sidecarFailure) return { ...sidecarReceipt, ...controls.sidecarFailure };
       return { ...sidecarReceipt, status: "reply_received", result: { reply: "native response" }, replyObservation: { status: "reply_received", replySha256: digest(controls.substitute ? "another" : "native response") } };
     },
   });
@@ -77,6 +81,84 @@ function fixture(t) {
   }
   return { api, controls, cwd, inputFor };
 }
+
+test("a Claude API error ends the handoff with its reason", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  controls.apiError = true;
+  const input = await inputFor("codex", "claude");
+  const sent = await api.dispatchSession(input);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "failed", output: "Claude stopped with an API error" });
+});
+
+test("a message the receiving Claude session turned away ends the handoff", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  for (const status of ["refused", "denied", "expired", "dropped"]) {
+    controls.prepared.length = 0;
+    controls.delivery = { status, reason: status === "denied" ? "The user declined it" : "" };
+    const sent = await api.dispatchSession(await inputFor("codex", "claude"));
+    assert.equal(sent.status, "failed", status);
+    assert.equal(sent.output, status === "denied" ? "The user declined it" : `Claude reported this message as ${status}`);
+  }
+  controls.prepared.length = 0;
+  controls.delivery = { status: "delivered", reason: "" };
+  assert.equal((await api.dispatchSession(await inputFor("codex", "claude"))).status, "running");
+});
+
+test("a Claude message that never reached an idle session stops counting as running", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  const input = await inputFor("codex", "claude");
+  const sent = await api.dispatchSession(input);
+  const status = async () => (await api.readSessionReply({ ...input, receipt: sent.adapterReceipt })).status;
+  controls.silent = true;
+  assert.equal(await status(), "running");
+  const { sentAt, ...older } = sent.adapterReceipt;
+  assert.equal(typeof sentAt, "number");
+  assert.equal((await api.readSessionReply({ ...input, receipt: older })).status, "uncertain");
+  controls.elapsed = 61000;
+  assert.equal(await status(), "uncertain");
+  controls.busy = true;
+  assert.equal(await status(), "running");
+  Object.assign(controls, { busy: false, arrived: true });
+  assert.equal(await status(), "running");
+});
+
+test("a Codex reply keeps its text when it has CRLF line ends or decomposed letters", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  controls.codexText = "line one\r\nTie\u0302\u0301ng";
+  const input = await inputFor("claude", "codex");
+  const sent = await api.dispatchSession(input);
+  assert.deepEqual(await api.readSessionReply({ ...input, receipt: sent.adapterReceipt }), { status: "completed", output: controls.codexText });
+});
+
+for (const destination of providers) {
+  test(`a handoff to ${destination} says whether its native write started`, async t => {
+    const { api, controls, inputFor } = fixture(t);
+    const input = await inputFor("claude", destination);
+    const prepared = input.onPrepared;
+    await assert.rejects(api.dispatchSession({ ...input, onPrepared: binding => { prepared(binding); controls.busy = true; } }), error => error.nativeWriteStarted === false);
+    assert.equal(controls.prepared.length, 1);
+    assert.equal(controls.writes.length, 0);
+    Object.assign(controls, { busy: false, prepared: [], failAfterWrite: true });
+    await assert.rejects(api.dispatchSession({ ...input, requestId: randomUUID(), onPrepared: binding => controls.prepared.push(binding) }), error => error.nativeWriteStarted === undefined);
+    assert.equal(controls.writes.length, 1);
+    Object.assign(controls, { prepared: [], failAfterWrite: false });
+    const changed = () => { if (controls.writes.length > 1) throw new Error("The project grant changed"); };
+    const late = api.dispatchSession({ ...input, requestId: randomUUID(), check: changed, onPrepared: binding => controls.prepared.push(binding) });
+    await assert.rejects(late, error => error.nativeWriteStarted === undefined);
+    assert.equal(controls.writes.length, 2);
+  });
+}
+
+test("a failed Antigravity delivery carries its reason", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  const input = await inputFor("claude", "antigravity");
+  const sent = await api.dispatchSession(input);
+  const read = { ...input, receipt: sent.adapterReceipt };
+  controls.sidecarFailure = { status: "failed", reason: "Conversation is busy" };
+  assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Conversation is busy" });
+  controls.sidecarFailure = { status: "refused" };
+  assert.deepEqual(await api.readSessionReply(read), { status: "failed", output: "Antigravity did not complete this delivery" });
+});
 
 for (const source of providers) {
   for (const destination of providers) {

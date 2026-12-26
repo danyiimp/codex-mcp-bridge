@@ -5,9 +5,13 @@ import { isDeepStrictEqual } from "node:util";
 import { creationRequestHash, creationIdValid } from "./native-creation-receipts.mjs";
 import { homeDir } from "./platform.mjs";
 import { fileIdentity, sameFileIdentity } from "./file-identity.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LIMIT = 256 * 1024;
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const PENDING_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const sameFile = (left, right) => ["dev", "ino", "size", "mode", "uid", "nlink", "mtimeNs", "ctimeNs"].every(field => left[field] === right[field]);
 
 function owner(context) {
@@ -23,6 +27,7 @@ function owner(context) {
 // still passes the normal live sender, account, workspace and rollout checks.
 export class DesktopReplyReceipts {
   #boundary;
+  #prunedAt = 0;
   constructor({ directory = path.join(process.env.CODEX_HOME ?? path.join(homeDir(), ".codex"), "bridge-reply-receipts") } = {}) {
     this.directory = path.resolve(directory);
   }
@@ -48,10 +53,32 @@ export class DesktopReplyReceipts {
     // returned after rename; a crash cannot expose a partially written binding.
     const temporary = `${file}.pending`;
     const fd = fs.openSync(temporary, "wx", 0o600);
-    try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    fs.renameSync(temporary, file);
+    try {
+      try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+      replaceFileSync(temporary, file);
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      throw error;
+    }
+    this.prune();
     return id;
+  }
+
+  prune(now = Date.now()) {
+    if (now - this.#prunedAt < PRUNE_INTERVAL_MS) return;
+    this.#prunedAt = now;
+    let names;
+    try { names = fs.readdirSync(this.directory); } catch { return; }
+    for (const name of names) {
+      const pending = name.endsWith(".pending");
+      if (!pending && !(name.endsWith(".json") && ID.test(name.slice(0, -5)))) continue;
+      const file = path.join(this.directory, name);
+      try {
+        const info = fs.lstatSync(file);
+        if (info.isFile() && now - info.mtimeMs > (pending ? PENDING_RETENTION_MS : RETENTION_MS)) fs.unlinkSync(file);
+      } catch {}
+    }
   }
 
   acknowledge(id, delivered, context) {
@@ -74,7 +101,7 @@ export class DesktopReplyReceipts {
       if (!isDeepStrictEqual(this.read(id, context), previous) || this.file(id) !== file) {
         throw new Error("Reply receipt changed before acknowledgement");
       }
-      fs.renameSync(temporary, file);
+      replaceFileSync(temporary, file);
     } finally {
       try { fs.unlinkSync(temporary); }
       catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -102,8 +129,14 @@ export class DesktopReplyReceipts {
       if (current.isSymbolicLink() || !sameFile(opened, after) || !sameFile(after, current) || BigInt(length) !== opened.size) throw new Error("Reply receipt changed while reading");
       const receipt = JSON.parse(buffer.subarray(0, length).toString("utf8"));
       const expected = owner(context);
-      if (receipt.version !== 1 || receipt.deliveryId !== id || !receipt.owner ||
-          Object.keys(expected).some((key) => expected[key] !== receipt.owner[key])) throw new Error("Reply receipt belongs to another sender or account");
+      const changed = Object.keys(expected).filter((key) => expected[key] !== receipt.owner?.[key]);
+      if (receipt.version !== 1 || receipt.deliveryId !== id || changed.length) {
+        if (receipt.version === 1 && receipt.deliveryId === id && changed.length && changed.every((key) => key === "claude" || key === "codex")) {
+          const threadId = receipt.delivered?.threadId;
+          throw Object.assign(new Error(`The ${changed.map((key) => ({ claude: "Claude", codex: "Codex" })[key]).join(" and ")} account changed after this message was sent, so this receipt cannot be read from the current account. Switch back to the account that sent it${typeof threadId === "string" ? `, or inspect the task with read_codex_thread (threadId ${threadId})` : ""}`), { code: "REPLY_ACCOUNT_CHANGED" });
+        }
+        throw new Error("Reply receipt belongs to another sender or account");
+      }
       const d = receipt.delivered;
       if (d?.creationObservation) {
         const c = d.creationObservation;

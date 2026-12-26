@@ -86,7 +86,19 @@ test("enables only the owned sidecar and retains native permission configuration
   const definition = read(path.join(options.home, ".gemini/config/sidecars/codex-bridge/sidecar.json"));
   assert.equal(definition.command, node);
   assert.deepEqual(definition.args, [sidecarEntry]);
-  assert.equal(definition.restart_policy, "on-failure");
+  assert.equal(definition.restart_policy, "always");
+});
+
+test("automatic setup migrates legacy on-failure restart policy to always idempotently", () => {
+  const options = fixture();
+  const definitionPath = write(options.home, ".gemini/config/sidecars/codex-bridge/sidecar.json", {
+    command: node, args: [sidecarEntry], display_name: "Codex / Claude Antigravity Bridge", restart_policy: "on-failure",
+  });
+  write(options.home, ".gemini/config/config.json", { sidecars: { "codex-bridge": { enabled: true } } });
+  const plan = planAntigravityInstallation({ ...options, targets: ["desktop"], setup: true });
+  applyJsonEdits(plan.edits);
+  assert.equal(read(definitionPath).restart_policy, "always");
+  assert.equal(planAntigravityInstallation({ ...options, targets: ["desktop"], setup: true }).edits.length, 0);
 });
 
 test("uses a separate Claude configuration directory without changing the home configuration", () => {
@@ -109,12 +121,14 @@ test("uses a separate Claude configuration directory without changing the home c
   assert.throws(() => planAntigravityInstallation({ ...installOptions, codeConfigDir: "relative" }), /absolute/);
 });
 
-test("CLI setup uses HOME and CLAUDE_CONFIG_DIR consistently on every platform", () => {
+test("CLI setup uses the platform home and CLAUDE_CONFIG_DIR on every platform", () => {
   const options = fixture();
   const script = fileURLToPath(new URL("../scripts/install-antigravity-bridge.mjs", import.meta.url));
   const codeConfigDir = path.join(options.home, "custom-claude");
+  const unused = path.join(options.home, "unused-home");
+  const homes = process.platform === "win32" ? { USERPROFILE: options.home, HOME: unused } : { HOME: options.home, USERPROFILE: unused };
   const output = execFileSync(process.execPath, [script, "--claude", "--desktop", "--setup", "--dry-run"], {
-    env: { ...process.env, HOME: options.home, USERPROFILE: path.join(options.home, "unused-profile"), CLAUDE_CONFIG_DIR: codeConfigDir, APPDATA: options.appData },
+    env: { ...process.env, ...homes, CLAUDE_CONFIG_DIR: codeConfigDir, APPDATA: options.appData },
     encoding: "utf8", windowsHide: true, timeout: 15000,
   });
   const plan = JSON.parse(output);

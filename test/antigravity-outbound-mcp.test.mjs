@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,12 +39,12 @@ async function fixture(t, outcomes = {}) {
     return { ...JSON.parse(response.content[0].text), isError: response.isError, structuredContent: response.structuredContent, reports: response.content.slice(1).map((item) => item.text).join("\n") };
   };
   const request = { target: "codex", conversationId: crypto.randomUUID(), requestId: crypto.randomUUID(), cwd: directory, prompt: "Fixture only" };
-  return { client, call, request, identity, directory, calls, bridge, lifecycle, change: (value) => { current = value; }, beforeDispatch: (value) => { beforeDispatch = value; } };
+  return { client, call, targets, request, identity, directory, calls, bridge, lifecycle, change: (value) => { current = value; }, beforeDispatch: (value) => { beforeDispatch = value; } };
 }
 
 test("outbound MCP advertises native tools and rejects missing caller before target access", async (t) => {
   const f = await fixture(t);
-  assert.deepEqual((await f.client.listTools()).tools.map((x) => x.name).sort(), ["agent_bridge_status", "list_agent_tasks", "send_to_agent_task", "read_agent_delivery", "read_agent_task", "worker_status", "list_workers", "send_to_worker", "read_worker_delivery", "send_to_fleet_session", "read_fleet_session_delivery"].sort());
+  assert.deepEqual((await f.client.listTools()).tools.map((x) => x.name).sort(), ["plan_work", "agent_bridge_status", "list_agent_tasks", "create_agent_task", "send_to_agent_task", "read_agent_delivery", "list_agent_deliveries", "read_agent_task", "worker_status", "list_workers", "send_to_worker", "read_worker_delivery", "send_to_fleet_session", "read_fleet_session_delivery"].sort());
   f.change({ status: "unverified", reason: "Missing native metadata" });
   const status = await f.call("agent_bridge_status");
   assert.equal(status.isError, true);
@@ -181,7 +182,7 @@ test("uncertain outbound failures remain reportable and are never resent or disc
   const repeated = await f.call("send_to_agent_task", f.request);
   assert.equal(repeated.isError, true);
   assert.equal(repeated.structuredContent.diagnostic.reportId, receipt.structuredContent.diagnostic.reportId);
-  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls.filter((call) => call.prompt).length, 1);
   f.change({ ...f.identity, id: crypto.randomUUID() });
   const denied = await f.call("read_agent_delivery", { requestId: f.request.requestId });
   assert.equal(denied.isError, true);
@@ -248,4 +249,405 @@ test("outbound reload waits for dispatch, transfers state and reads durable rece
   assert.deepEqual(next.calls, []);
   await previous.bridge.reload.control("resume");
   assert.equal(previous.lifecycle.activated, 1);
+});
+
+test("outbound auto-routing, create_agent_task, and waitSec reply elevation work for Codex and Claude", async (t) => {
+  const f = await fixture(t);
+  const codexId = crypto.randomUUID();
+  const claudeId = crypto.randomUUID();
+  const claudeMsgId = crypto.randomUUID();
+  const createdId = crypto.randomUUID();
+  let codexReads = 0;
+  let claudeReads = 0;
+
+  const customTargets = {
+    list: async () => [
+      { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex A", ready: true, compatible: true },
+      { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_1", cwd: f.directory, title: "Claude A", status: "ready", ready: true, compatible: true },
+    ],
+    send: async (req) => req.target === "codex"
+      ? { status: "accepted", threadId: req.threadId, codexTracked: true }
+      : { status: "sent_unconfirmed", sessionId: req.sessionId, msgId: claudeMsgId },
+    create: async (req) => req.target === "claude"
+      ? { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_new", cwd: req.cwd, msgId: claudeMsgId, status: "sent_unconfirmed", completed: false, newTask: true }
+      : { target: "codex", threadId: createdId, conversationId: createdId, turnId: crypto.randomUUID(), cwd: req.cwd, title: req.name ?? "New", status: "accepted", completed: false, newTask: true, codexTracked: true },
+    read: async (req) => {
+      if (req.target === "codex" && req.requestId) {
+        codexReads++;
+        return codexReads >= 2
+          ? { target: "codex", threadId: req.threadId ?? createdId, status: "reply_received", completed: true, response: "codex waited reply", reply: "codex waited reply" }
+          : { target: "codex", threadId: req.threadId ?? createdId, status: "accepted", completed: false, replyObservation: { status: "pending" } };
+      }
+      if (req.target === "claude" && req.msgId) {
+        claudeReads++;
+        return claudeReads >= 2
+          ? { msgId: claudeMsgId, status: "reply_received", reply: "claude waited reply" }
+          : { msgId: claudeMsgId, status: "sent_unconfirmed" };
+      }
+      return { status: "idle" };
+    },
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b2 = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r2")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const c2 = new Client({ name: "t2", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b2.server.connect(tA);
+  await c2.connect(tB);
+  t.after(async () => { await c2.close(); await b2.close(); });
+  const call2 = async (name, args = {}) => {
+    const res = await c2.callTool({ name, arguments: args });
+    return { ...JSON.parse(res.content[0].text), isError: res.isError };
+  };
+
+  codexReads = 0;
+  const sentCodex = await call2("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto codex", waitSec: 3 });
+  assert.equal(sentCodex.conversationId, codexId);
+  assert.equal(sentCodex.status, "reply_received");
+  assert.equal(sentCodex.reply, "codex waited reply");
+
+  claudeReads = 0;
+  const sentClaude = await call2("send_to_agent_task", { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto claude", waitSec: 3 });
+  assert.equal(sentClaude.conversationId, claudeId);
+  assert.equal(sentClaude.status, "reply_received");
+  assert.equal(sentClaude.reply, "claude waited reply");
+
+  codexReads = 0;
+  const createReqId = crypto.randomUUID();
+  const created = await call2("create_agent_task", { target: "codex-desktop", requestId: createReqId, cwd: f.directory, prompt: "Build feature", name: "Feature task", waitSec: 3 });
+  assert.equal(created.status, "reply_received");
+  assert.equal(created.reply, "codex waited reply");
+  assert.equal((await call2("read_agent_delivery", { requestId: createReqId })).status, "reply_received");
+
+  const deliveriesList = await c2.callTool({ name: "list_agent_deliveries", arguments: { limit: 10 } });
+  const parsedList = JSON.parse(deliveriesList.content[0].text);
+  assert.equal(parsedList.length, 3);
+  assert.equal(parsedList.every((row) => row.status === "reply_received" && row.hasReply === true), true);
+
+  customTargets.readiness = async () => ({ accounts: { codex: "verified", claude: "verified" }, codex: { available: true, total: 1, ready: 1, canCreate: true }, claude: { available: true, total: 1, ready: 1, compatible: 1, dormant: 0 } });
+  const readyStatus = await call2("agent_bridge_status", { checkReadiness: true });
+  assert.equal(readyStatus.readiness.codex.ready, 1);
+  assert.equal(readyStatus.readiness.claude.compatible, 1);
+  assert.deepEqual(readyStatus.creatableTargets, ["codex-desktop", "claude-desktop"]);
+
+  claudeReads = 0;
+  const createdClaude = await call2("create_agent_task", { target: "claude-desktop", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "New Claude task", waitSec: 3 });
+  assert.equal(createdClaude.status, "reply_received");
+  assert.equal(createdClaude.reply, "claude waited reply");
+});
+
+test("auto-routed send retries remain idempotent after recipient turns busy and terminal API errors preserve exact diagnostic codes", async (t) => {
+  const f = await fixture(t);
+  const codexId = crypto.randomUUID();
+  const claudeId = crypto.randomUUID();
+  const apiErrMsgId = crypto.randomUUID();
+  let codexReady = true;
+  let sends = 0;
+  const customTargets = {
+    list: async () => [
+      { target: "codex", threadId: codexId, conversationId: codexId, cwd: f.directory, title: "Codex Single", ready: codexReady, compatible: true },
+      { target: "claude", sessionId: claudeId, conversationId: claudeId, taskId: "local_err", cwd: f.directory, title: "Claude Err", status: "ready", ready: true, compatible: true },
+    ],
+    send: async (req) => {
+      sends++;
+      if (req.target === "codex") {
+        codexReady = false;
+        return { status: "accepted", threadId: req.threadId, conversationId: req.threadId, codexTracked: false };
+      }
+      return { status: "sent_unconfirmed", sessionId: req.sessionId, conversationId: req.sessionId, msgId: apiErrMsgId };
+    },
+    read: async (req) => {
+      if (req.target === "claude" && req.msgId === apiErrMsgId) {
+        return { msgId: apiErrMsgId, status: "sent_unconfirmed", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", reason: "You've hit your 5-hour limit" };
+      }
+      return { status: "idle" };
+    },
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "r3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const c = new Client({ name: "t3", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b.server.connect(tA);
+  await c.connect(tB);
+  t.after(async () => { await c.close(); await b.close(); });
+  const call = async (name, args = {}) => {
+    const res = await c.callTool({ name, arguments: args });
+    return { ...JSON.parse(res.content[0].text), isError: res.isError, structuredContent: res.structuredContent };
+  };
+
+  const autoReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once", waitSec: 1 });
+  assert.equal(codexReady, false);
+  assert.equal(sends, 1);
+
+  const retryWithoutId = await call("send_to_agent_task", { target: "codex", requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithoutId.isError, undefined);
+  assert.equal(retryWithoutId.status, "accepted");
+  assert.equal(retryWithoutId.conversationId, codexId);
+
+  const retryWithId = await call("send_to_agent_task", { target: "codex", conversationId: codexId, requestId: autoReqId, cwd: f.directory, prompt: "Run once" });
+  assert.equal(retryWithId.isError, undefined);
+  assert.equal(retryWithId.status, "accepted");
+  assert.equal(sends, 1);
+
+  const errReqId = crypto.randomUUID();
+  await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  await new Promise(setImmediate);
+  const firstErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(firstErrRead.isError, true);
+  assert.equal(firstErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(firstErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(firstErrRead.structuredContent.diagnostic.retrySafe, false);
+
+  const secondErrRead = await call("read_agent_delivery", { requestId: errReqId });
+  assert.equal(secondErrRead.isError, true);
+  assert.equal(secondErrRead.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(secondErrRead.structuredContent.diagnostic.deliveryState, "unknown");
+
+  const claudeRetryWithoutId = await call("send_to_agent_task", { target: "claude", requestId: errReqId, cwd: f.directory, prompt: "Hit quota" });
+  assert.equal(claudeRetryWithoutId.isError, true);
+  assert.equal(claudeRetryWithoutId.structuredContent.diagnostic.code, "CLAUDE_RECIPIENT_API_ERROR");
+  assert.equal(claudeRetryWithoutId.conversationId, claudeId);
+});
+
+test("S2 and D3/D4 MCP: missing Codex observation receipt preserves delivery record and auto-routing rejects unknown-activity tasks", async (t) => {
+  const f = await fixture(t, {
+    send: (req) => ({ status: "accepted", threadId: req.threadId, conversationId: req.conversationId, codexTracked: true }),
+    read: () => { throw Object.assign(new Error("The native Codex observation receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" }); },
+  });
+  await f.call("send_to_agent_task", f.request);
+  await new Promise(setImmediate);
+  const receipt = await f.call("read_agent_delivery", { requestId: f.request.requestId });
+  assert.equal(receipt.isError, true);
+  assert.equal(receipt.requestId, f.request.requestId);
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.conversationId, f.request.conversationId);
+  assert.equal(receipt.nativeReceipt, null);
+  assert.match(receipt.recovery, /do not resend/i);
+  assert.equal(receipt.structuredContent.diagnostic.code, "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE");
+  assert.equal(receipt.structuredContent.diagnostic.deliveryState, "not_applicable");
+  assert.equal(receipt.structuredContent.diagnostic.retrySafe, false);
+
+  const customTargets = {
+    list: async (req) => {
+      await req.beforeSend();
+      if (req.target === "all") {
+        return { partial: true, items: [{ target: "claude", conversationId: crypto.randomUUID(), cwd: f.directory, state: "unknown", ready: false, compatible: true }], unavailable: [{ source: "codex", code: "CODEX_PROJECT_UNMATCHED", reason: "Sender project must match saved project" }] };
+      }
+      return [{ target: "claude", conversationId: crypto.randomUUID(), cwd: f.directory, state: "unknown", status: "connected", compatible: true }];
+    },
+    send: async () => assert.fail("Must not auto-route to session without ready: true"),
+    read: async () => ({ status: "idle" }),
+    close: async () => {},
+    reloadReason: () => null,
+    quiesce: async () => {},
+    exportReloadState: () => ({}),
+    restoreReloadState: () => {},
+    activate: async () => {},
+  };
+  const b = createAntigravityOutboundBridge({ targets: customTargets, resolveSender: async () => structuredClone(f.identity), deliveries: new AntigravityDeliveries(path.join(f.directory, "s2-d3")), rootPolicy: { assert() {} }, env: { HOME: f.directory, USERPROFILE: f.directory }, channel: { send() {}, on() {} } });
+  const c = new Client({ name: "s2-d3", version: "1" });
+  const [tA, tB] = InMemoryTransport.createLinkedPair();
+  await b.server.connect(tA);
+  await c.connect(tB);
+  t.after(async () => { await c.close(); await b.close(); });
+  const listed = await c.callTool({ name: "list_agent_tasks", arguments: {} });
+  const parsedListed = JSON.parse(listed.content[0].text);
+  assert.equal(parsedListed.partial, true);
+  assert.equal(parsedListed.unavailable[0].source, "codex");
+
+  const unreadySend = await c.callTool({ name: "send_to_agent_task", arguments: { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto route check" } });
+  assert.equal(unreadySend.isError, true);
+  assert.equal(unreadySend.structuredContent.diagnostic.code, "ANTIGRAVITY_RECIPIENT_MISSING");
+});
+
+test("a Codex delivery with an unknown outcome is resolved from its observation after a rejected send or a crash", async (t) => {
+  const reply = { target: "codex", status: "reply_received", completed: true, response: "CODEX REPLY", reply: "CODEX REPLY" };
+  let reads = 0;
+  const f = await fixture(t, {
+    send: () => { throw Object.assign(new Error("Relay response was lost"), { code: "EPIPE", phase: "dispatch", deliveryState: "unknown" }); },
+    read: () => ++reads < 2 ? { target: "codex", status: "accepted", completed: false, replyObservation: { status: "pending" } } : reply,
+  });
+  const sent = await f.call("send_to_agent_task", { ...f.request, waitSec: 5 });
+  assert.equal(sent.status, "reply_received");
+  assert.equal(sent.reply, "CODEX REPLY");
+  assert.equal(sent.isError, undefined);
+  assert.equal(sent.diagnostic, undefined);
+  assert.equal(reads, 2);
+  const observed = f.calls.at(-1);
+  assert.equal(observed.requestId, f.request.requestId);
+  assert.equal(observed.threadId, f.request.conversationId);
+  assert.equal(f.calls.filter((call) => call.prompt).length, 1);
+  assert.equal((await f.call("read_agent_delivery", { requestId: f.request.requestId })).status, "reply_received");
+  assert.equal(reads, 2);
+
+  const orphan = crypto.randomUUID();
+  fs.writeFileSync(path.join(f.directory, "receipts", orphan + ".json"), JSON.stringify({ requestId: orphan, digest: "d".repeat(64), status: "pending", operation: "send_to_agent_task", cwd: f.directory, sender: { provider: "antigravity", id: f.identity.id }, conversationId: f.request.conversationId, surface: "codex", createdAt: new Date().toISOString() }));
+  const recovered = await f.call("read_agent_delivery", { requestId: orphan });
+  assert.equal(recovered.status, "reply_received");
+  assert.equal(recovered.reply, "CODEX REPLY");
+  assert.equal((await f.call("list_agent_deliveries", { status: "reply_received" })).isError, undefined);
+});
+
+test("an unknown Codex delivery without a stored observation keeps its original diagnostic and does not wait", async (t) => {
+  const f = await fixture(t, {
+    send: () => { throw Object.assign(new Error("Relay response was lost"), { code: "EPIPE", phase: "dispatch", deliveryState: "unknown" }); },
+    read: () => { throw Object.assign(new Error("The native Codex observation receipt is unavailable in this bridge process"), { code: "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE" }); },
+  });
+  const started = Date.now();
+  const receipt = await f.call("send_to_agent_task", { ...f.request, waitSec: 30 });
+  assert.ok(Date.now() - started < 15000);
+  assert.equal(receipt.isError, true);
+  assert.equal(receipt.status, "unknown");
+  assert.equal(receipt.structuredContent.diagnostic.code, "EPIPE");
+  assert.equal(receipt.structuredContent.diagnostic.deliveryState, "unknown");
+  assert.equal(receipt.replyObservation.status, "unavailable");
+  assert.equal(receipt.replyObservation.code, "ANTIGRAVITY_NATIVE_RECEIPT_UNAVAILABLE");
+});
+
+test("auto-routing refuses a partial listing and names each unavailable source", async (t) => {
+  const f = await fixture(t);
+  const ready = { target: "claude", conversationId: crypto.randomUUID(), taskId: "local_1", cwd: f.directory, state: "idle", ready: true, compatible: true };
+  for (const items of [[ready], []]) {
+    f.targets.list = async () => ({ partial: true, items, unavailable: [{ source: "claude", code: "CLAUDE_ACCOUNT_UNREADABLE", reason: "Second account could not be checked" }] });
+    const sent = await f.call("send_to_agent_task", { target: "claude", requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Auto route", waitSec: 1 });
+    assert.equal(sent.isError, true);
+    assert.equal(sent.structuredContent.diagnostic.code, "ANTIGRAVITY_RECIPIENT_UNVERIFIED");
+    assert.equal(sent.structuredContent.diagnostic.deliveryState, "not_sent");
+    assert.match(sent.error, /claude \(CLAUDE_ACCOUNT_UNREADABLE\): Second account could not be checked/);
+    assert.match(sent.error, /exact conversationId/);
+  }
+  assert.deepEqual(f.calls, []);
+  const exact = await f.call("send_to_agent_task", { target: "claude", conversationId: ready.conversationId, taskId: ready.taskId, requestId: crypto.randomUUID(), cwd: f.directory, prompt: "Exact" });
+  assert.equal(exact.isError, undefined);
+});
+
+test("a failure while waiting after dispatch never reports the sent message as not sent", async (t) => {
+  const notSent = (message, code) => Object.assign(new Error(message + " No message was sent."), { code, deliveryState: "not_sent", sent: false, preflight: { status: "blocked", code, reason: message, sent: false } });
+  for (const target of ["codex", "claude"]) {
+    for (const [name, code, fail] of [
+      ["sender verification", "ANTIGRAVITY_SENDER_UNVERIFIED", (f) => { f.change({ status: "unverified", reason: "Process inspection timed out" }); }],
+      ["sender permissions", "ANTIGRAVITY_SENDER_CHANGED", (f) => { f.change({ ...f.identity, permissionFingerprint: "changed" }); }],
+      ["receipt read", "NATIVE_RELAY_UNREACHABLE", () => { throw notSent("Relay is unreachable.", "NATIVE_RELAY_UNREACHABLE"); }],
+      ["nested diagnostic", "NATIVE_RELAY_UNREACHABLE", () => { throw Object.assign(new Error("Relay is unreachable."), { diagnostic: { schemaVersion: 1, code: "NATIVE_RELAY_UNREACHABLE", deliveryState: "not_sent", reason: "Relay is unreachable." } }); }],
+    ]) {
+      for (const tool of ["send_to_agent_task", "create_agent_task"]) {
+        await t.test(target + " " + tool + " " + name, async (t) => {
+          let f;
+          let sends = 0;
+          const outcome = () => { sends++; return target === "codex" ? { status: "accepted", codexTracked: true } : { status: "sent_unconfirmed", msgId: crypto.randomUUID() }; };
+          f = await fixture(t, { send: outcome, read: () => { fail(f); return { status: target === "codex" ? "accepted" : "sent_unconfirmed" }; } });
+          f.targets.create = async () => outcome();
+          const { conversationId, ...creation } = f.request;
+          const sent = await f.call(tool, { ...(tool === "send_to_agent_task" ? f.request : creation), target, waitSec: 5 });
+          assert.equal(sends, 1);
+          assert.equal(sent.isError, true);
+          assert.equal(sent.deliveryState, "unknown");
+          const { diagnostic } = sent.structuredContent;
+          assert.equal(diagnostic.code, code);
+          assert.equal(diagnostic.phase, "receipt");
+          assert.equal(diagnostic.deliveryState, "unknown");
+          assert.equal(diagnostic.sent, null);
+          assert.equal(diagnostic.retrySafe, false);
+          assert.equal(diagnostic.ids.requestId, f.request.requestId);
+          assert.doesNotMatch(sent.error + sent.reports, /No message was sent/);
+        });
+      }
+    }
+  }
+});
+
+test("outbound MCP allows cross-worktree sends and delivery reads while keeping auto-selection and create_agent_task in sender exact directory", async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-out-mcp-wt-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+  const git = (cwd, ...args) => {
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+    const env = { ...inherited, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, ".empty-gitconfig"), GIT_TERMINAL_PROMPT: "0" };
+    return execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", ...args], { cwd, env, encoding: "utf8", stdio: "pipe", timeout: 30000 }).trim();
+  };
+  const main = path.join(root, "repo");
+  fs.mkdirSync(main, { recursive: true });
+  git(main, "init", "--quiet", "--initial-branch=main");
+  fs.writeFileSync(path.join(main, "README.md"), "mcp wt\n");
+  git(main, "add", "--", "README.md");
+  git(main, "commit", "--quiet", "-m", "init");
+  const wtAPath = path.join(main, ".claude", "worktrees", "alpha");
+  fs.mkdirSync(path.dirname(wtAPath), { recursive: true });
+  git(main, "worktree", "add", "--quiet", "--detach", wtAPath, "HEAD");
+  const wtA = fs.realpathSync.native(wtAPath);
+  const unrelated = path.join(root, "unrelated");
+  fs.mkdirSync(unrelated, { recursive: true });
+  git(unrelated, "init", "--quiet", "--initial-branch=main");
+  fs.writeFileSync(path.join(unrelated, "README.md"), "other\n");
+  git(unrelated, "add", "--", "README.md");
+  git(unrelated, "commit", "--quiet", "-m", "init");
+
+  const mainCodexId = crypto.randomUUID();
+  const wtACodexId = crypto.randomUUID();
+  let wtAReady = false;
+  const f = await fixture(t, {
+    directory: wtA,
+    send: (req) => ({ target: req.target, conversationId: req.conversationId, threadId: req.threadId, cwd: main, status: "accepted", completed: false, codexTracked: false }),
+  });
+  f.targets.list = async (req) => {
+    await req.beforeSend();
+    return [
+      { target: "codex", threadId: mainCodexId, conversationId: mainCodexId, cwd: main, title: "Main Ready", state: "idle", ready: true, compatible: true },
+      ...(wtAReady ? [{ target: "codex", threadId: wtACodexId, conversationId: wtACodexId, cwd: wtA, title: "WtA Ready", state: "idle", ready: true, compatible: true }] : []),
+    ];
+  };
+  f.targets.create = async (req) => {
+    await req.beforeSend();
+    return { target: req.target, conversationId: crypto.randomUUID(), cwd: req.cwd, status: "accepted", completed: false, newTask: true };
+  };
+
+  const reqId = crypto.randomUUID();
+  const sentToMain = await f.call("send_to_agent_task", { target: "codex", conversationId: mainCodexId, requestId: reqId, cwd: main, prompt: "Cross-worktree send" });
+  assert.equal(sentToMain.isError, undefined, JSON.stringify(sentToMain));
+  await new Promise(setImmediate);
+  const receipt = await f.call("read_agent_delivery", { requestId: reqId });
+  assert.equal(receipt.isError, undefined, JSON.stringify(receipt));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.cwd, main);
+
+  const deliveries = await f.call("list_agent_deliveries", {});
+  assert.equal(deliveries.isError, undefined, JSON.stringify(deliveries));
+  assert.equal(deliveries[0].requestId, reqId);
+
+  const readMain = await f.call("read_agent_task", { target: "codex", conversationId: mainCodexId });
+  assert.equal(readMain.isError, undefined, JSON.stringify(readMain));
+
+  const autoMissing = await f.call("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: wtA, prompt: "Auto must stay in sender directory" });
+  assert.equal(autoMissing.isError, true);
+  assert.equal(autoMissing.structuredContent.diagnostic.code, "ANTIGRAVITY_RECIPIENT_MISSING");
+  assert.equal(autoMissing.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  wtAReady = true;
+  const autoPicked = await f.call("send_to_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: wtA, prompt: "Auto picks only sender exact directory" });
+  assert.equal(autoPicked.isError, undefined, JSON.stringify(autoPicked));
+  assert.equal(autoPicked.conversationId, wtACodexId);
+
+  const createInOtherWt = await f.call("create_agent_task", { target: "codex", requestId: crypto.randomUUID(), cwd: main, prompt: "Create must stay in sender directory" });
+  assert.equal(createInOtherWt.isError, true);
+  assert.equal(createInOtherWt.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  const unrelatedSend = await f.call("send_to_agent_task", { target: "codex", conversationId: mainCodexId, requestId: crypto.randomUUID(), cwd: unrelated, prompt: "Must fail" });
+  assert.equal(unrelatedSend.isError, true);
+  assert.equal(unrelatedSend.structuredContent.diagnostic.deliveryState, "not_sent");
+
+  f.change({ ...f.identity, id: crypto.randomUUID(), cwd: main });
+  const foreignReceipt = await f.call("read_agent_delivery", { requestId: reqId });
+  assert.equal(foreignReceipt.isError, true);
+  assert.equal(foreignReceipt.structuredContent.diagnostic.code, "ANTIGRAVITY_RECEIPT_OWNER_MISMATCH");
 });

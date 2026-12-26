@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { retargetMcpServerToml } from "./codex-mcp-toml.mjs";
 import { backupRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const PRESERVED_FIELDS = ["enabled", "disabled_reason", "enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec"];
 
@@ -55,8 +56,8 @@ export function stdioMcpRegistration({ name, existing, node, entry, entryArgs = 
   return { ...plan, ...add, mode: "add" };
 }
 
-export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], env, desktopOnly }) {
-  const values = { ...existing?.transport?.env };
+export function codexMcpRegistration({ name, existing, node, entry, entryArgs = [], env, account = {}, desktopOnly }) {
+  const values = { ...existing?.transport?.env, ...account };
   for (const key of ["CLAUDE_BRIDGE_PEER_NAME", "CLAUDE_BRIDGE_PERMISSION_MODE", "CODEX_BRIDGE_DESKTOP_TASKS", "CLAUDE_DESKTOP_USER_DATA", "CODEX_BRIDGE_PROJECT_POLICY"]) {
     if (env[key] !== undefined) values[key] = env[key];
   }
@@ -93,7 +94,7 @@ function writeConfigAtomically(snapshot, next) {
     if (!current || current.dev !== snapshot.dev || current.ino !== snapshot.ino || current.contents !== snapshot.contents) {
       throw new Error("The Codex configuration changed while the installer was updating it; nothing was changed. Run the installer again.");
     }
-    fs.renameSync(temporary, snapshot.path);
+    replaceFileSync(temporary, snapshot.path);
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;
@@ -125,6 +126,7 @@ function verificationErrors(before, after, registration, ensureEnvVars, timeout)
 export function applyStdioMcpRegistration({ name, registration, existing, run, configPath, ensureEnvVars = [], defaultToolTimeoutSec }) {
   const original = readConfigSnapshot(configPath);
   let backedUp = false;
+  let written = null;
   const ensureBackup = () => {
     if (!original || backedUp) return;
     backupRegularConfigFile(original.path, `${original.path}.backup-${randomUUID()}`, original.contents, 16 * 1024 * 1024);
@@ -139,6 +141,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
     if (next === current.contents) return false;
     ensureBackup();
     writeConfigAtomically(current, next);
+    written = next;
     return true;
   };
   let mode = registration.mode;
@@ -161,6 +164,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
       ensureBackup();
       run(registration.args);
       mutated = true;
+      written = readConfigSnapshot(configPath)?.contents ?? null;
       if (!envVarsAdded || timeout != null) {
         try {
           edited = editInPlace() || edited;
@@ -176,6 +180,7 @@ export function applyStdioMcpRegistration({ name, registration, existing, run, c
   } catch (error) {
     if (!mutated) throw error;
     const current = readConfigSnapshot(configPath);
+    if (current && current.contents !== written) throw new Error(`${error.message}; another program changed the Codex configuration meanwhile, so it was left as it is. Review the ${name} entry in ${configPath}`);
     if (original === null) fs.rmSync(configPath, { force: true });
     else if (current) writeConfigAtomically(current, original.contents);
     else fs.writeFileSync(original.path, original.contents, { encoding: "utf8", mode: original.mode, flag: "wx" });

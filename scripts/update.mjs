@@ -8,7 +8,7 @@ import { installBackgroundRelay } from "./install-background-relay.mjs";
 import { readRelayConfiguration } from "../src/background-relay-config.mjs";
 import { readRelayServiceRuntime, RELAY_SERVICE_OWNER } from "../src/background-relay-service.mjs";
 import { assertPrivateRelayFile } from "../src/background-relay-storage.mjs";
-import { isMainModule } from "../src/install-paths.mjs";
+import { isMainModule, npmCliCandidates } from "../src/install-paths.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { bridgeDiagnostic, withBridgeDiagnostic } from "../src/recipient-preflight.mjs";
@@ -16,11 +16,12 @@ import { awaitBridgeRuntimes, discoverBridgeInstalls, installPrefix, probeNative
 import { newerVersion } from "../src/current-install.mjs";
 import { repairClaudeDataPin } from "../src/claude-data-pin.mjs";
 import { SETUP_INSPECTION, setupFailureSummary } from "../src/setup.mjs";
+import { acquireUpdateLock } from "../src/update-lock.mjs";
 
 const PACKAGE = "@danyiimp/codex-mcp-bridge";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANAGED_ENV = new Set(["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"]);
-const RETRY = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved.";
+const RETRY = "Run the same codex-bridge-update command again after inspecting this report. Existing work and receipts were preserved. If that command is missing, reinstall from the same verified fork release.";
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function failure(code, message, phase, cause) {
@@ -39,9 +40,8 @@ function packageVersion(root, missing = false) {
 }
 
 export function resolveUpdateNpm(env = process.env) {
-  for (const candidate of [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")]) {
+  for (const candidate of npmCliCandidates(env)) {
     try {
-      if (typeof candidate !== "string" || !path.isAbsolute(candidate)) continue;
       const resolved = fs.realpathSync.native(candidate);
       if (!/^(?:npm-cli|npm)\.js$/.test(path.basename(resolved)) || !fs.statSync(resolved).isFile()) continue;
       const metadata = JSON.parse(readRegularConfigFile(path.resolve(path.dirname(resolved), "..", "package.json"), { maxBytes: 128 * 1024 }));
@@ -66,6 +66,10 @@ function execute(command, args, { onStderrLine, ...options }) {
   });
 }
 
+function realDirectory(directory) {
+  try { return fs.realpathSync.native(directory); } catch { return directory; }
+}
+
 function inside(directory, root) {
   const relative = path.relative(root, directory);
   return relative === "" || relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -83,11 +87,12 @@ function neutralDirectory(roots, env) {
 }
 
 function handedFailure(stdout, phase) {
-  let diagnostic;
-  try { ({ diagnostic } = JSON.parse(String(stdout ?? ""))); } catch { return null; }
+  let diagnostic, pending;
+  try { ({ diagnostic, pending } = JSON.parse(String(stdout ?? ""))); } catch { return null; }
   if (typeof diagnostic?.code !== "string" || !/^UPDATE_[A-Z_]+$/.test(diagnostic.code) || typeof diagnostic.reason !== "string" || !diagnostic.reason) return null;
   const causes = (Array.isArray(diagnostic.causeCodes) ? diagnostic.causeCodes : []).filter(code => typeof code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(code));
-  return failure(diagnostic.code, diagnostic.reason, phase, causes[0] ? Object.assign(new Error("The handed-over updater reported a failure."), { code: causes[0] }) : undefined);
+  const handed = failure(diagnostic.code, diagnostic.reason, phase, causes[0] ? Object.assign(new Error("The handed-over updater reported a failure."), { code: causes[0] }) : undefined);
+  return pending === true ? Object.assign(handed, { pending: true }) : handed;
 }
 
 function childFailure(result, phase, setupCommand = false) {
@@ -242,10 +247,18 @@ export async function runUpdate({ args = [], env = process.env, platform = proce
   for (const other of discoverInstalls ? discoverInstalls({ env: childEnv, platform, exclude: [globalRoot, root] }) : []) {
     const before = packageVersion(other, true);
     if (!before || !newerVersion(version, before)) { otherInstalls.push({ root: other, version: before, updated: false }); continue; }
-    onProgress(`Updating the other bridge installation at ${other}.`);
+    const otherPrefix = installPrefix(other, platform);
     try {
-      await command([npm, "install", "--global", "--prefix", installPrefix(other, platform), `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
-      otherInstalls.push({ root: other, version: packageVersion(other, true), updated: true });
+      const target = fs.existsSync(path.join(otherPrefix, "package.json")) ? null
+        : (await command([npm, "root", "--global", "--prefix", otherPrefix], "installation", 30000)).trim();
+      if (!target || !path.isAbsolute(target) || path.relative(path.dirname(path.dirname(other)), realDirectory(target)) !== "") {
+        otherInstalls.push({ root: other, version: before, updated: false, code: "UPDATE_NOT_GLOBAL" });
+        continue;
+      }
+      onProgress(`Updating the other bridge installation at ${other}.`);
+      await command([npm, "install", "--global", "--prefix", otherPrefix, `${PACKAGE}@${version}`, "--ignore-scripts"], "installation", 600000, { ...childEnv, CODEX_BRIDGE_SKIP_SETUP: "1" });
+      const after = packageVersion(other, true);
+      otherInstalls.push({ root: other, version: after, updated: after === version, ...(after === version ? {} : { code: "UPDATE_VERSION_MISMATCH" }) });
     } catch (error) {
       otherInstalls.push({ root: other, version: before, updated: false, code: error.cause?.code ?? error.code });
     }
@@ -288,7 +301,13 @@ export function updateSummary(result) {
 }
 
 export async function runUpdateCli(args = process.argv.slice(2)) {
+  let release = null;
   try {
+    const elevated = process.env.SUDO_USER && process.env.SUDO_USER !== "root" && process.getuid?.() === 0;
+    if (process.env.CODEX_BRIDGE_UPDATE_HANDOFF !== "1" && !args.includes("--help") && !elevated) {
+      release = acquireUpdateLock();
+      if (!release) throw failure("UPDATE_IN_PROGRESS", "Another bridge update is running for this user. Nothing was changed. Wait for it to finish, then run codex-bridge-update again if it is still needed.", "preflight");
+    }
     process.chdir(neutralDirectory([ROOT], process.env));
     const result = await runUpdate({ args, onProgress: message => process.stderr.write(`${message}\n`), followLatest: true,
       discoverInstalls: discoverBridgeInstalls, verifyRuntimes: awaitBridgeRuntimes,
@@ -300,7 +319,7 @@ export async function runUpdateCli(args = process.argv.slice(2)) {
     if (args.includes("--json")) process.stdout.write(JSON.stringify({ updated: false, pending: error.pending === true, diagnostic: bridgeDiagnostic(error, options) }, null, 2) + "\n");
     else process.stderr.write(withBridgeDiagnostic({ isError: true, content: [] }, error, options).content.map(item => item.text ?? "").join("\n") + "\n");
     process.exitCode = 1;
-  }
+  } finally { release?.(); }
 }
 
 if (isMainModule(process.argv[1], import.meta.url)) {

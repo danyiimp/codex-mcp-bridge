@@ -44,7 +44,7 @@ import { remoteCodexSocketPath, remoteNativeAdapter, remoteRequestResponse } fro
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "2.15.2-csb.1";
 const log = (msg) => process.stderr.write(`[native-relay] ${msg}\n`);
 
 function hasInlineImage(item) {
@@ -299,11 +299,13 @@ export async function handleRelayRequest(
     );
   }
 
+  let dispatched = false;
   try {
     const result = await dispatch({ executorThreadId, targetThreadId, message }, {
       accountContext,
       ...(strict ? { beforeSend: () => authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", accountContext, phase: "write", expected: authorization }) } : {}),
     });
+    dispatched = true;
     if (strict) await authorize({ executorThreadId, targetThreadId, operation: "send_message_to_thread", accountContext, phase: "return", expected: authorization, result });
     if (result?.success !== true || result?.isError === true) {
       const detail = typeof result?.error === "string" ? result.error : result?.error?.message;
@@ -311,7 +313,7 @@ export async function handleRelayRequest(
     }
     return { ok: true, v: boundRequest(payload) ? ACCOUNT_RELAY_PROTOCOL_VERSION : RELAY_PROTOCOL_VERSION, targetThreadId, executorThreadId, result: result ?? null };
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 
@@ -321,6 +323,7 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       Object.keys(payload).some((key) => !["v", "operation", "arguments", "accountContext", "creationReceiptId"].includes(key))) {
     return errorResponse("RELAY_BAD_REQUEST", "expected an allowlisted Desktop operation");
   }
+  let dispatched = false;
   try {
     validateDesktopOperation(payload.operation, payload.arguments);
     if (payload.creationReceiptId !== undefined && (payload.operation !== "create_thread" || !boundRequest(payload) || !creationIdValid(payload.creationReceiptId))) throw new NativeRelayError("Invalid creation receipt binding", "RELAY_BAD_REQUEST");
@@ -367,11 +370,13 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       accountContext,
       ...(strict ? { beforeSend: () => authorize({ ...request, phase: "write", expected: authorization }) } : {}),
     });
+    dispatched = true;
     const decoded = decodeNativeToolResult(nativeResult);
     const checked = strict ? await authorize({ ...request, phase: "return", expected: authorization, result: decoded }) : null;
     if (creation) {
       await assertAccount(accountContext);
-      creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded });
+      try { creationReceipts.write({ ...creation, state: "completed", result: checked?.result ?? decoded }); }
+      catch (error) { process.stderr.write(`Could not persist the completed native creation receipt: ${error.code ?? "WRITE_FAILED"}\n`); }
     }
     return {
       ok: true,
@@ -381,11 +386,14 @@ async function handleDesktopRequest(payload, { dispatchDesktop, resolveExecutor,
       result: payload.operation === "read_thread" && hasInlineImage(checked?.result ?? decoded) ? compactThreadRead(checked?.result ?? decoded) : checked?.result ?? decoded,
     };
     } catch (error) {
-      if (creation) creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } });
+      if (creation) {
+        try { creationReceipts.write({ ...creation, state: "failed", error: { code: errorCode(error), message: error.message } }); }
+        catch (cause) { process.stderr.write(`Could not persist the failed native creation receipt: ${cause.code ?? "WRITE_FAILED"}\n`); }
+      }
       throw error;
     }
   } catch (err) {
-    return errorResponse(errorCode(err), err?.message ?? String(err), err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
+    return errorResponse(errorCode(err), err?.message ?? String(err), !dispatched && err?.sent === false && err?.reachedCompanion !== true ? false : undefined, err);
   }
 }
 
@@ -668,6 +676,7 @@ export class RelaySocketServer {
       const index = buffer.indexOf(10);
       if (index < 0) return;
       handled = true;
+      socket.setTimeout(0);
       const handler = this.#handleLine(socket, buffer.subarray(0, index).toString("utf8"));
       this.handlers.add(handler);
       void handler.catch((error) => {
@@ -716,6 +725,7 @@ export class RelaySocketServer {
       const error = responseTooLargeError("companion-to-bridge", bytes);
       line = `${JSON.stringify({ ...errorResponse(error.code, error.message, undefined, error), v: response.v })}\n`;
     }
+    socket.setTimeout(30000);
     socket.end(line);
   }
 
@@ -880,12 +890,12 @@ export function createNativeRelayLifecycle({ nativeTools, relays, log: logFn = (
   };
 }
 
-export async function probeRelayDispatch({ env = process.env, timeoutMs = 3000, accounts = readBridgeAccounts, relay = new NativeDesktopRelay({ env, socketPath: desktopTaskSocketPath(env), accountSocketPath: accountRelaySocketPath(env) }) } = {}) {
+export async function probeRelayDispatch({ env = process.env, timeoutMs = 3000, accounts = () => readBridgeAccounts({ env }), relay = new NativeDesktopRelay({ env, socketPath: desktopTaskSocketPath(env), accountSocketPath: accountRelaySocketPath(env) }) } = {}) {
   try {
     const accountContext = accountIdentity(accounts());
     const response = await relay.requestDesktop("list_projects", {}, {
       timeoutMs,
-      ...(accountContext ? { accountContext, beforeSend: () => assertAccountIdentity(accountContext) } : {}),
+      ...(accountContext ? { accountContext, beforeSend: () => assertAccountIdentity(accountContext, accounts()) } : {}),
     });
     if (!Array.isArray(response?.result?.projects)) throw new Error("Native Desktop did not return a project list");
     return { ready: true, checkedAt: new Date().toISOString(), scope: "shared-relay-native-dispatch" };
@@ -899,7 +909,7 @@ export function createRelayServers({ nativeTools, env = process.env, signalExit 
   if (hardened && !desktopTasksConfigured(env)) throw new Error("CODEX_BRIDGE_HARDENED=1 requires CODEX_BRIDGE_DESKTOP_TASKS=1; legacy relay listeners are disabled");
   const dispatch = (args, options) => nativeTools.dispatch(args, options);
   const dispatchDesktop = (args, options) => nativeTools.dispatchDesktop(args, options);
-  const shared = { signalExit, log: logFn, resolveExecutor: () => resolveRelayThreadId(env) };
+  const shared = { signalExit, log: logFn, resolveExecutor: () => resolveRelayThreadId(env), assertAccount: (identity) => assertAccountIdentity(identity, readBridgeAccounts({ env })) };
   const relay = new RelaySocketServer({ socketPath: relaySocketPath(env), dispatch, dispatchDesktop, ...shared });
   const desktopRelay = desktopTaskSocketPath(env) === relay.socketPath ? relay : new RelaySocketServer({ socketPath: desktopTaskSocketPath(env), dispatchDesktop, ...shared });
   const accountRelay = new RelaySocketServer({

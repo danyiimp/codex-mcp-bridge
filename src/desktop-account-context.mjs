@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { homeDir, claudeDesktopConfigPath } from "./platform.mjs";
 
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PACKAGE_NAME = /^Claude_[a-z0-9._-]+$/i;
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_PACKAGES = 512;
 const MAX_ROOTS = 16;
+const PROFILE_NAME = /^Claude[-_ ].+/i;
 const READ_ATTEMPTS = 4;
 const READ_RETRY_MS = 25;
 const VERSION_FIELDS = ["size", "mtimeNs", "ctimeNs", "ino", "dev"];
@@ -64,7 +66,7 @@ function retiredRoot(root, candidates) {
 function candidateRoots({ platform, env, root }) {
   const selected = root !== undefined ? root : env.CLAUDE_DESKTOP_USER_DATA;
   if (selected !== undefined) return [absoluteDirectory(selected)];
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const config = platform === "darwin" ? path.join(home, "Library", "Application Support")
     : platform === "win32" ? env.APPDATA || path.join(home, "AppData", "Roaming")
       : env.XDG_CONFIG_HOME || path.join(home, ".config");
@@ -115,11 +117,15 @@ export function resolveClaudeDesktopConfigRoot({ platform = process.platform, en
   });
   if (existing.length === 1) return existing[0];
   if (!existing.length && roots.length === 2) {
-    const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+    const home = homeDir(env);
     const ordinary = path.resolve(env.APPDATA || path.join(home, "AppData", "Roaming"), "Claude");
     return roots.find((root) => root.toLowerCase() !== ordinary.toLowerCase());
   }
   throw Object.assign(new Error("Multiple Claude Desktop data roots exist. Set CLAUDE_DESKTOP_USER_DATA to the application's active data directory, then rerun setup."), { code: "CLAUDE_DESKTOP_DATA_ROOT_AMBIGUOUS" });
+}
+
+export function activeClaudeDesktopConfigPath() {
+  return process.platform === "win32" ? path.join(resolveClaudeDesktopConfigRoot(), "claude_desktop_config.json") : claudeDesktopConfigPath();
 }
 
 function readConfig(root) {
@@ -203,4 +209,32 @@ export function readClaudeAccountContext({ platform = process.platform, env = pr
     if (!transient || attempt >= READ_ATTEMPTS) return context;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, READ_RETRY_MS);
   }
+}
+
+function profileParents({ platform, env }) {
+  const home = homeDir(env);
+  if (platform === "darwin") return [path.join(home, "Library", "Application Support")];
+  if (platform !== "win32") return [env.XDG_CONFIG_HOME || path.join(home, ".config")];
+  const packages = path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packages");
+  let entries = [];
+  try { entries = fs.readdirSync(packages, { withFileTypes: true }); } catch {}
+  return [env.APPDATA || path.join(home, "AppData", "Roaming"),
+    ...entries.filter((entry) => entry.isDirectory() && PACKAGE_NAME.test(entry.name))
+      .map((entry) => path.join(packages, entry.name, "LocalCache", "Roaming"))];
+}
+
+export function readClaudeAccountProfiles({ platform = process.platform, env = process.env, parents = profileParents({ platform, env }) } = {}) {
+  const roots = [];
+  for (const parent of parents) {
+    if (!path.isAbsolute(parent)) continue;
+    let entries;
+    try { entries = fs.readdirSync(parent, { withFileTypes: true }); }
+    catch { continue; }
+    for (const entry of entries) {
+      if (entry.isDirectory() && PROFILE_NAME.test(entry.name)) roots.push(path.join(parent, entry.name));
+    }
+  }
+  return roots.sort().slice(0, MAX_ROOTS)
+    .map((root) => readClaudeAccountContext({ platform, env, root }))
+    .filter((account) => account.status === "verified");
 }

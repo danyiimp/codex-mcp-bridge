@@ -32,6 +32,8 @@ function fixture() {
     assert.equal(started.status, 200);
     const url = new URL(started.value.pairingUrl);
     const pairing = { connectorId: id, challenge: url.searchParams.get("challenge"), issued: Number(url.searchParams.get("issued")) };
+    assert.equal((await call("/api/pair", pairing, user(owner))).status, 400);
+    pairing.confirmation = `${pairing.challenge.slice(0, 4)}-${pairing.challenge.slice(4, 8)}`.toUpperCase();
     assert.equal((await call("/api/pair", pairing, user(owner))).status, 200);
     assert.equal((await call("/agent/poll", {}, headers)).value.paired, true);
     return { id, token, headers, pairing };
@@ -137,5 +139,18 @@ test("invalid and oversized calls are rejected without queuing work", async () =
     assert.equal((await f.rpc("a", "send_to_codex_thread", { threadId: "x", prompt: "x", requestId: "invalid" })).value.result.isError, true);
     assert.equal((await f.rpc("a", "list_codex_projects", { arbitraryMethod: "execute" })).value.result.isError, true);
     assert.equal((await f.call("/mcp", { padding: "x".repeat(100001) })).status, 400);
+  } finally { f.close(); }
+});
+
+test("a prompt at the advertised length is accepted in any language", async () => {
+  const f = fixture();
+  try {
+    await f.pair("owner");
+    const prompt = "\u1ebf".repeat(48000);
+    const sent = await f.rpc("owner", "send_to_codex_thread", { threadId: "task", prompt, requestId: randomUUID() });
+    assert.equal(sent.status, 200);
+    assert.notEqual(sent.value.result.isError, true);
+    const long = await f.rpc("owner", "send_to_codex_thread", { threadId: "task", prompt: `${prompt}a`, requestId: randomUUID() });
+    assert.equal(long.value.result.isError, true);
   } finally { f.close(); }
 });

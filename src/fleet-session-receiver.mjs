@@ -4,14 +4,12 @@ import { RELAY_UUID } from "./background-relay-config.mjs";
 import { authorizedProject } from "./fleet-host.mjs";
 import { repositoryIdentity } from "./remote-codex.mjs";
 import { captureProjectScope, recheckProjectScope } from "./project-scope.mjs";
-import { fail, hash, publicResult, senderIdentity, SessionReceipts, targetIdentity, terminal, validText } from "./fleet-session-protocol.mjs";
+import { CREATE_CAPABILITY, creationRequest, fail, hash, MAX_PROMPT_BYTES, publicResult, senderIdentity, SessionReceipts, targetIdentity, targetSlot, terminal, validText } from "./fleet-session-protocol.mjs";
+import { launchSessionCreator } from "./fleet-session-creator.mjs";
 
 const byteLimit = 256 * 1024;
+const RESERVATION_MS = 10 * 60 * 1000;
 const availableMemory = () => Math.min(os.totalmem(), process.availableMemory?.() ?? os.freemem());
-const targetSlot = (cwd, target) => {
-  const { scopeFingerprint, ...identity } = targetIdentity(target);
-  return hash([cwd, identity]);
-};
 const sameTarget = (row, target) => row.agent === target.agent && row.id === target.id && row.accountFingerprint === target.accountFingerprint
   && row.taskId === target.taskId && (!target.scopeFingerprint || row.scopeFingerprint === target.scopeFingerprint);
 
@@ -22,27 +20,71 @@ function boundedOutcome(result) {
 
 async function observe(record, native, store, check) {
   const { target, sender, cwd, repository } = record.route;
-  if (hash([sender, repository, cwd, target]) !== record.owner) return;
+  if (hash([sender, repository, cwd, record.route.create ? { create: record.route.create } : target]) !== record.owner) return;
   if (!record.result?.adapterReceipt) {
     if (record.state === "reserved" && Number.isSafeInteger(record.route.receiverPid) && record.route.receiverPid > 0) {
+      let exited = Date.now() - record.route.reservedAt > RESERVATION_MS;
       try { process.kill(record.route.receiverPid, 0); }
-      catch (error) {
-        if (error.code === "ESRCH") store.update(record.id, "failed", { output: "The receiver exited before preparing a native delivery" });
-      }
+      catch (error) { exited ||= error.code === "ESRCH"; }
+      if (exited) store.update(record.id, "failed", { output: "The receiver exited before preparing a native delivery" });
     }
-    return;
+    return record.state === "uncertain" ? "uncertain" : undefined;
   }
   const result = boundedOutcome(await native.readSessionReply({ cwd, target, sender, requestId: record.id, receipt: record.result.adapterReceipt, check }));
   check();
   publicResult(record.id, target, undefined, result);
   store.update(record.id, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? record.result.adapterReceipt });
+  return result.status;
+}
+
+async function observeIdle(record, native, store, check) {
+  let status;
+  try { status = await observe(record, native, store, check); }
+  catch { status = "uncertain"; }
+  if (status === "uncertain") store.releaseUnreadable(record.id);
+  else if (status) store.readable(record.id);
+}
+
+async function handleCreation(input, { cwd, sender, check, native, store, launch }) {
+  const { requestId, prompt } = input;
+  const create = creationRequest(input.create);
+  if (!RELAY_UUID.test(requestId ?? "") || input.action === "create" && (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES || prompt.includes("\0"))) throw fail("INPUT", "Invalid session creation request");
+  if (sender.mode !== "bypass") throw fail("SENDER", "Creating a Codex session requires a verified full-access sender");
+  const owner = hash([sender, input.repository, cwd, { create }]);
+  const digest = input.action === "create" ? hash([owner, prompt]) : undefined;
+  if (!store.get(requestId, owner, digest)) {
+    if (input.action === "read") throw fail("MISSING", "The destination has no matching receipt for the original request");
+    check();
+    store.reserve(requestId, owner, digest, { create, sender, cwd, repository: input.repository, prompt });
+  }
+  let record = store.get(requestId, owner, digest);
+  if (!terminal(record.state) && !store.creatorActive(requestId)) {
+    if (record.route.target) await observe(record, native, store, check);
+    else if (record.state === "reserved") {
+      const token = store.claimCreator(requestId);
+      if (token) {
+        try { await launch({ requestId, token }); }
+        catch {
+          store.update(requestId, "failed", { output: "The session creator could not start in the signed-in desktop session. The work was not delivered." });
+          store.releaseCreation(requestId, token);
+        }
+      } else if (!store.creatorActive(requestId)) {
+        store.update(requestId, "uncertain", { output: "The session creator stopped before confirming a new session. Check that a user is signed in to the desktop of the receiving computer, then inspect its newest session before sending this work again." });
+      }
+    }
+  }
+  check();
+  record = store.get(requestId, owner);
+  const active = !terminal(record.state) && store.creatorActive(requestId);
+  return publicResult(requestId, { agent: create.agent, id: record.route.target?.id ?? null }, undefined,
+    { status: active || record.state === "reserved" ? "running" : record.state, output: active ? undefined : record.result?.output });
 }
 
 export async function handleFleetSessionRequest(input, { authorize = authorizedProject, identify = repositoryIdentity,
   capture = captureProjectScope, recheck = recheckProjectScope, freeBytes = availableMemory,
-  adapters, receipts = () => new SessionReceipts("receiver"), env = process.env } = {}) {
+  adapters, launch = launchSessionCreator, receipts = () => new SessionReceipts("receiver"), env = process.env } = {}) {
   if (env.AGENT_RELAY_TOKEN || env.AGENT_RELAY_WORKER_ID || env.AGENT_RELAY_ENDPOINT) throw fail("OPERATOR", "A scoped worker cannot receive native session handoffs");
-  if (input?.version !== 1 || !RELAY_UUID.test(input.nonce ?? "") || !["inspect", "send", "read"].includes(input.action)
+  if (input?.version !== 1 || !RELAY_UUID.test(input.nonce ?? "") || !["inspect", "create", "send", "read"].includes(input.action)
     || !validText(input.cwd, 4096) || !path.isAbsolute(input.cwd) || !validText(input.repository, 4096)) throw fail("INPUT", "Invalid fleet session frame");
   const cwd = authorize(input.cwd);
   const scope = capture(cwd, cwd);
@@ -53,6 +95,12 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
   check();
   const native = adapters ?? await import("./fleet-session-destination.mjs");
   const sender = senderIdentity(input.sender);
+  if (input.action === "create" || input.action === "read" && input.create !== undefined) {
+    const store = receipts();
+    try { return await handleCreation(input, { cwd, sender, check, native, store, launch }); }
+    finally { store.close(); }
+  }
+  if (input.action === "inspect" && input.create === true) return { targets: [], capabilities: [CREATE_CAPABILITY], requiresMinFreeBytes: false };
   if (input.action === "inspect") {
     const { sessions } = await native.listSessionTargets(cwd, { sender });
     check();
@@ -62,19 +110,28 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
       const keys = idle.map(row => targetSlot(cwd, row));
       const previous = store.claimIdleChecks(keys).filter(record => record.route.cwd === cwd && record.route.repository === input.repository
         && idle.some(row => sameTarget(row, record.route.target)));
-      await Promise.allSettled(previous.map(record => observe(record, native, store, check)));
+      await Promise.allSettled(previous.map(record => observeIdle(record, native, store, check)));
       check();
       const occupied = store.occupied();
       const targets = idle.filter(row => !occupied.has(targetSlot(cwd, row)))
-        .map(row => ({ ...targetIdentity(row), status: "idle", title: String(row.title ?? "").slice(0, 256) }));
-      return { freeBytes: freeBytes(), targets: targets.slice(0,100) };
+        .filter(row => input.sessionId === undefined || row.id === input.sessionId)
+        .map(row => ({ ...targetIdentity(row), status: "idle", title: String(row.title ?? "").slice(0, 256),
+          ...(input.sessionId === undefined ? {} : { length: native.sessionLength?.(row) ?? { status: "unknown" } }) }));
+      const result = { targets: targets.slice(0,100), capabilities: [CREATE_CAPABILITY], requiresMinFreeBytes: false };
+      if (input.includeFreeBytes !== false) {
+        try {
+          const available = freeBytes();
+          if (Number.isSafeInteger(available) && available >= 0) result.freeBytes = available;
+        } catch {}
+      }
+      return result;
     } finally { store.close(); }
   }
   const target = targetIdentity(input.target);
   const requestId = input.requestId;
   if (!RELAY_UUID.test(requestId ?? "") || input.action === "send" && (typeof input.prompt !== "string"
-      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > 128 * 1024 || !Number.isSafeInteger(input.minFreeBytes) || input.minFreeBytes < 1)) {
-    throw fail("INPUT", "Invalid session request or RAM threshold");
+      || !input.prompt.trim() || Buffer.byteLength(input.prompt) > MAX_PROMPT_BYTES)) {
+    throw fail("INPUT", "Invalid session request");
   }
   const owner = hash([sender, input.repository, cwd, target]);
   const digest = input.action === "send" ? hash([owner, input.prompt]) : undefined;
@@ -84,17 +141,17 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
     let record = store.get(requestId, owner, digest);
     if (!record && input.action === "read") throw fail("MISSING", "The destination has no matching receipt for the original request");
     if (!record) {
-      if (freeBytes() < input.minFreeBytes) throw fail("MEMORY", "The receiving computer is now below the minimum available RAM");
       const { sessions } = await native.listSessionTargets(cwd, { sender });
       check();
-      if (!sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
-      const fresh = store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid }, targetSlot(cwd, target));
+      record = store.get(requestId, owner, digest);
+      if (!record && !sessions.some(row => row.status === "idle" && sameTarget(row, target))) throw fail("BUSY", "The selected AI session is no longer ready under its original identity");
+      const fresh = !record && store.reserve(requestId, owner, digest, { target, sender, cwd, repository: input.repository, receiverPid: process.pid, reservedAt: Date.now() }, targetSlot(cwd, target));
       if (fresh) {
         let prepared;
         const onPrepared = receipt => {
           check();
-          if (freeBytes() < input.minFreeBytes) throw fail("MEMORY", "Available RAM dropped before dispatch");
           store.update(requestId, "uncertain", { adapterReceipt: receipt });
+          if (store.get(requestId, owner).state !== "uncertain") throw fail("EXPIRED", "This handoff expired before delivery");
           prepared = receipt;
         };
         try {
@@ -104,8 +161,8 @@ export async function handleFleetSessionRequest(input, { authorize = authorizedP
           publicResult(requestId, target, undefined, result);
           store.update(requestId, result.status, { output: result.output, adapterReceipt: result.adapterReceipt ?? prepared });
         } catch (error) {
-          const state = prepared || error.deliveryState === "unknown" ? "uncertain" : "failed";
-          store.update(requestId, state, { adapterReceipt: prepared, output: state === "failed" ? String(error.message).slice(0, 512) : undefined });
+          const state = error.nativeWriteStarted !== false && (prepared || error.deliveryState === "unknown") ? "uncertain" : "failed";
+          store.update(requestId, state, { adapterReceipt: prepared, output: state === "failed" ? ("Nothing was sent. " + error.message).slice(0, 512) : undefined });
         }
         check();
         return status(store.get(requestId, owner));

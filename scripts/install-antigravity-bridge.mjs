@@ -8,8 +8,10 @@ import { applyStdioMcpRegistration, CODEX_MCP_TIMEOUT_MS, readCodexMcpServer, st
 import { bridgeEntrypointConflict, isBridgeSource, isMainModule, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
 import { backupRegularConfigFile } from "../src/project-policy.mjs";
 import { homeDir, resolveCodexBin, spawnEnv } from "../src/platform.mjs";
+import { codexAccountName } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
 
 const NAME = "antigravity-bridge";
 const SIDECAR = "codex-bridge";
@@ -20,7 +22,7 @@ function object(value, label) {
   return value;
 }
 
-function snapshot(file, jsonLabel) {
+export function snapshot(file, jsonLabel) {
   let descriptor;
   try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
   catch (error) {
@@ -53,6 +55,19 @@ function snapshot(file, jsonLabel) {
     }
     return { file, text, value, ...(jsonLabel ? { jsonLabel } : {}), mode: opened.mode & 0o777, dev: opened.dev, ino: opened.ino };
   } finally { fs.closeSync(descriptor); }
+}
+
+export function planOutboundCodexAccount({ home, root, node, name, codexHome }) {
+  const original = snapshot(path.join(home, ".gemini", "config", "mcp_config.json"));
+  if (original.text === null) return null;
+  const value = structuredClone(original.value);
+  if (value.mcpServers !== undefined) object(value.mcpServers, "Antigravity mcpServers");
+  const entry = `${OUTBOUND}-${name}`;
+  const existing = value.mcpServers?.[entry];
+  ownEntry(existing, path.join(root, "src", "antigravity-outbound-bridge.mjs"), `Antigravity ${entry}`, true, true, node);
+  value.mcpServers ??= {};
+  value.mcpServers[entry] = { ...existing, command: node, args: [path.join(root, "src", "mcp-supervisor.mjs"), "antigravity-outbound-bridge.mjs"], env: { ...existing?.env, CODEX_HOME: codexHome } };
+  return changed(original, value);
 }
 
 export function validateCodexExecutable(executable, { platform = process.platform } = {}) {
@@ -109,7 +124,7 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     ownEntry(codexExisting?.transport, entry, "Codex Antigravity bridge", retarget, true, node);
     const existingCaller = codexExisting?.transport?.env?.ANTIGRAVITY_BRIDGE_CALLER;
     if (existingCaller !== undefined && existingCaller !== "codex") throw new Error("The existing Codex bridge has a conflicting caller identity");
-    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, node, entry: supervisorEntry, entryArgs: [path.basename(entry)], envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex" } });
+    codex = remove ? { remove: Boolean(codexExisting) } : stdioMcpRegistration({ name: NAME, existing: codexExisting, node, entry: supervisorEntry, entryArgs: [path.basename(entry)], envOverrides: { ANTIGRAVITY_BRIDGE_CALLER: "codex", ...(codexAccountName() ? { CODEX_HOME: process.env.CODEX_HOME } : {}) } });
     if (!remove) runtimeCaches.add(snapshotRoot({ ...process.env, ...codex.environment }));
   }
   if (targets.includes("claude")) {
@@ -166,7 +181,9 @@ export function planAntigravityInstallation({ home = homeDir(), codeConfigDir = 
     let definition = null;
     if (remove) { if (config.sidecars) delete config.sidecars[SIDECAR]; }
     else {
-      definition = { ...originalSidecar.value, command: node, args: [sidecarEntry], restart_policy: originalSidecar.value.restart_policy ?? "on-failure", display_name: setup ? originalSidecar.value.display_name ?? "Codex / Claude Antigravity Bridge" : "Codex / Claude Antigravity Bridge" };
+      const savedPolicy = originalSidecar.value.restart_policy;
+      const restartPolicy = savedPolicy === undefined || savedPolicy === "on-failure" ? "always" : savedPolicy;
+      definition = { ...originalSidecar.value, command: node, args: [sidecarEntry], restart_policy: restartPolicy, display_name: setup ? originalSidecar.value.display_name ?? "Codex / Claude Antigravity Bridge" : "Codex / Claude Antigravity Bridge" };
       if (definition.builtin !== undefined) throw new Error("A builtin Antigravity sidecar cannot be replaced");
       config.sidecars ??= {};
       const enabled = setup ? config.sidecars[SIDECAR]?.enabled ?? true : true;
@@ -205,7 +222,7 @@ function assertCurrent(edit) {
   if (current.text !== edit.text || current.dev !== edit.dev || current.ino !== edit.ino) throw new Error(`Configuration changed while preparing installation: ${edit.file}`);
 }
 
-export function applyJsonEdits(edits) {
+export function applyJsonEdits(edits, register = () => {}) {
   for (const edit of edits) assertCurrent(edit);
   const completed = [];
   const suffix = randomUUID();
@@ -221,12 +238,13 @@ export function applyJsonEdits(edits) {
         try {
           fs.writeFileSync(temporary, edit.next, { mode: edit.mode ?? 0o600, flag: "wx" });
           assertCurrent(edit);
-          fs.renameSync(temporary, edit.file);
+          replaceFileSync(temporary, edit.file);
         } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
       }
       completed.push(edit);
       if (snapshot(edit.file, edit.jsonLabel).text !== edit.next) throw new Error(`Configuration readback did not match the saved update: ${edit.file}`);
     }
+    register();
   } catch (error) {
     for (const edit of completed.reverse()) {
       if (snapshot(edit.file, edit.jsonLabel).text !== edit.next) continue;
@@ -272,11 +290,11 @@ export function runAntigravityInstaller(args = process.argv.slice(2), { prepareR
   }
   for (const cache of plan.runtimeCaches) prepareRuntime(root, { cache });
   for (const edit of plan.edits) assertCurrent(edit);
-  if (plan.codex) {
+  applyJsonEdits(plan.edits, () => {
+    if (!plan.codex) return;
     if (options.remove) { if (plan.codex.remove) run(["mcp", "remove", NAME]); }
     else applyStdioMcpRegistration({ name: NAME, registration: plan.codex, existing: codexExisting, run, configPath: path.join(process.env.CODEX_HOME ?? path.join(home, ".codex"), "config.toml") });
-  }
-  applyJsonEdits(plan.edits);
+  });
   if (plan.backgroundPreference?.status === "planned") plan.backgroundPreference.status = "configured";
   if (options.setup) {
     console.log(JSON.stringify({ action: options.remove ? "remove" : "install", targets: plan.targets, configured: true, liveVerified: false,

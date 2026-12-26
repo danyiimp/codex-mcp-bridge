@@ -23,6 +23,19 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
 });
 
+it("removes receipts after 30 days and abandoned partial files after a day", (t) => {
+  const f = fixture(t);
+  const old = f.store.create(f.delivered, f.context);
+  const recent = f.store.create(f.delivered, f.context);
+  const partial = path.join(f.directory, `${recent}.json.pending`);
+  const unrelated = path.join(f.directory, "notes.txt");
+  for (const file of [partial, unrelated]) fs.writeFileSync(file, "");
+  const month = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+  for (const file of [path.join(f.directory, `${old}.json`), partial, unrelated]) fs.utimesSync(file, month, month);
+  const id = new DesktopReplyReceipts({ directory: f.directory }).create(f.delivered, f.context);
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), [`${recent}.json`, `${id}.json`, "notes.txt"].sort());
+});
+
 it("preserves accepted delivery across restart without changing its observation binding", (t) => {
   const f = fixture(t);
   const prepared = { ...f.delivered, deliveryStatus: "unconfirmed" };
@@ -45,7 +58,7 @@ it("refuses acknowledgement from another owner or for changed dispatch bindings"
   for (const [group, key] of [["caller", "sessionId"], ["caller", "taskId"], ["accounts", "claude"], ["accounts", "codex"]]) {
     const other = structuredClone(f.context);
     other[group][key] = "different";
-    assert.throws(() => f.store.acknowledge(id, accepted, other), /another sender or account/);
+    assert.throws(() => f.store.acknowledge(id, accepted, other), group === "accounts" ? { code: "REPLY_ACCOUNT_CHANGED" } : /another sender or account/);
   }
   for (const mutation of [
     { ...accepted, threadId: "other-target" },
@@ -62,7 +75,11 @@ it("refuses another sender, task or account even with the receipt identifier", (
   for (const [group, key] of [["caller", "sessionId"], ["caller", "taskId"], ["accounts", "claude"], ["accounts", "codex"]]) {
     const other = structuredClone(f.context);
     other[group][key] = "different";
-    assert.throws(() => f.store.read(id, other), /another sender or account/);
+    assert.throws(() => f.store.read(id, other), group === "accounts"
+      ? { code: "REPLY_ACCOUNT_CHANGED", message: new RegExp(`The ${key === "codex" ? "Codex" : "Claude"} account changed.*threadId target`) }
+      : /another sender or account/);
+    other.caller.taskId = "different";
+    assert.throws(() => f.store.read(id, other), (error) => !error.code && !error.message.includes("target"));
   }
 });
 

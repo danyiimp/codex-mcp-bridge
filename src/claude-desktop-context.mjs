@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { homeDir } from "./platform.mjs";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ACCOUNT_ID = new RegExp(`^${UUID}$`, "i");
@@ -23,16 +24,16 @@ const PERMISSION_CLASSES = { bypassPermissions: "bypass", default: "prompting", 
 
 const PERMISSION_MODE = /^[A-Za-z]{1,64}$/;
 
-const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
+export const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
 
-const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
+export const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
 
 function result(status, reason, task = {}) {
   return { status, taskId: task.taskId ?? null, title: task.title ?? null, cwd: task.cwd ?? null, permissionMode: task.permissionMode ?? null, permissionClass: task.permissionClass ?? null, ...(task.accountFingerprint ? { accountFingerprint: task.accountFingerprint } : {}), reason };
 }
 
 function sessionsRoot(platform, env) {
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const config = platform === "darwin"
     ? path.join(home, "Library", "Application Support")
     : platform === "win32"

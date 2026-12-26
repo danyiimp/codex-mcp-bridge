@@ -48,6 +48,14 @@ function Start-InstalledDesktop {
     } while ([DateTime]::UtcNow -lt $until)
 }
 
+function Test-ElementGone($Exception) {
+    while ($null -ne $Exception) {
+        if ($Exception -is [System.Windows.Automation.ElementNotAvailableException]) { return $true }
+        $Exception = $Exception.InnerException
+    }
+    return $false
+}
+
 function Get-Controls($Element) {
     $Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 }
@@ -66,11 +74,52 @@ function Get-MatchingDraft($Controls) {
     }
 }
 
+function Test-ControlSized($Control) {
+    $rect = $Control.Current.BoundingRectangle
+    if ($null -eq $rect) { return $true }
+    return $rect.Width -gt 0 -and $rect.Height -gt 0
+}
+
 function Get-VisibleButtons($Controls, $Label) {
     $Controls | Where-Object {
         $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -ceq $Label -and
-        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled
+        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and (Test-ControlSized $_)
     }
+}
+
+function Get-SidebarToggles($Controls, $Pattern) {
+    $Controls | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.Name -cmatch $Pattern -and
+        -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and (Test-ControlSized $_)
+    }
+}
+
+function Get-ModeButtons($Controls, $Labels) {
+    $Controls | Where-Object {
+        $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -cin $Labels -and
+        -not $_.Current.IsOffscreen
+    }
+}
+
+function Get-ModeSelected($Control) {
+    try { return [bool]$Control.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected }
+    catch {
+        if (Test-ControlSized $Control) { throw }
+        return $null
+    }
+}
+
+function Test-CodeMode($Controls) {
+    $code = @(Get-ModeButtons $Controls 'Code')
+    $claude = @(Get-ModeButtons $Controls 'Claude')
+    if ($code.Count -gt 1 -or $claude.Count -gt 1) { return $false }
+    $codeSelected = if ($code.Count) { Get-ModeSelected $code[0] } else { $null }
+    $claudeSelected = if ($claude.Count) { Get-ModeSelected $claude[0] } else { $null }
+    if ($claudeSelected -eq $true) { return $false }
+    if ($null -ne $codeSelected) { return $codeSelected }
+    if ($null -ne $claudeSelected) { return $false }
+    return -not @(Get-SidebarToggles $Controls '^(?:Hide|Close|Collapse) sidebar(?:\s*\([^)]*\))?$').Count -and
+        @(Get-SidebarToggles $Controls '^(?:Show|Open|Expand) sidebar(?:\s*\([^)]*\))?$').Count -eq 1
 }
 
 function Get-BlockingDialogs($Controls) {
@@ -81,7 +130,8 @@ function Get-BlockingDialogs($Controls) {
 }
 
 function Test-LocalDraft($Controls) {
-    $current = @(Get-VisibleButtons $Controls 'Runs on: Local').Count -eq 1 -and @(Get-VisibleButtons $Controls ('Folder: ' + $leaf)).Count -eq 1
+    $localButtons = @(@(Get-VisibleButtons $Controls 'Runs on: Local') + @(Get-VisibleButtons $Controls 'Environment: Local'))
+    $current = $localButtons.Count -eq 1 -and @(Get-VisibleButtons $Controls ('Folder: ' + $leaf)).Count -eq 1
     $classic = @(Get-VisibleButtons $Controls 'Local').Count -eq 1 -and @(Get-VisibleButtons $Controls $leaf).Count -eq 1
     if (-not ($current -or $classic)) { return $false }
     $worktrees = @($Controls | Where-Object { $_.Current.Name -eq 'Worktree' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::CheckBox })
@@ -118,6 +168,10 @@ try {
     $handshake = "[Codex Bridge $Nonce] Reply only READY. Do not use tools or change files."
     $apps = @(Get-DesktopWindows)
     if (-not $apps.Count -and $Action -eq 'Open' -and -not $WindowId) { $apps = @(Start-InstalledDesktop) }
+    if ($WindowId -ne 0 -and $apps.Count -gt 1) {
+        $matchedWindow = @($apps | Where-Object { $_.MainWindowHandle.ToInt64() -eq $WindowId })
+        if ($matchedWindow.Count -eq 1) { $apps = $matchedWindow }
+    }
     if ($apps.Count -ne 1) { Complete-Handshake 'blocked' 'desktop_window_unavailable' }
     $app = $apps[0]
     $handle = $app.MainWindowHandle.ToInt64()
@@ -127,14 +181,23 @@ try {
     $dialogProperty = [System.Windows.Automation.AutomationElement]::IsDialogProperty
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
     if ($Action -eq 'Open') {
-        $initial = @(Get-Controls $root)
-        $pending = @(Get-BlockingDialogs $initial)
-        if ($ResumeDraft -and (($pending.Count -eq 1 -and $pending[0].Current.Name -ceq 'Trust this workspace?') -or
-            (-not $pending.Count -and @(Get-MatchingDraft $initial).Count -eq 1))) { Complete-Handshake 'opened' 'existing_handshake' }
-        if ($pending.Count) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
-        foreach ($edit in $initial) {
-            if ($edit.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $edit.Current.Name -ceq 'Prompt' -and
-                -not $edit.Current.IsOffscreen -and ([string](Get-DraftText $edit)).Trim()) { Complete-Handshake 'blocked' 'existing_unsent_draft' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(4)
+        while ($true) {
+            try {
+                $initial = @(Get-Controls $root)
+                $pending = @(Get-BlockingDialogs $initial)
+                if ($ResumeDraft -and (($pending.Count -eq 1 -and $pending[0].Current.Name -ceq 'Trust this workspace?') -or
+                    (-not $pending.Count -and @(Get-MatchingDraft $initial).Count -eq 1))) { Complete-Handshake 'opened' 'existing_handshake' }
+                if ($pending.Count) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
+                foreach ($edit in $initial) {
+                    if ($edit.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and $edit.Current.Name -ceq 'Prompt' -and
+                        -not $edit.Current.IsOffscreen -and ([string](Get-DraftText $edit)).Trim()) { Complete-Handshake 'blocked' 'existing_unsent_draft' }
+                }
+                break
+            } catch {
+                if (-not (Test-ElementGone $_.Exception) -or [DateTime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 200
+            }
         }
         $url = 'claude://code/new?q=' + [Uri]::EscapeDataString($handshake) + '&folder=' + [Uri]::EscapeDataString($directory)
         Start-Process -FilePath $app.Path -ArgumentList $url -WindowStyle Hidden -ErrorAction Stop
@@ -142,47 +205,55 @@ try {
     }
     if ($WindowId -eq 0) { Complete-Handshake 'blocked' 'expected_window_required' }
     $deadline = [DateTime]::UtcNow.AddSeconds(9)
-    $drafts = @()
-    do {
-        $all = @(Get-Controls $root)
-        $dialogs = @(Get-BlockingDialogs $all)
-        if ($dialogs.Count) {
-            if ($Action -ne 'Submit' -or -not $TrustWorkspace) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
-            if (-not $confirmed) {
-                if (-not (Confirm-ExactWorkspace $dialogs)) { Complete-Handshake 'blocked' 'trust_directory_unverified' }
-                $confirmed = $true
+    while ($true) {
+        try {
+            $drafts = @()
+            do {
+                $all = @(Get-Controls $root)
+                $dialogs = @(Get-BlockingDialogs $all)
+                if ($dialogs.Count) {
+                    if ($Action -ne 'Submit' -or -not $TrustWorkspace) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
+                    if (-not $confirmed) {
+                        if (-not (Confirm-ExactWorkspace $dialogs)) { Complete-Handshake 'blocked' 'trust_directory_unverified' }
+                        $confirmed = $true
+                    }
+                    Start-Sleep -Milliseconds 180
+                    continue
+                }
+                $drafts = @(Get-MatchingDraft $all)
+                if ($drafts.Count -gt 1) { Complete-Handshake 'blocked' 'ambiguous_draft' }
+                if ($drafts.Count -eq 1) { break }
+                Start-Sleep -Milliseconds 200
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($drafts.Count -ne 1) { Complete-Handshake 'blocked' 'handshake_draft_not_found' }
+            $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+            $pane = $drafts[0]
+            for ($level = 0; $level -lt 12; $level++) {
+                $pane = $walker.GetParent($pane)
+                if ($null -eq $pane -or $pane.Current.ClassName -match '(?:^|\s)dframe-pane-primary(?:\s|$)') { break }
             }
-            Start-Sleep -Milliseconds 180
-            continue
+            if ($null -eq $pane -or $pane.Current.ClassName -notmatch '(?:^|\s)dframe-pane-primary(?:\s|$)') { Complete-Handshake 'blocked' 'code_pane_unverified' }
+            if (-not (Test-CodeMode $all)) { Complete-Handshake 'blocked' 'code_mode_unverified' }
+            $localControls = @(Get-Controls $pane)
+            if (-not (Test-LocalDraft $localControls)) { Complete-Handshake 'blocked' 'local_folder_unverified' }
+            $dialogs = @(Get-BlockingDialogs $all)
+            if ($dialogs.Count) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
+            $sends = @(Get-VisibleButtons $localControls 'Send')
+            if ($sends.Count -ne 1) { Complete-Handshake 'blocked' 'send_button_unavailable' }
+            $invoke = $sends[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            if ($Action -eq 'Inspect') { Complete-Handshake 'ready' 'handshake_verified' }
+            $app.Refresh()
+            $latest = @(Get-Controls $root)
+            if ($app.MainWindowHandle.ToInt64() -ne $handle -or -not (Test-CodeMode $latest) -or
+                @(Get-BlockingDialogs $latest).Count -or -not (Test-LocalDraft (Get-Controls $pane)) -or
+                ([string](Get-DraftText $drafts[0])).Trim() -cne $handshake -or $sends[0].Current.Name -cne 'Send' -or -not $sends[0].Current.IsEnabled -or $sends[0].Current.IsOffscreen) {
+                Complete-Handshake 'blocked' 'handshake_draft_changed'
+            }
+            break
+        } catch {
+            if (-not (Test-ElementGone $_.Exception) -or [DateTime]::UtcNow -ge $deadline) { throw }
+            Start-Sleep -Milliseconds 200
         }
-        $drafts = @(Get-MatchingDraft $all)
-        if ($drafts.Count -gt 1) { Complete-Handshake 'blocked' 'ambiguous_draft' }
-        if ($drafts.Count -eq 1) { break }
-        Start-Sleep -Milliseconds 200
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if ($drafts.Count -ne 1) { Complete-Handshake 'blocked' 'handshake_draft_not_found' }
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $pane = $drafts[0]
-    for ($level = 0; $level -lt 12; $level++) {
-        $pane = $walker.GetParent($pane)
-        if ($null -eq $pane -or $pane.Current.ClassName -match '(?:^|\s)dframe-pane-primary(?:\s|$)') { break }
-    }
-    if ($null -eq $pane -or $pane.Current.ClassName -notmatch '(?:^|\s)dframe-pane-primary(?:\s|$)') { Complete-Handshake 'blocked' 'code_pane_unverified' }
-    $code = @($all | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and $_.Current.Name -ceq 'Code' -and -not $_.Current.IsOffscreen })
-    if ($code.Count -ne 1 -or -not $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { Complete-Handshake 'blocked' 'code_mode_unverified' }
-    $localControls = @(Get-Controls $pane)
-    if (-not (Test-LocalDraft $localControls)) { Complete-Handshake 'blocked' 'local_folder_unverified' }
-    $dialogs = @(Get-BlockingDialogs $all)
-    if ($dialogs.Count) { Complete-Handshake 'blocked' 'desktop_dialog_open' }
-    $sends = @(Get-VisibleButtons $localControls 'Send')
-    if ($sends.Count -ne 1) { Complete-Handshake 'blocked' 'send_button_unavailable' }
-    $invoke = $sends[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    if ($Action -eq 'Inspect') { Complete-Handshake 'ready' 'handshake_verified' }
-    $app.Refresh()
-    if ($app.MainWindowHandle.ToInt64() -ne $handle -or -not $code[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -or
-        @(Get-BlockingDialogs (Get-Controls $root)).Count -or -not (Test-LocalDraft (Get-Controls $pane)) -or
-        ([string](Get-DraftText $drafts[0])).Trim() -cne $handshake -or $sends[0].Current.Name -cne 'Send' -or -not $sends[0].Current.IsEnabled -or $sends[0].Current.IsOffscreen) {
-        Complete-Handshake 'blocked' 'handshake_draft_changed'
     }
     $invoked = $true
     $invoke.Invoke()
@@ -190,8 +261,11 @@ try {
         $until = [DateTime]::UtcNow.AddSeconds(2)
         do {
             Start-Sleep -Milliseconds 180
-            $current = @(Get-Controls $root)
-            $dialogs = @(Get-BlockingDialogs $current)
+            try { $dialogs = @(Get-BlockingDialogs (Get-Controls $root)) }
+            catch {
+                if (-not (Test-ElementGone $_.Exception)) { throw }
+                continue
+            }
             if ($dialogs.Count) {
                 if (-not (Confirm-ExactWorkspace $dialogs)) { Complete-Handshake 'uncertain' 'trust_directory_unverified' }
                 $confirmed = $true

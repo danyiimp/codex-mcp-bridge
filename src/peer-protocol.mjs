@@ -10,6 +10,7 @@ import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
 import { discoverClaudeDataDirs } from "./claude-config-dirs.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
 
 const SOCKET_DIR = "/tmp/cc-socks";
 
@@ -69,7 +70,7 @@ export function parseFrame(line) {
   const frame = JSON.parse(line);
   if (frame?.type !== "user" || typeof frame.message?.content !== "string") return null;
   const raw = frame?.message?.content ?? "";
-  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/);
+  const inner = raw.match(/<cross-session-message[^>]*>\n?([\s\S]*)<\/cross-session-message>/);
   return {
     msgId: frame.msg_id ?? null,
     from: frame.from ?? null,
@@ -107,8 +108,10 @@ function readPeerToken(socket) {
     if (IS_WINDOWS) throw new Error("No unique live session owns the destination inbox; message was not sent");
     return null;
   }
+  const keyPath = peerKeyPath(candidates[0].pid, socket, candidates[0].dir);
+  if (!IS_WINDOWS && !fs.existsSync(keyPath)) return null;
   try {
-    const key = JSON.parse(fs.readFileSync(peerKeyPath(candidates[0].pid, socket, candidates[0].dir), "utf8"));
+    const key = JSON.parse(fs.readFileSync(keyPath, "utf8"));
     if (typeof key.peerToken !== "string" || !/^[0-9a-f]{32}$/i.test(key.peerToken)) throw new Error("Invalid peer key");
     const identity = readPeerProcessIdentity(key);
     const hasIdentity = Object.hasOwn(key, "procStart") || (IS_WINDOWS && Object.hasOwn(key, "procStartFt"));
@@ -120,8 +123,7 @@ function readPeerToken(socket) {
     }
     return key.peerToken;
   } catch {
-    if (IS_WINDOWS) throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
-    return null;
+    throw new Error("The destination inbox authentication key is missing or invalid; message was not sent");
   }
 }
 
@@ -165,6 +167,8 @@ export function linuxProcessIdentity(pid) {
 export function readProcessStart(pid) {
   try {
     if (IS_WINDOWS) {
+      const native = nativeCallSync(["process-start", String(Number(pid))], { timeout: PROCESS_START_TIMEOUT_MS });
+      if (typeof native === "string") return native;
       const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
       return execFileSync(shell, ["-NoProfile", "-NonInteractive", "-Command", `[System.Diagnostics.Process]::GetProcessById(${Number(pid)}).StartTime.ToUniversalTime().ToFileTimeUtc().ToString()`], { timeout: PROCESS_START_TIMEOUT_MS, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
     }
@@ -237,6 +241,7 @@ export function listClaudeSessions({ includeDead = false, includeBridges = false
       name: entry.name ?? null,
       sessionId: entry.sessionId ?? null,
       bridgeSessionId: entry.bridgeSessionId ?? null,
+      ...(typeof entry.hostSessionId === "string" ? { hostSessionId: entry.hostSessionId } : {}),
       cwd: entry.cwd ?? null,
       kind: entry.kind ?? null,
       entrypoint: entry.entrypoint ?? null,
@@ -269,6 +274,7 @@ export function findClaudeSession(target, { desktopOnly = false, expectedCwd } =
     if (expectedCwd !== undefined) assertClaudeSessionCwd(session, expectedCwd);
     return session;
   }
+  if (!needle) return null;
   return (
     sessions.find((s) => String(s.pid) === needle) ??
     sessions.find((s) => s.sessionId === needle) ??
@@ -331,6 +337,30 @@ function findTranscriptFile(sessionId, cwd) {
   return guess;
 }
 
+function containedTranscript(file) {
+  try {
+    const root = fs.realpathSync.native(projectsDir());
+    const resolved = fs.realpathSync.native(file);
+    const relative = path.relative(root, resolved);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    return resolved;
+  } catch { return null; }
+}
+
+export function readTranscriptPermissionMode(sessionId, cwd) {
+  const candidate = findTranscriptFile(sessionId, cwd);
+  const file = candidate && containedTranscript(candidate);
+  if (!file) return null;
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!lines[index].includes('"permissionMode"')) continue;
+    let entry;
+    try { entry = JSON.parse(lines[index]); } catch { continue; }
+    if (entry?.sessionId === sessionId && !entry.isSidechain && typeof entry.permissionMode === "string") return entry.permissionMode;
+  }
+  return null;
+}
+
 export function readTranscript(sessionId, cwd, limit = 10) {
   const file = findTranscriptFile(sessionId, cwd);
   if (!file || !fs.existsSync(file)) return { file, messages: [] };
@@ -354,7 +384,7 @@ export function readTranscript(sessionId, cwd, limit = 10) {
           .join("\n")
       : String(content ?? "");
     if (!text.trim()) continue;
-    messages.push({ role, text: text.trim() });
+    messages.push({ role, text: text.trim(), ...(role === "assistant" && entry.isApiErrorMessage === true ? { apiError: true } : {}) });
   }
   return { file, messages: messages.slice(-limit) };
 }
@@ -380,15 +410,60 @@ function injectedMessageRoot(entry, msgId) {
   return null;
 }
 
+const BACKGROUND_TOOLS = new Set(["Bash", "PowerShell", "Agent", "Task", "Workflow", "SendMessage"]);
+
+function backgroundLaunch(result) {
+  if (typeof result?.backgroundTaskId === "string") return { taskId: result.backgroundTaskId, tools: ["Bash", "PowerShell"] };
+  if (typeof result?.resumedAgentId === "string") return { taskId: result.resumedAgentId, tools: ["SendMessage"] };
+  if (result?.status !== "async_launched") return null;
+  if (typeof result.agentId === "string") return { taskId: result.agentId, tools: ["Agent", "Task"] };
+  return typeof result.taskId === "string" ? { taskId: result.taskId, tools: ["Workflow"] } : null;
+}
+
+function runningAgentMessage(entry, entriesById) {
+  const result = entry.toolUseResult;
+  const agentId = result?.success === true && result.resumedAgentId === undefined ? result.pin?.id : null;
+  if (typeof agentId !== "string") return null;
+  let toolUseId = null;
+  for (const candidate of entriesById.values()) {
+    if (candidate === entry || candidate.uuid === entry.uuid) break;
+    const content = candidate.message?.content;
+    if (candidate.isSidechain !== true && backgroundLaunch(candidate.toolUseResult)?.taskId === agentId && Array.isArray(content)
+      && content.length === 1 && typeof content[0]?.tool_use_id === "string") toolUseId = content[0].tool_use_id;
+  }
+  return toolUseId ? { taskId: agentId, tools: ["SendMessage"], toolUseId } : null;
+}
+
+function isNativeTaskNotification(origin) {
+  return origin?.kind === "task-notification" && [undefined, "session-task"].includes(origin.producer);
+}
+
+function isHostRecord(entry, entriesById) {
+  const hasTag = (candidate, tag) => candidate?.type === "user" && candidate.promptSource == null
+    && typeof candidate.message?.content === "string" && candidate.message.content.startsWith(`<${tag}>`);
+  const startsWith = (candidate, tag) => hasTag(candidate, tag) && candidate.origin == null && candidate.turnOrigin == null;
+  const isCaveat = (candidate) => candidate?.isMeta === true && startsWith(candidate, "local-command-caveat");
+  const isCommand = (candidate) => hasTag(candidate, "command-name") && [undefined, null, "human"].includes(candidate.origin?.kind)
+    && [undefined, null, "human"].includes(candidate.turnOrigin) && isCaveat(entriesById.get(candidate.parentUuid));
+  return isCaveat(entry) || isCommand(entry) || entry.isMeta === true && startsWith(entry, "system-reminder")
+    || (startsWith(entry, "local-command-stdout") || startsWith(entry, "local-command-stderr")) && isCommand(entriesById.get(entry.parentUuid));
+}
+
+function isOwnAgentHandback(origin, launchedTasks) {
+  return origin?.kind === "peer" && origin.handback === true && origin.msg_id === undefined && launchedTasks.has(origin.senderTaskId);
+}
+
 function isOtherPeerInput(entry, msgId) {
   const origin = entry.origin;
   return origin?.kind === "peer" && typeof origin.msg_id === "string"
     && origin.msg_id.trim().length > 0 && origin.msg_id !== msgId;
 }
 
+const OBSERVATION_END_CODES = new Set(["CLAUDE_REPLY_INTERRUPTED", "CLAUDE_RECIPIENT_API_ERROR"]);
+
 function isInterruptedDelivery(receipt) {
   return receipt?.status === "interrupted" && receipt.source === "transcript"
-    && receipt.reasonCode === "CLAUDE_REPLY_INTERRUPTED"
+    && OBSERVATION_END_CODES.has(receipt.reasonCode)
     && typeof receipt.inReplyTo === "string" && receipt.inReplyTo.length > 0
     && Number.isFinite(receipt.observedAt)
     && Array.isArray(receipt.interruptedBy) && receipt.interruptedBy.length > 0
@@ -412,7 +487,8 @@ function resumableTranscriptDelivery(id, sent, receipt) {
     && session.desktop?.status === "matched" && typeof session.desktop.taskId === "string"
     && session.desktop.taskId.startsWith("local_") && uuid(session.desktop.taskId.slice(6))
     && session.desktop.cwd === session.cwd
-    && /^[a-f0-9]{64}$/i.test(sent.accountContext?.claude ?? "") && /^[a-f0-9]{64}$/i.test(sent.accountContext?.codex ?? "")
+    && /^[a-f0-9]{64}$/i.test(sent.accountContext?.claude ?? "")
+    && (sent.accountContext?.codex === undefined || /^[a-f0-9]{64}$/i.test(sent.accountContext.codex))
     && session.desktop.accountFingerprint === sent.accountContext.claude
     && hasTranscriptDeliveryRoot(session.sessionId, session.cwd, id);
 }
@@ -474,6 +550,26 @@ function isImageToolCompanion(entry, entriesById) {
         && typeof tool.id === "string" && tool.id === part.tool_use_id));
 }
 
+function toolCallFor(result, toolUseId, name, entriesById) {
+  const call = entriesById.get(result?.sourceToolAssistantUUID);
+  return typeof toolUseId === "string" && toolUseId !== "" && result?.type === "user" && Array.isArray(result.message?.content)
+    && result.message.content.some((part) => part?.type === "tool_result" && !part.is_error && part.tool_use_id === toolUseId)
+    && call?.message?.role === "assistant" && call.sessionId === result.sessionId && Array.isArray(call.message.content)
+    && call.message.content.some((part) => part?.type === "tool_use" && part.name === name && part.id === toolUseId);
+}
+
+function isSkillCompanion(entry, entriesById) {
+  if (entry.type !== "user" || entry.message?.role !== "user" || entry.isMeta !== true
+      || entry.origin != null || entry.promptSource != null || entry.turnOrigin != null
+      || typeof entry.sourceToolUseID !== "string" || !entry.sourceToolUseID) return false;
+  let ancestor = entriesById.get(entry.parentUuid);
+  for (let depth = 0; depth < 64 && ancestor && ancestor.sessionId === entry.sessionId; depth++) {
+    if (toolCallFor(ancestor, entry.sourceToolUseID, "Skill", entriesById)) return true;
+    ancestor = entriesById.get(ancestor.parentUuid);
+  }
+  return false;
+}
+
 function compactContinuation(entry, root, entriesById, transcriptIds, sessionId, cwd) {
   if (entry.type !== "system" || entry.subtype !== "compact_boundary" || entry.parentUuid !== null
       || typeof entry.logicalParentUuid !== "string") return null;
@@ -520,12 +616,13 @@ function compactContinuation(entry, root, entriesById, transcriptIds, sessionId,
 
 // Interruption closes reply observation, not execution. Never attach a later
 // user turn's answer to the original request or claim its side effects stopped.
-export function readTranscriptOutcome(sessionId, cwd, msgId) {
+export function readTranscriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissing = false } = {}) {
+  const missing = reportMissing ? { status: "missing" } : null;
   const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return null;
+  if (!file) return missing;
   let lines;
   try { lines = fs.readFileSync(file, "utf8").split("\n"); }
-  catch { return null; }
+  catch (error) { if (strict) throw error; return null; }
   const entries = [];
   const roots = [];
   const ids = new Set();
@@ -546,6 +643,7 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
     const root = injectedMessageRoot(entry, msgId);
     if (root) roots.push({ entry, absorbed: root === "absorbed" });
   }
+  if (!roots.length) return missing;
   if (roots.length !== 1) return null;
   const { entry: root, absorbed } = roots[0];
   const entriesById = new Map(entries.map((entry) => [entry.uuid, entry]));
@@ -574,14 +672,27 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
   const descendants = new Map();
   const monitorTasksByEntry = new Map();
   const backgroundCalls = new Map();
+  const stoppedTasks = new Set();
   const openLeaves = new Set();
+  const launchedTasks = new Set();
+  const foreignTurns = new Set();
+  const ownNotifications = new Set();
   const passiveLeaves = new Set();
   const interruptions = [];
   const compactSummaries = new Set();
+  const parallelContinuations = (launcher) => {
+    const messageId = launcher?.message?.id;
+    const reached = new Set();
+    for (const id of descendants.keys()) {
+      const current = entriesById.get(id);
+      if (current === launcher || messageId && current?.message?.id === messageId || reached.has(current?.parentUuid)) reached.add(id);
+    }
+    return reached;
+  };
   const interrupt = (entry, outstanding) => {
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) return;
     openLeaves.delete(entry.parentUuid);
-    interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()] });
+    interruptions.push({ entryId: entry.uuid, backgroundTaskIds: [...outstanding.keys()].filter((id) => !stoppedTasks.has(id)) });
   };
   for (const entry of orderedEntries) {
     if (entry === root) { descendants.set(entry.uuid, new Map()); monitorTasksByEntry.set(entry.uuid, new Set()); openLeaves.add(entry.uuid); continue; }
@@ -599,24 +710,29 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
     if (entry.type === "attachment" && entry.attachment?.type === "queued_command") {
       // Only a native command record is a boundary. Its text is never used as
       // proof of authorization, cancellation, or successful task completion.
-      if (entry.attachment.commandMode === "prompt") {
+      const handback = isOwnAgentHandback(entry.attachment.origin, launchedTasks);
+      if (entry.attachment.commandMode === "prompt" && !handback) {
         interrupt(entry, descendants.get(entry.parentUuid));
         continue;
       }
       // Inline native notifications preserve the chain; only matching task and
       // tool-call identities below can complete an outstanding command.
-      if (entry.attachment.commandMode !== "task-notification"
-        || entry.attachment.origin?.kind !== "task-notification"
-        || entry.attachment.origin?.producer !== "session-task") continue;
-      taskNotification = entry.attachment.prompt;
+      if (!handback) {
+        if (entry.attachment.commandMode !== "task-notification"
+          || !isNativeTaskNotification(entry.attachment.origin)) continue;
+        taskNotification = entry.attachment.prompt;
+      }
     }
     const role = entry.message?.role;
     const content = entry.message?.content;
     const outstanding = new Map(descendants.get(parentUuid));
     const monitorTasks = new Set(monitorTasksByEntry.get(parentUuid));
+    let foreignTurn = foreignTurns.has(parentUuid);
     const toolResults = Array.isArray(content) && content.length > 0 && content.every((part) => part?.type === "tool_result");
-    const imageCompanion = isImageToolCompanion(entry, entriesById);
-    if (role === "user" && !toolResults && !imageCompanion && !compactSummaries.has(entry.uuid)) {
+    const toolCompanion = isImageToolCompanion(entry, entriesById) || isSkillCompanion(entry, entriesById)
+      || isHostRecord(entry, entriesById)
+      || entry.promptSource === "system" && entry.turnOrigin === "peer" && isOwnAgentHandback(entry.origin, launchedTasks);
+    if (role === "user" && !toolResults && !toolCompanion && !compactSummaries.has(entry.uuid)) {
       const notificationText = typeof content === "string" ? content
         : Array.isArray(content) ? content.filter((part) => typeof part?.text === "string").map((part) => part.text).join("\n") : "";
       const nativeHuman = entry.origin?.kind === "human" && entry.promptSource === "sdk" && entry.turnOrigin === "human";
@@ -633,15 +749,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
       // A background command can end one model turn, then resume it through a
       // native task notification. Only that correlated system event may cross
       // the user-message boundary; pasted notification text is never enough.
-      if (entry.origin?.kind !== "task-notification" || entry.origin.producer !== "session-task"
-        || entry.promptSource !== "system" || entry.turnOrigin !== "task_notification"
+      if (!isNativeTaskNotification(entry.origin)
+        || entry.promptSource !== "system" || ![undefined, "task_notification"].includes(entry.turnOrigin)
         || typeof content !== "string" || !/^<task-notification>\s[\s\S]*<\/task-notification>$/.test(content.trim())) continue;
       taskNotification = content;
     }
     if (typeof taskNotification === "string" && /^<task-notification>\s[\s\S]*<\/task-notification>$/.test(taskNotification.trim())) {
+      const header = taskNotification.split("<summary>")[0];
       const field = (name) => {
-        if (taskNotification.split(`<${name}>`).length !== 2 || taskNotification.split(`</${name}>`).length !== 2) return null;
-        const matches = [...taskNotification.matchAll(new RegExp(`<${name}>([^<>]+)</${name}>`, "g"))];
+        if (header.split(`<${name}>`).length !== 2 || header.split(`</${name}>`).length !== 2) return null;
+        const matches = [...header.matchAll(new RegExp(`<${name}>([^<>]+)</${name}>`, "g"))];
         return matches.length === 1 ? matches[0][1] : null;
       };
       const taskId = field("task-id");
@@ -651,24 +768,55 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
       const monitorProgress = monitorTasks.has(taskId) && !outstanding.has(taskId)
         && hasField("summary") && hasField("event")
         && !/<\/?(?:status|tool-use-id)(?:\s|>)/.test(taskNotification);
-      if (!outstanding.has(taskId) || outstanding.get(taskId) !== field("tool-use-id")
-        || !["completed", "failed", "killed"].includes(field("status"))) {
-        if (role === "user" && !monitorProgress) continue;
-      } else outstanding.delete(taskId);
+      const finished = ["completed", "failed", "killed", "stopped"].includes(field("status"));
+      const lostTasks = field("status") === "stopped" && !header.includes("<tool-use-id>")
+        ? [...header.matchAll(/<task-id>([^<>]+)<\/task-id>/g)].map((match) => match[1]) : [];
+      if (finished && (lostTasks.length || taskId)) {
+        const own = ownNotifications.has(parentUuid) || [taskId, ...lostTasks].some((id) => launchedTasks.has(id) || monitorTasks.has(id));
+        if (own) {
+          foreignTurn = false;
+          ownNotifications.add(entry.uuid);
+        } else if (role === "user") foreignTurn = true;
+      }
+      if (lostTasks.length) for (const id of lostTasks) outstanding.delete(id);
+      else if (finished && outstanding.has(taskId)
+        && (!header.includes("<tool-use-id>") || outstanding.get(taskId) === field("tool-use-id"))) outstanding.delete(taskId);
+      else if (role === "user" && !monitorProgress && !(finished && taskId)) continue;
     }
     if (typeof entry.uuid !== "string" || !entry.uuid.trim()) continue;
     if (role === "assistant" && Array.isArray(content)) {
       for (const part of content) {
-        if (part?.type === "tool_use" && ["Bash", "PowerShell"].includes(part.name)
-          && typeof part.id === "string") backgroundCalls.set(part.id, entry.uuid);
+        if (part?.type === "tool_use" && BACKGROUND_TOOLS.has(part.name)
+          && typeof part.id === "string") backgroundCalls.set(part.id, { entryId: entry.uuid, name: part.name });
       }
     }
-    const taskId = entry.toolUseResult?.backgroundTaskId;
-    if (role === "user" && toolResults && typeof taskId === "string" && /^[\w-]{1,128}$/.test(taskId)) {
-      const matches = content.filter((part) => !part.is_error && backgroundCalls.get(part.tool_use_id) === entry.parentUuid);
-      if (matches.length === 1) outstanding.set(taskId, matches[0].tool_use_id);
+    const launch = backgroundLaunch(entry.toolUseResult) ?? runningAgentMessage(entry, entriesById);
+    const taskId = launch?.taskId;
+    if (role === "user" && toolResults && launch && /^[\w-]{1,128}$/.test(taskId)) {
+      const matches = content.filter((part) => {
+        const call = part.is_error ? null : backgroundCalls.get(part.tool_use_id);
+        return call?.entryId === entry.parentUuid && launch.tools.includes(call.name);
+      });
+      if (matches.length === 1) {
+        const toolUseId = launch.toolUseId ?? matches[0].tool_use_id;
+        outstanding.set(taskId, toolUseId);
+        launchedTasks.add(taskId);
+        if (!descendants.has(entry.uuid)) {
+          stoppedTasks.delete(taskId);
+          const reached = parallelContinuations(entriesById.get(entry.parentUuid));
+          for (const id of reached) descendants.get(id).set(taskId, toolUseId);
+          if (reached.size > 1) passiveLeaves.add(entry.uuid);
+        }
+      }
+    }
+    const stoppedTask = entry.toolUseResult?.task_id;
+    if (role === "user" && toolResults && content.length === 1 && outstanding.has(stoppedTask)
+      && toolCallFor(entry, content[0].tool_use_id, "TaskStop", entriesById)) {
+      stoppedTasks.add(stoppedTask);
+      foreignTurn = false;
     }
     descendants.set(entry.uuid, outstanding);
+    if (foreignTurn) foreignTurns.add(entry.uuid);
     // Parallel tool results and hook records can be leaf siblings of the real
     // continuation. They are completed observations, not separate reply turns.
     const parentEntry = entriesById.get(entry.parentUuid);
@@ -681,21 +829,31 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
       const matches = content.filter(part => !part.is_error && typeof part.tool_use_id === "string" && part.tool_use_id
         && Array.isArray(parentEntry.message.content)
         && parentEntry.message.content.filter(call => call.type === "tool_use" && call.name === "Monitor" && call.id === part.tool_use_id).length === 1);
-      if (matches.length === 1) monitorTasks.add(monitorTaskId);
+      if (matches.length === 1) {
+        monitorTasks.add(monitorTaskId);
+        if (!descendants.has(entry.uuid)) for (const id of parallelContinuations(parentEntry)) monitorTasksByEntry.get(id)?.add(monitorTaskId);
+      }
     }
     monitorTasksByEntry.set(entry.uuid, monitorTasks);
-    const matchedResults = toolResults && !entry.toolUseResult?.backgroundTaskId
+    const matchedResults = toolResults && !launch
       && content.every((part) => Array.isArray(parentEntry?.message?.content)
         && parentEntry.message.content.some((call) => call.type === "tool_use" && call.id === part.tool_use_id));
-    if (matchedResults || imageCompanion || entry.type === "attachment"
+    if (matchedResults || toolCompanion || entry.type === "attachment"
       && ["hook_success", "total_tokens_reminder", "deferred_tools_record"].includes(entry.attachment?.type)) {
       passiveLeaves.add(entry.uuid);
     }
     openLeaves.delete(parentUuid);
     openLeaves.add(entry.uuid);
-    if (role !== "assistant" || !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
-    if (outstanding.size > 0) continue;
+    const apiError = entry.isApiErrorMessage === true;
+    if (role !== "assistant" || !apiError && !["end_turn", "stop_sequence"].includes(entry.message.stop_reason)) continue;
+    if (foreignTurn || [...outstanding.keys()].some((id) => !stoppedTasks.has(id))) continue;
     const text = Array.isArray(content) ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : typeof content === "string" ? content : "";
+    if (apiError) {
+      return { status: "interrupted", source: "transcript", inReplyTo: msgId,
+        reasonCode: "CLAUDE_RECIPIENT_API_ERROR",
+        reason: `Claude stopped with an API error instead of a reply: ${JSON.stringify(text.trim().slice(0, 300) || "no details")}. Reply waiting ended. Work done before the error may already be complete, and Claude can continue it in a later turn. Inspect the existing task before sending a follow-up; do not resend the original action.`,
+        interruptedBy: [entry.uuid], backgroundTaskIds: [] };
+    }
     if (text.trim()) return { status: "reply_received", reply: { text: text.trim(), msgId: entry.uuid, source: "transcript", inReplyTo: msgId, absorbed } };
   }
   if (!ambiguous && interruptions.length && [...openLeaves].every((id) => passiveLeaves.has(id))) {
@@ -710,6 +868,16 @@ export function readTranscriptOutcome(sessionId, cwd, msgId) {
 }
 
 const RELOAD_DRAIN_MS = 1000;
+const liveEndpoints = new Set();
+const handledEvents = new Set();
+
+function stopWithProcess(event, handler) {
+  if (handledEvents.has(event)) return;
+  handledEvents.add(event);
+  process.on(event, handler);
+}
+
+const stopLiveEndpoints = () => { for (const endpoint of [...liveEndpoints].reverse()) endpoint.stop(); };
 
 /**
  * Registers this process as a peer that Claude sessions can see in their agent
@@ -745,7 +913,8 @@ export class PeerEndpoint {
     this.activityRevision = 0;
     this.reloadPaused = false;
     this.intakeClosed = false;
-    this.processHandlersRegistered = !processHandlers;
+    this.processHandlers = processHandlers;
+    this.registry = null;
     this.signalExit = signalExit;
     this.strict = hardenedBridgeEnabled(env);
     this.protectSocket = protectSocket ?? (hardenedBridgeEnabled(env) ? protectCurrentUserPipe : null);
@@ -795,6 +964,26 @@ export class PeerEndpoint {
   }
 
   async #startOnce() {
+    if (!IS_WINDOWS) {
+      const taken = new Set([...liveEndpoints].filter((endpoint) => endpoint !== this).map((endpoint) => endpoint.socketPath));
+      this.socketPath = peerSocketPath(this.pid);
+      for (let index = 2; taken.has(this.socketPath); index += 1) this.socketPath = path.join(SOCKET_DIR, `${this.pid}-${index}.sock`);
+    }
+    liveEndpoints.add(this);
+    try { await this.#listen(); }
+    catch (error) {
+      if (!this.started) {
+        if (this.server?.listening) {
+          await this.#closeServer();
+          this.#removeRegistration();
+        }
+        liveEndpoints.delete(this);
+      }
+      throw error;
+    }
+  }
+
+  async #listen() {
     this.#sweepDeadBridges();
     const procStart = readProcessStart(this.pid) ?? "";
     const peerToken = crypto.randomBytes(16).toString("hex");
@@ -852,15 +1041,14 @@ export class PeerEndpoint {
     fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
     fs.writeFileSync(this.keyPath, JSON.stringify({ peerToken, ...processIdentity }), { mode: 0o600 });
 
-    if (!this.processHandlersRegistered) {
+    if (this.processHandlers) {
       for (const signal of this.signalExit ? ["SIGINT", "SIGTERM"] : []) {
-        process.on(signal, () => {
-          this.stop();
+        stopWithProcess(signal, () => {
+          stopLiveEndpoints();
           process.exit(0);
         });
       }
-      process.on("exit", () => this.stop());
-      this.processHandlersRegistered = true;
+      stopWithProcess("exit", stopLiveEndpoints);
     }
 
     this.started = true;
@@ -1008,8 +1196,10 @@ export class PeerEndpoint {
       try { const stat = fs.statSync(file, { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
       catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
+      let outcome;
+      try { outcome = readTranscriptOutcome(sessionId, cwd, msgId, { strict: true }); }
+      catch { continue; }
       pending.transcriptStamp = stamp;
-      const outcome = readTranscriptOutcome(sessionId, cwd, msgId);
       if (outcome?.reply) this.#receiveMessage({ ...outcome.reply, fromSocket: pending.targetSocket });
       else if (outcome?.status === "interrupted") {
         this.deliveryReceipts.set(msgId, { ...outcome, fromSocket: pending.targetSocket, observedAt: Date.now() });
@@ -1048,7 +1238,7 @@ export class PeerEndpoint {
     if (this.started && this.registry) {
       this.registry.name = name;
       if (codex) this.registry.codex = codex;
-      fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
+      if (this.#advertised()) fs.writeFileSync(this.registryPath, JSON.stringify(this.registry), { mode: 0o600 });
       this.log(`peer renamed to "${name}"`);
     }
     return this.name;
@@ -1406,8 +1596,20 @@ export class PeerEndpoint {
     this.transcriptPollingPaused = true;
   }
 
+  #advertised() {
+    try { return JSON.parse(fs.readFileSync(this.registryPath, "utf8")).messagingSocketPath === this.socketPath; }
+    catch { return false; }
+  }
+
   #removeRegistration() {
-    for (const file of [this.socketPath, this.registryPath, this.keyPath]) {
+    if (!liveEndpoints.delete(this)) return;
+    const remaining = [...liveEndpoints].findLast((endpoint) => endpoint.started && endpoint.registry && endpoint.registryPath === this.registryPath);
+    if (!remaining && this.#advertised()) {
+      try { fs.rmSync(this.registryPath, { force: true }); } catch {}
+    } else if (remaining && this.#advertised()) {
+      try { fs.writeFileSync(remaining.registryPath, JSON.stringify(remaining.registry), { mode: 0o600 }); } catch {}
+    }
+    for (const file of [this.socketPath, this.keyPath]) {
       if (!file) continue;
       try { fs.rmSync(file, { force: true }); } catch {}
     }

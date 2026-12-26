@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { IS_MACOS, IS_WINDOWS, PLATFORM_LABEL, homeDir } from "./platform.mjs";
 import { assertAccountIdentity } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
+import { nativeCall, nativeProcesses } from "./native-helper.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 /**
  * The Codex Desktop app owns the per-thread writer lock of every thread it has
@@ -73,8 +75,15 @@ export function codexHome(env = process.env) {
   return env.CODEX_HOME ?? path.join(homeDir(), ".codex");
 }
 
+export function codexAccountName(env = process.env) {
+  const home = path.resolve(codexHome(env));
+  if (path.relative(path.dirname(home), path.resolve(homeDir(env))) !== "") return null;
+  return /^\.codex-([a-z0-9]{1,32})$/i.exec(path.basename(home))?.[1].toLowerCase() ?? null;
+}
+
 export function relaySocketPath(env = process.env) {
-  return env.CODEX_NATIVE_RELAY_SOCKET ?? (IS_WINDOWS ? WINDOWS_RELAY_SOCKET : path.join(codexHome(env), RELAY_SOCKET_NAME));
+  const account = IS_WINDOWS ? codexAccountName(env) : null;
+  return env.CODEX_NATIVE_RELAY_SOCKET ?? (IS_WINDOWS ? `${WINDOWS_RELAY_SOCKET}${account ? `-account-${account}` : ""}` : path.join(codexHome(env), RELAY_SOCKET_NAME));
 }
 
 export function desktopTaskSocketPath(env = process.env) {
@@ -129,13 +138,17 @@ function isRelayEndpoint(target) {
   return isSocketFile(target);
 }
 
-export function readRelayConfig(env = process.env) {
+export function readRelayConfig(env = process.env, { strict = false } = {}) {
   const file = relayConfigPath(env);
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch (error) {
+      if (!strict || error.code === "ENOENT" || error instanceof SyntaxError) return null;
+      if (attempt === 5) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+    }
   }
 }
 
@@ -430,6 +443,8 @@ async function readParentCommandLine(parentPid, platform) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
   const options = { timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true };
   if (platform === "win32") {
+    const native = await nativeProcesses(["codex"], { timeout: options.timeout });
+    if (native) return native.find((row) => row.pid === parentPid)?.commandLine ?? null;
     const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${parentPid}'; if ($p.Name -eq 'codex.exe') { $p.CommandLine | ConvertTo-Json -Compress }`;
     const { stdout } = await execFileAsync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], options);
@@ -483,6 +498,8 @@ export function nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentP
 
 async function readWindowsNativePipeSnapshot(parentPid) {
   if (!Number.isSafeInteger(parentPid) || parentPid <= 0) return null;
+  const native = await nativeCall(["desktop-pipes", String(parentPid)], { timeout: 5000 });
+  if (native !== undefined && (native === null || nativeToolsPipeCandidatesFromWindowsSnapshot(native, { parentPid }))) return native;
   const powershell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -781,7 +798,7 @@ export class NativeToolsClient {
       params,
     }));
     if (payload.length > MAX_REQUEST_FRAME_BYTES) {
-      throw new NativeRelayError("Native dispatch exceeds the frame limit", "RELAY_MESSAGE_TOO_LARGE");
+      throw beforeWriteError(new NativeRelayError("Native dispatch exceeds the frame limit", "RELAY_MESSAGE_TOO_LARGE"));
     }
     try {
       await this.connect();
@@ -938,10 +955,10 @@ export class NativeDesktopRelay {
     validateBeforeSend(beforeSend);
     const line = `${JSON.stringify(request)}\n`;
     if (Buffer.byteLength(line, "utf8") > MAX_REQUEST_FRAME_BYTES) {
-      throw new NativeRelayError(
+      throw beforeWriteError(new NativeRelayError(
         `Relay message is larger than ${MAX_REQUEST_FRAME_BYTES} bytes; shorten it before relaying.`,
         "RELAY_MESSAGE_TOO_LARGE",
-      );
+      ));
     }
 
     const response = await this.#roundTrip(line, timeoutMs, beforeSend, request.accountContext ? this.accountSocketPath : this.socketPath, beforeWrite, ackTimeoutMs);
@@ -1070,7 +1087,7 @@ export async function bootstrapRelayThread(client, { cwd = homeDir(), env = proc
     try {
       await client.call("thread/name/set", { threadId, name });
     } catch {}
-    writeRelayConfig({ ...readRelayConfig(env), relayThreadId: threadId, createdAt: new Date().toISOString() }, env);
+    writeRelayConfig({ ...readRelayConfig(env, { strict: true }), relayThreadId: threadId, createdAt: new Date().toISOString() }, env);
   } finally {
     release = await client.releaseThread(threadId);
   }
@@ -1080,6 +1097,14 @@ export async function bootstrapRelayThread(client, { cwd = homeDir(), env = proc
 export function writeRelayConfig(config, env = process.env) {
   const file = relayConfigPath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  if (readRelayConfig(env, { strict: true }) === null && fs.existsSync(file)) fs.copyFileSync(file, `${file}.unreadable-${randomUUID()}`);
+  const temporary = `${file}.tmp-${randomUUID()}`;
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    replaceFileSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
   return file;
 }

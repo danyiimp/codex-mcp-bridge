@@ -12,6 +12,7 @@ import {
   claudeDesktopConfigPath,
   codexDesktopListed,
   codexThreadUrl,
+  homeDir,
   isCodexDesktopRunning,
   openCodexDesktopProject,
   startCodexDesktopIfClosed,
@@ -274,10 +275,22 @@ describe("platform facts", () => {
     fs.writeFileSync(override, "fixture", { mode: 0o755 });
     const options = { platform: "win32", env: { PATH: `${path.join(sandbox, "missing-path")};${directory}` }, packaged: () => null };
     assert.equal(resolveCodexBin(undefined, options), native);
+    assert.equal(resolveCodexBin(undefined, { ...options, env: { Path: options.env.PATH } }), native);
     assert.equal(resolveCodexBin(undefined, { ...options, env: { ...options.env, CODEX_CLI_PATH: override } }), override);
     const inspected = [];
     assert.equal(resolveCodexBin(undefined, { platform: "win32", env: {}, runnable: candidate => { inspected.push(candidate); return false; }, packaged: () => null }), "codex");
     assert.deepEqual(inspected, []);
+  });
+
+  it("prefers the executable packaged beside an npm shim over the shim", () => {
+    const directory = path.join(sandbox, "npm-shim");
+    const shim = path.join(directory, "codex.cmd");
+    const manifest = path.join(directory, "node_modules", "@openai", "codex", "package.json");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(shim, "fixture");
+    const resolve = packaged => resolveCodexBin(undefined, { platform: "win32", env: {}, candidates: [shim], runnable: candidate => candidate === shim, packaged });
+    assert.equal(resolve(value => value.manifest === manifest ? "native.exe" : null), "native.exe");
+    assert.equal(resolve(() => null), shim);
   });
 
   it("skips incomplete Windows updates and rediscovers the replacement executable", () => {
@@ -807,3 +820,12 @@ it("percent-encodes the thread id before opening a codex:// link", async () => {
      activate: false, platform: "win32", run: async () => assert.fail("must not launch Windows navigation"),
    }), { code: "BACKGROUND_NAVIGATION_UNAVAILABLE" });
  });
+
+it("uses the Windows profile as home even when HOME points elsewhere", () => {
+  const env = { HOME: "/tools/home", USERPROFILE: "/profiles/user" };
+  assert.equal(homeDir(env, "win32"), "/profiles/user");
+  for (const platform of ["darwin", "linux"]) assert.equal(homeDir(env, platform), "/tools/home");
+  assert.equal(homeDir({ HOME: "/tools/home" }, "win32"), "/tools/home");
+  assert.equal(homeDir({ USERPROFILE: "/profiles/user", HOME: "" }, "linux"), "/profiles/user");
+  assert.equal(homeDir({}), os.homedir());
+});

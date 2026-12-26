@@ -10,7 +10,7 @@
   <a href="https://www.npmjs.com/package/@minhspark/codex-mcp-bridge"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads.svg" height="20" alt="npm downloads" /></a>
   <a href="https://www.npmcharts.com/compare/%40minhspark%2Fcodex-mcp-bridge?minimal=true"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-downloads-month.svg" height="20" alt="npm downloads / month" /></a>
   <br />
-  <a href="https://github.com/buidangminh23/codex-mcp-bridge/network/dependents"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-used-by.svg" height="20" alt="Used by repositories (Libraries.io)" /></a>
+  <a href="https://github.com/buidangminh23/codex-mcp-bridge/network/dependents"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-used-by.svg" height="20" alt="Used by repositories (GitHub)" /></a>
   <a href="https://skills.sh/buidangminh23/codex-mcp-bridge/codex-bridge"><img src="https://skills.sh/b/buidangminh23/codex-mcp-bridge?label=skills.sh" height="20" alt="skills.sh installs" /></a>
   <a href="https://buidangminh23.github.io/codex-mcp-bridge/"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-github-views.svg" height="20" alt="GitHub views / source window" /></a>
   <a href="LICENSE"><img src="https://raw.githubusercontent.com/buidangminh23/codex-mcp-bridge/analytics/stats-npm-license.svg" height="20" alt="license" /></a>
@@ -132,6 +132,8 @@ Codex ↔ Claude, Codex ↔ Antigravity, and Claude ↔ Antigravity workers comm
 On Windows, add `.cmd` to terminal commands. Provider quotas and tool permissions still apply. [Worker setup and authorization](docs/project-onboarding.md)
 
 ### Manage work across computers
+
+Use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to start new work in a Codex Desktop task on another computer, or to continue an existing idle session by its `sessionId`. The dashboard's memory setting applies only to queued worker jobs.
 
 Run `worker-relay dashboard` inside the local project to open the operator dashboard. Add an existing macOS/Linux remote Codex profile with `worker-relay dashboard --host mac`. Run the same command again to reopen the dashboard. From a source checkout use `node scripts/worker-relay.mjs dashboard`. The dashboard listens on loopback, and the coordinator keeps scheduling when its browser windows close.
 
@@ -292,10 +294,15 @@ This combined entrypoint has been verified on macOS with Claude Code's native `-
 
 - **Claude → Codex** — “Start a new Codex task in this project and review the changes.”
 - **Codex → Claude** — “Send this brief to Claude Desktop in this project. Start a Code session if needed.”
+- **Split a job:** “Split this work across Claude, Codex and Antigravity.” In any of the three apps, the agent calls [`plan_work`](REFERENCE.md#split-work-across-agents), shows who does what on which model, then sends each part. Reviews go to a different agent than the author when one has quota, and tasks that change the same files run one after another. After a failure or a poor result, the agent plans again with what happened, and the task moves to another account or a stronger model when the rules allow it.
 - **Background work:** “Send this task to a Claude worker in this project.”
-- **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send a brief to a session in the mapped project. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
+- **Another computer:** from an existing AI session, use [`send_to_fleet_session`](REFERENCE.md#cross-machine-ai-sessions) to send new work to a new Codex task in the mapped project, or pass `sessionId` to continue related work. To inspect a particular Codex Desktop task from Codex, use [`remote_codex` over SSH](REFERENCE.md#codex-to-codex-over-ssh).
 
 Native Desktop handoffs can create a missing directory inside the sender's verified project and record workspace trust for that exact folder. Codex checks the saved local project before creating the task. For a new Claude session, the bridge submits a one-time check automatically and sends the work through the relay after verification. Set `prepareProject: false` to require an existing destination. Project restrictions and app permissions still apply. [First-send options](docs/daily-handoffs.md#first-send)
+
+Antigravity Desktop can send and receive in a conversation with multiple folders. The first folder in the conversation is its working directory. The bridge checks that the local inventory and live Antigravity metadata agree on the project and the ordered folders. Every folder must be registered in the project. Additional folders do not expand the set of eligible destinations.
+
+For automatic delivery to Antigravity Desktop, use `create_antigravity_conversation` to start a new conversation in the project (with optional `model` and `title`), or `list_antigravity_conversations` and `send_to_antigravity_conversation` to continue an existing idle Desktop conversation on the model it already uses. Antigravity may not run the model you ask for; `modelApplied` on the receipt says whether it was confirmed. The native sidecar sends the message directly. Keep the request ID and pass `waitSec` or check `read_antigravity_delivery` for the reply. Inside Antigravity Desktop or CLI, use `agent_bridge_status` to verify the sender before a return handoff. Native tool approvals still apply.
 
 Antigravity App replies stay in their App conversation. Independent workers return separate delivery receipts.
 
@@ -331,6 +338,8 @@ npm install -g github:danyiimp/codex-mcp-bridge#v1.18.0-csb.1
 ```
 
 Supervisor-based installs reload compatible updates when idle. Older installs or changed MCP settings need a one-time reconnect; see [upgrade instructions](https://github.com/danyiimp/codex-mcp-bridge/blob/main/REFERENCE.md#upgrading-an-install-you-already-have).
+
+On Windows use `codex-sites-connector.cmd` and a Windows project path. Open the printed pairing URL, enter the confirmation code from the connector if the page asks for it, and select **Connect this computer**. Never open a pairing link that someone else sent you. Keep Codex Desktop and the connector running.
 
 The hosted service stores account/connector identifiers, prompts, and returned results; its operator, Bui Dang Minh, can access these records. Disconnecting revokes access but does not erase history or stop dispatched tasks. Request deletion through [support](https://github.com/buidangminh23/codex-mcp-bridge/issues) without posting private content publicly. Availability follows [OpenAI's Sites access rules](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites).
 
@@ -370,11 +379,9 @@ npm cache verify
 
 ## Optional active-install statistics
 
-```bash
-npm install -g github:danyiimp/codex-mcp-bridge#v1.18.0-csb.1
-```
+The package and usage badges above refer to the upstream project. This fork keeps its separate release workflow.
 
-Usage reporting is **off by default**. Use `codex-mcp-bridge telemetry status` to inspect it, or `telemetry enable` / `telemetry disable` to change it. Reports include a random installation ID, UTC day, version, and OS; no chats, paths, accounts, or credentials. `DO_NOT_TRACK=1` or `CODEX_BRIDGE_TELEMETRY=0` disables reporting.
+Usage reporting is **off by default**. Use `codex-mcp-bridge telemetry status` to inspect it, or `telemetry enable` / `telemetry disable` to change it. Reports include a random installation ID, UTC day, version, and OS; no chats, paths, accounts, or credentials. Versions after 2.13.0 send them to `bridge-stats.minhspark.com`, a Cloudflare Worker with a D1 database ([source](https://github.com/buidangminh23/codex-mcp-bridge/tree/main/sites/bridge-stats)), which publishes only aggregate counts and deletes reports after 90 days. Versions up to 2.13.0 keep reporting to the previous service until you update. `DO_NOT_TRACK=1` or `CODEX_BRIDGE_TELEMETRY=0` disables reporting.
 
 Start with `codex doctor` for Codex installation problems and `claude doctor` for Claude Code. Then inspect the MCP registrations and the status tools in [verification](#verify-the-installation).
 

@@ -5,7 +5,7 @@ import { homeDir } from './platform.mjs';
 // CCS resolves CCS_DIR directly, and the legacy CCS_HOME as <home>/.ccs.
 // Discover per call: creating/switching a profile must not require an MCP restart.
 export function discoverClaudeConfigDirs(env = process.env) {
-  const home = env.HOME ?? env.USERPROFILE ?? homeDir();
+  const home = homeDir(env);
   const directories = new Map();
   const warnings = [];
   const warn = (directory, error) => {

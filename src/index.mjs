@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { activeClaudeDesktopConfigPath } from "./desktop-account-context.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -11,7 +12,6 @@ import {
   IS_MACOS,
   IS_WINDOWS,
   PLATFORM_LABEL,
-  claudeDesktopConfigPath,
   codexThreadUrl,
   hasCodexDesktopApp,
   isDesktopAppServerRunning,
@@ -31,7 +31,7 @@ import { desktopTasksConfigured } from "./native-relay.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
 import { assertRoutingReload, clientReloadReason, createReloadControl } from "./reload-control.mjs";
-import { accountIdentity, assertAccountIdentity, publicAccountState, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { accountIdentity, assertAccountIdentity, claudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { createQueuedDeliveryDrain, createQueuedDeliveryStore, queuedDeliveryEnabled } from "./queued-claude-delivery.mjs";
 import { PeerEndpoint, assertClaudeSessionCwd, listClaudeSessions, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
@@ -43,6 +43,7 @@ import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
 import { DesktopReplyReceipts } from "./desktop-reply-receipts.mjs";
 import { registerDesktopReadTools } from "./desktop-read-tools.mjs";
+import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { PROJECT_SETUP_TOOLS, registerProjectOnboardingTools } from "./project-onboarding-tools.mjs";
 import { createRelayWake, relayWakeEnabled } from "./relay-wake.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -52,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "2.15.2-csb.1";
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
 /**
@@ -107,7 +108,7 @@ async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   const accounts = readBridgeAccounts();
   assertAccountIdentity(context.accounts, accounts);
   await assertClaudeSenderContext(context.caller, {
-    account: accounts.claude,
+    account: selectClaudeAccount(accounts, context.accounts.claude).claude,
     ...(!verifyProcess ? { readAncestry: async () => context.caller.lineage } : {}),
   });
   context.signal?.throwIfAborted();
@@ -145,6 +146,11 @@ function trustCodexWorkspace(context) {
     recheck();
   } });
   context.trustedProject ||= result.changed;
+}
+
+function desktopConfigLocation() {
+  try { return activeClaudeDesktopConfigPath(); }
+  catch (error) { return `unresolved (${error.message})`; }
 }
 
 const asSentence = (text) => /[.!?]$/.test(text) ? text : `${text}.`;
@@ -296,6 +302,16 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
   };
 }
 
+function sendVerificationFailure({ threadId, deliveryId, err }) {
+  const failed = failure(err, { deliveryState: "unknown", readOnly: false, deliveryId, threadId });
+  const [message, ...rest] = failed.content;
+  return {
+    ...failed,
+    content: [{ ...message, text: [message.text, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, "deliveryStatus: unconfirmed", "The prompt may have been delivered. Do not resend. Continue observing with wait_codex_reply and this deliveryId."].join("\n") }, ...rest],
+    structuredContent: { ...failed.structuredContent, threadId, deliveryId, deliveryStatus: "unconfirmed", nextAction: "wait_codex_reply" },
+  };
+}
+
 async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
   const context = desktopOperation.getStore();
   if (!prompt.trim()) throw new Error("A nonempty prompt is required to create a Desktop task.");
@@ -325,8 +341,19 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     dedupeName: name ?? "", requestId, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, deadline,
     onPrepared: (delivered) => replyReceipts.create(delivered, desktopOperation.getStore()),
   });
-  const deliveryId = created.deliveryId;
-  let delivered = deliveryId ? replyReceipts.read(deliveryId, desktopOperation.getStore()) : null;
+  let deliveryId = created.deliveryId;
+  let delivered = null;
+  let unreadableReceipt = null;
+  try {
+    if (deliveryId) delivered = replyReceipts.read(deliveryId, desktopOperation.getStore());
+  } catch (err) {
+    if (!created.reused) throw err;
+    unreadableReceipt = `The original reply receipt cannot be read here: ${err.code === "ENOENT" ? "it is no longer stored" : err.message}.`;
+    if (!created.threadId) {
+      return failure(new Error(`The original Desktop creation is still unconfirmed. ${unreadableReceipt} Do not resend or create again. Inspect the task list in Codex Desktop, or observe the creation from the Claude session that started it.`), { deliveryState: "unknown", readOnly: false, requestId });
+    }
+    deliveryId = undefined;
+  }
   if (delivered?.creationObservation) {
     let resolved;
     try {
@@ -343,6 +370,7 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     created.threadId = resolved.threadId;
   }
   const notes = [];
+  if (unreadableReceipt) notes.push(unreadableReceipt);
   if (workspace.note) notes.push(workspace.note);
   if (context.workspace?.created) notes.push("Created the project directory.");
   if (context.trustedProject) notes.push("Configured Codex trust for this project directory.");
@@ -401,14 +429,21 @@ async function createCodexThread({ cwd, model, name, prompt }) {
     await client.releaseThread(thread.id).catch(() => {});
     throw err;
   }
-  const threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
-  if (threadName) {
-    await client.call("thread/name/set", { threadId: thread.id, name: threadName });
-  }
   client.markAttached(thread.id, thread);
   security.registerThread(thread.id);
+  let threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
+  let nameNote = null;
+  if (threadName) {
+    try {
+      await client.call("thread/name/set", { threadId: thread.id, name: threadName });
+    } catch (err) {
+      nameNote = `could not name the thread: ${err.message}`;
+      threadName = null;
+    }
+  }
   return {
     threadId: thread.id,
+    nameNote,
     name: threadName ?? thread.name ?? "(unnamed)",
     cwd: thread.cwd ?? workspace.path,
     rollout: thread.path ?? "(not written yet)",
@@ -526,7 +561,7 @@ const server = new McpServer(
       "Use send_to_codex_thread only when an existing threadId is intentional; use " +
       "list_codex_threads or read_codex_thread to inspect sessions and codex_bridge_status to inspect wiring. " +
       "When a Desktop send returns nextAction=wait_codex_reply, continue observing with that tool and the returned deliveryId until completion, user input is required, or the user stops the task. Never resend to obtain a reply. Each observation is bounded, and the receipt survives reconnection. " +
-      BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
+      WORK_ROUTER_GUIDANCE + BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
   },
 );
 
@@ -555,8 +590,9 @@ function registerTool(name, definition, handler) {
         const startedAt = Date.now();
         const deadline = startedAt + callBudgetMs;
         const accounts = readBridgeAccounts();
-        const identity = requireBridgeAccounts(accounts);
-        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude }));
+        requireBridgeAccounts(selectClaudeAccount(accounts, claudeAccounts(accounts)[0]?.fingerprint));
+        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude, profiles: accounts.claudeProfiles }));
+        const identity = requireBridgeAccounts(selectClaudeAccount(accounts, caller.accountFingerprint));
         const readOnly = definition.annotations?.readOnlyHint === true;
         const context = { name, accounts: identity, caller, dispatched: false, startedAt, deadline, signal: args.at(-1)?.signal, readOnly, projectSetup: PROJECT_SETUP_TOOLS.has(name) };
         const guidance = deliveryReadGuidance(name, args[0]);
@@ -573,7 +609,7 @@ function registerTool(name, definition, handler) {
             }
             return result;
           } catch (error) {
-            return withheldDesktopResult(error, context, { readOnly, completed, guidance });
+            return withheldDesktopResult(error, context, { readOnly, completed, guidance: error?.code === "REPLY_ACCOUNT_CHANGED" ? null : guidance });
           }
         });
       }
@@ -593,11 +629,13 @@ function registerTool(name, definition, handler) {
 registerBackgroundTools(registerTool);
 registerFleetSessionTools(registerTool, { identify: async () => {
   runtime.assertCurrent();
-  const { claude } = readBridgeAccounts();
-  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, includePermissions: true }));
+  const { claude, claudeProfiles } = readBridgeAccounts();
+  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, profiles: claudeProfiles, includePermissions: true }));
   security.assertCwd(identity.cwd);
   return fleetSender("claude", identity, identity.accountFingerprint);
 } });
+
+registerWorkRouterTools(registerTool, { caller: "claude", identify: async () => ({ claudeFingerprint: desktopOperation.getStore()?.accounts?.claude ?? null }) });
 
 registerDesktopReadTools(registerTool, {
   desktopTasksEnabled, desktopTasks, replyReceipts, security, client,
@@ -662,6 +700,7 @@ registerTool(
       if (requestId !== undefined) throw new Error("Creation requestId requires Desktop native delivery; legacy app-server mode cannot safely deduplicate this request. No task was created.");
       const created = await createCodexThread({ cwd, prompt, name, model });
       if (created.workspace.note) notes.push(created.workspace.note);
+      if (created.nameNote) notes.push(created.nameNote);
       if (shouldOpen && !shouldRelease) {
         try {
           notes.push(`opened in Codex app: ${await openThreadInCodexApp(created.threadId)}`);
@@ -844,6 +883,7 @@ registerTool(
         return textResult(`${notes.length ? `${notes.join("\n")}\n` : ""}${body}${held}`, failed);
       } catch (err) {
         if (acceptedDelivery?.deliveryStatus === "accepted") return textResult(`threadId: ${threadId}\ndeliveryId: ${deliveryId}\nTask was accepted, but its reply receipt could not be updated: ${err.message}. Inspect the existing task; do not resend.`, true);
+        if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
         return failure(err);
       }
     }, {
@@ -893,7 +933,7 @@ registerTool(
       if (cwd) {
         const workspace = resolveWorkspacePath(cwd);
         security.assertCwd(workspace.path);
-        params.cwd = { paths: [workspace.path] };
+        params.cwd = [workspace.path];
       }
       if (searchTerm) params.searchTerm = searchTerm;
       const method = loadedOnly ? "thread/loaded/list" : "thread/list";
@@ -919,7 +959,7 @@ registerTool(
         rows.push(...security.filterThreads(threads.flatMap((thread) => {
           try {
             const normalized = normalizeThreadCwd(thread, { strict: true });
-            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd.paths[0], normalized.cwd))) return [];
+            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd[0], normalized.cwd))) return [];
             if (loadedOnly && searchTerm && !String(normalized?.name ?? normalized?.preview ?? "").toLowerCase().includes(searchTerm.toLowerCase())) return [];
             return [normalized];
           } catch {
@@ -985,6 +1025,7 @@ registerTool(
           `  cwd: ${created.cwd}`,
           `  rollout: ${created.rollout}`,
           ...(created.workspace.note ? [`  note: ${created.workspace.note}`] : []),
+          ...(created.nameNote ? [`  note: ${created.nameNote}`] : []),
         ].join("\n"),
       );
     } catch (err) {
@@ -1127,7 +1168,8 @@ registerTool(
       const targetCwd = cwd ? resolveWorkspacePath(cwd).path : undefined;
       const authorization = security.effectiveAccessScope(targetCwd);
       const native = await desktopTasks.status({ cwd: targetCwd });
-      const sender = await readClaudeSenderContext({ account: readBridgeAccounts().claude });
+      const { claude, claudeProfiles } = readBridgeAccounts();
+      const sender = await readClaudeSenderContext({ account: claude, profiles: claudeProfiles });
       const readiness = bridgeReadiness({ sender, scope: security.hardenedRoots.mode === "project-policy" ? security.hardenedRoots : { assert: (candidate) => { security.assertCwd(candidate); return candidate; } }, targetCwd, nativeAvailable: native.available, nativeDiagnostic: native.diagnostic, verifyTargetProject: captureDesktopProjectScope, authorizationMode: authorization.mode, existingTasks: authorization.existingTasks, savedProject: native.targetProject });
       const { targetProject: _targetProject, ...nativeStatus } = native;
       return { ...textResult([
@@ -1142,7 +1184,7 @@ registerTool(
         "app-server:     disabled in Desktop-only mode; no external endpoint is contacted",
         "autostart:      off; external app-server fallback is disabled",
         `security:       thread policy ${security.threadPolicy}, ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}; task permissions belong to Codex Desktop`,
-        `claude desktop config: ${claudeDesktopConfigPath()}`,
+        `claude desktop config: ${desktopConfigLocation()}`,
         `sender context: ${sender.status}${sender.taskId ? `; task ${sender.taskId}` : ""}`,
         ...(readiness.projectPolicy ? [`project policy: ${readiness.projectPolicy.file}; revision ${readiness.projectPolicy.revision ?? "unavailable"}; changes apply on the next operation`] : []),
         `authorization:  ${readiness.authorizationMode}; existing tasks ${readiness.existingTasks}`,
@@ -1173,7 +1215,7 @@ registerTool(
       `security:       thread policy ${security.threadPolicy} (${summary.allowAllThreads ? "all threads" : `${summary.authorizedThreads} pre-authorized thread(s)`}), ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}, sandbox ${security.sandbox}, approvals ${security.approvalPolicy}`,
       `desktop tasks:  ${desktopTasksEnabled ? "enabled; Desktop permissions, exact saved project, immediate visibility" : "disabled; app-server permissions (enable CODEX_BRIDGE_DESKTOP_TASKS=1 to use Desktop permissions)"}`,
       `live threads:   ${liveThreads ?? "(unknown)"}`,
-      `claude desktop config: ${claudeDesktopConfigPath()}`,
+      `claude desktop config: ${desktopConfigLocation()}`,
     ];
     if (IS_MACOS) {
       const desktopServer = isDesktopAppServerRunning();

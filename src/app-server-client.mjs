@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -37,7 +37,7 @@ export function parseListeningPids(output, port) {
         .split(/\r?\n/)
         .map((line) => line.trim().split(/\s+/))
         .filter((fields) => fields[0]?.toUpperCase() === "TCP")
-        .filter((fields) => fields.some((field) => field.toUpperCase() === "LISTENING"))
+        .filter((fields) => fields[2]?.endsWith(":0"))
         .filter((fields) => fields[1]?.endsWith(suffix))
         .map((fields) => Number(fields.at(-1)))
         .filter((pid) => Number.isInteger(pid) && pid > 0),
@@ -49,17 +49,19 @@ function appServerPort(url) {
   return url.replace(/^wss?:\/\//, "").split("/")[0].split(":").pop();
 }
 
-function listeningPids(port) {
+export function listeningPids(port, host = "127.0.0.1") {
   if (process.platform === "win32") {
     return parseListeningPids(
-      execFileSync("netstat.exe", ["-ano", "-p", "tcp"], {
+      execFileSync("netstat.exe", ["-ano", "-p", host.startsWith("[") ? "tcpv6" : "tcp"], {
         env: spawnEnv(),
         windowsHide: true,
       }),
       port,
     );
   }
-  return execFileSync("/usr/sbin/lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], {
+  const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find((candidate) => existsSync(candidate));
+  if (!lsof) throw new AppServerError(`lsof is required to find the app-server on port ${port}. Install it, or stop the codex app-server process yourself.`, "LSOF_UNAVAILABLE");
+  return execFileSync(lsof, ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], {
     env: spawnEnv(),
   })
     .toString()
@@ -90,6 +92,8 @@ export function writerLockWarning(threadId) {
     "interrupts every active turn, so use it only when all work on that server can stop.",
   ].join("\n");
 }
+
+const LATE_START_MS = 60000;
 
 export class AppServerError extends Error {
   constructor(message, code) {
@@ -129,6 +133,7 @@ export class CodexAppServerClient {
     this.threadOperations = new Map();
     this.attachingThreads = new Map();
     this.activeTurns = new Map();
+    this.lateStarts = new Map();
     this.connectionEpoch = 0;
   }
 
@@ -144,12 +149,23 @@ export class CodexAppServerClient {
     }
   }
 
+  async answeringHosts() {
+    const { hostname } = new URL(this.url);
+    if (hostname !== "localhost") return [hostname];
+    const answers = await Promise.all(["127.0.0.1", "[::1]"].map(async (host) => {
+      const url = new URL(this.url);
+      url.hostname = host;
+      return await new CodexAppServerClient({ url: url.href, autoStart: false, log: this.log }).isServerUp() ? host : null;
+    }));
+    return answers.filter(Boolean);
+  }
+
   async startServer() {
     const managedIssue = readManagedRequirementsIssue(this.requirementsPath);
     if (managedIssue) throw new AppServerError(managedIssue, "INVALID_MANAGED_CONFIG");
     this.log(`starting shared app-server on ${PLATFORM_LABEL}: ${this.codexBin} app-server --listen ${this.url}`);
     const needsShell = /\.(cmd|bat)$/i.test(this.codexBin);
-    const child = spawn(this.codexBin, ["app-server", "--listen", this.url], {
+    const child = spawn(needsShell ? `"${this.codexBin}"` : this.codexBin, ["app-server", "--listen", this.url], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -173,10 +189,14 @@ export class CodexAppServerClient {
    * delegations.
    */
   async stopServer() {
-    this.close();
-    if (!(await this.isServerUp())) return { stopped: false, reason: "no app-server was listening" };
+    if (!(await this.isServerUp())) {
+      this.close();
+      return { stopped: false, reason: "no app-server was listening" };
+    }
     const port = appServerPort(this.url);
-    const pids = listeningPids(port);
+    const pids = [];
+    for (const host of await this.answeringHosts()) pids.push(...listeningPids(port, host).filter((pid) => !pids.includes(pid)));
+    this.close();
     if (!pids.length) return { stopped: false, reason: `nothing is listening on port ${port}` };
     for (const pid of pids) {
       try {
@@ -258,6 +278,7 @@ export class CodexAppServerClient {
     this.unsubscribedThreads.clear();
     this.threadCwds.clear();
     this.attachingThreads.clear();
+    this.lateStarts.clear();
     for (const active of this.activeTurns.values()) active.needsReconcile = true;
     const pending = [...this.pending.values()];
     this.pending.clear();
@@ -356,7 +377,7 @@ export class CodexAppServerClient {
 
     if (msg.id !== undefined && msg.method === undefined) {
       const entry = this.pending.get(msg.id);
-      if (!entry) return;
+      if (!entry) return this.#settleLateStart(msg);
       this.pending.delete(msg.id);
       if (msg.error) {
         entry.reject(new AppServerError(msg.error.message ?? JSON.stringify(msg.error), msg.error.code));
@@ -372,6 +393,18 @@ export class CodexAppServerClient {
     }
 
     if (msg.method) this.#dispatchNotification(msg);
+  }
+
+  #settleLateStart(msg) {
+    const late = this.lateStarts.get(msg.id);
+    if (!late) return;
+    this.lateStarts.delete(msg.id);
+    if (this.activeTurns.get(late.threadId) !== late.active) return;
+    const turn = msg.result?.turn;
+    late.active.turnId ??= turn?.id ?? null;
+    if (msg.error || late.active.completedIds.has(late.active.turnId) || ["completed", "interrupted", "failed"].includes(turn?.status)) {
+      this.activeTurns.delete(late.threadId);
+    }
   }
 
   #dispatchNotification(msg) {
@@ -459,7 +492,7 @@ export class CodexAppServerClient {
           respond({
             success: false,
             contentItems: [
-              { type: "text", text: "codex-mcp-bridge registers no dynamic tools." },
+              { type: "inputText", text: "codex-mcp-bridge registers no dynamic tools." },
             ],
           });
           return;
@@ -522,6 +555,12 @@ export class CodexAppServerClient {
     } catch (err) {
       if (active && !["REQUEST_TIMEOUT", "CONNECTION_CLOSED"].includes(err.code) && this.activeTurns.get(threadId) === active) {
         this.activeTurns.delete(threadId);
+      }
+      if (active && err.code === "REQUEST_TIMEOUT") {
+        active.awaitingStartResponse = false;
+        active.needsReconcile = true;
+        active.unansweredUntil = Date.now() + LATE_START_MS;
+        this.lateStarts.set(id, { threadId, active });
       }
       throw err;
     }
@@ -605,7 +644,8 @@ export class CodexAppServerClient {
         });
         return true;
       }
-      if (status === "idle" || status === "notLoaded" || (active?.turnId && turns.some((turn) =>
+      const unanswered = active && !active.turnId && active.unansweredUntil > Date.now();
+      if (!unanswered && (status === "idle" || status === "notLoaded") || (active?.turnId && turns.some((turn) =>
         turn?.id === active.turnId && ["completed", "interrupted", "failed"].includes(turn.status)))) {
         this.activeTurns.delete(threadId);
         return true;

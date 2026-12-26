@@ -3,9 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { accountIdentity } from "./bridge-account-context.mjs";
+import { accountIdentity, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { preflightFailure } from "./recipient-preflight.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const SCHEMA_VERSION = 1;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -38,6 +39,9 @@ export const QUEUE_STATES = Object.freeze({
 
 const ACTIVE_STATES = new Set([QUEUE_STATES.queued, QUEUE_STATES.dispatching]);
 const NO_RESEND_STATES = new Set([...ACTIVE_STATES, QUEUE_STATES.sentUnconfirmed, QUEUE_STATES.unknown]);
+const DELIVERED_DEDUPE_MS = 60 * 60 * 1000;
+const LOCK_WAIT_MS = 2000;
+const LOCK_STALE_MS = 10000;
 const EXPIRED_REASON = "This queued message expired before a bridge inside the session delivered it, and it was not delivered. Either the session did not reopen, or its codex-bridge could not run or verify its identity.";
 const UNKNOWN_REASON = "Delivery stopped during dispatch. The message may have reached the session, and it will not be sent again. Inspect the session before any follow-up.";
 
@@ -56,7 +60,7 @@ function writeAtomic(file, value) {
     } finally {
       fs.closeSync(handle);
     }
-    fs.renameSync(temp, file);
+    replaceFileSync(temp, file);
   } catch (error) {
     fs.rmSync(temp, { force: true });
     throw error;
@@ -139,10 +143,43 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
 
   const read = (id) => (typeof id === "string" && ENTRY_FILE.test(`${id}.json`) && rootIsPrivate() ? readFile(`${id}.json`) : null);
 
-  const transition = (entry, from, patch) => {
+  const lockOwner = (file) => {
+    try { return fs.readFileSync(file, "utf8"); } catch { return null; }
+  };
+
+  const takeStaleLock = (lock) => {
+    const observed = fs.statSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!observed || Date.now() - Number(observed.mtimeMs) <= LOCK_STALE_MS) return false;
+    const aside = `${lock}.${crypto.randomUUID()}.tmp`;
+    try { fs.renameSync(lock, aside); } catch { return false; }
+    const moved = fs.statSync(aside, { bigint: true });
+    const stale = moved.dev === observed.dev && moved.ino === observed.ino;
+    if (!stale) { try { fs.linkSync(aside, lock); } catch {} }
+    fs.rmSync(aside, { force: true });
+    return stale;
+  };
+
+  const exclusively = (id, action) => {
+    const lock = path.join(root, `${id}.lock`);
+    const token = crypto.randomUUID();
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try { fs.writeFileSync(lock, token, { flag: "wx", mode: 0o600 }); break; }
+      catch (error) {
+        if (error.code !== "EEXIST" && !(process.platform === "win32" && error.code === "EPERM")) throw error;
+        if (takeStaleLock(lock)) continue;
+        if (Date.now() > deadline) throw preflightFailure("CLAUDE_QUEUE_LOCKED", "Another bridge process is updating the delivery queue. Nothing was queued. Retry this request.");
+        else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    try { return action(); }
+    finally { if (lockOwner(lock) === token) fs.rmSync(lock, { force: true }); }
+  };
+
+  const transition = (entry, from, patch) => read(entry.id)?.state !== from ? null : exclusively(entry.id, () => {
     const current = read(entry.id);
     return current?.state === from ? update(current, patch) : null;
-  };
+  });
 
   const settled = (entry, at) => {
     if (entry.state === QUEUE_STATES.queued && entry.expiresAt <= at) return { state: QUEUE_STATES.expired, reason: EXPIRED_REASON };
@@ -166,8 +203,13 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     const draft = { schemaVersion: SCHEMA_VERSION, id: crypto.randomUUID(), state: QUEUE_STATES.queued, createdAt, updatedAt: createdAt, expiresAt: createdAt + QUEUE_LIMITS.ttlMs, message, sender, recipient };
     draft.dedupeKey = dedupeKey(draft);
     if (Buffer.byteLength(JSON.stringify(draft), "utf8") + ENTRY_UPDATE_HEADROOM_BYTES > QUEUE_LIMITS.maxEntryBytes) throw preflightFailure("CLAUDE_QUEUE_MESSAGE_TOO_LARGE", "This message is too large for queued delivery once encoded. Nothing was queued or sent.");
+    return exclusively("enqueue", () => admit(draft, recipient, createdAt));
+  };
+
+  const admit = (draft, recipient, createdAt) => {
     const entries = list();
-    const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
+    const repeatable = (entry) => entry.state === QUEUE_STATES.sentUnconfirmed && createdAt - entry.updatedAt > DELIVERED_DEDUPE_MS;
+    const duplicate = entries.find((entry) => entry.dedupeKey === draft.dedupeKey && NO_RESEND_STATES.has(entry.state) && !repeatable(entry) && settled(entry, createdAt)?.state !== QUEUE_STATES.expired);
     if (duplicate) return { entry: duplicate, duplicate: true };
     const active = entries.filter((entry) => ACTIVE_STATES.has(entry.state) && entry.expiresAt > createdAt);
     if (active.length >= QUEUE_LIMITS.maxActive || active.filter((entry) => entry.recipient.taskId === recipient.taskId).length >= QUEUE_LIMITS.maxActivePerRecipient) {
@@ -220,7 +262,8 @@ export function createQueuedDeliveryStore({ root = path.join(os.homedir(), ".cla
     for (const entry of list()) {
       const patch = settled(entry, at);
       if (patch) {
-        if (transition(entry, entry.state, patch) && patch.state === QUEUE_STATES.unknown) release(entry.id);
+        try { if (transition(entry, entry.state, patch) && patch.state === QUEUE_STATES.unknown) release(entry.id); }
+        catch (error) { log(`queued delivery ${entry.id} was not swept: ${error.message}`); }
       } else if (entry.state === QUEUE_STATES.queued) {
         releaseStaleClaim(entry.id, at);
       } else if (!ACTIVE_STATES.has(entry.state) && at - entry.updatedAt > QUEUE_LIMITS.terminalRetentionMs) {
@@ -269,10 +312,10 @@ export function createQueuedDeliveryDrain({ store, readAccounts, readSender, lis
 
   const readIdentity = async () => {
     const accounts = readAccounts();
-    const identity = accountIdentity(accounts);
-    if (!identity) return null;
-    const context = await readSender({ account: accounts.claude });
-    return context?.status === "verified" ? { context, identity } : null;
+    const context = await readSender({ account: accounts.claude, profiles: accounts.claudeProfiles });
+    if (context?.status !== "verified") return null;
+    const identity = accountIdentity(selectClaudeAccount(accounts, context.accountFingerprint));
+    return identity ? { context, identity } : null;
   };
 
   const sameRecipient = (entry, { context, identity }) => entry.recipient.taskId === context.taskId

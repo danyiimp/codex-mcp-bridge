@@ -20,12 +20,13 @@ const delay = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // PeerEndpoint discovers its registry at call time; never publish test peers
 // into the developer's real Claude session registry.
-const originalHome = process.env.HOME;
+const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const originalHome = process.env[homeKey];
 const registryHome = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-hardened-home-"));
-before(() => { process.env.HOME = registryHome; });
+before(() => { process.env[homeKey] = registryHome; });
 after(() => {
-  if (originalHome === undefined) delete process.env.HOME;
-  else process.env.HOME = originalHome;
+  if (originalHome === undefined) delete process.env[homeKey];
+  else process.env[homeKey] = originalHome;
   fs.rmSync(registryHome, { recursive: true, force: true });
 });
 
@@ -174,6 +175,18 @@ test("hardened configured roots reject same-path replacement", (t) => {
   t.after(() => fs.rmSync(moved, { recursive: true, force: true }));
   assert.equal(policy.allows(root), false);
   assert.throws(() => policy.capture(root), /retargeted or replaced/);
+});
+
+test("hardened roots that differ only by case are distinct when they are different directories", (t) => {
+  const roots = ["App", "app"].map((name) => path.resolve("case-roots", name));
+  const inodes = new Map(roots.map((root, index) => [root, BigInt(index + 1)]));
+  const { statSync } = fs;
+  t.mock.method(fs.realpathSync, "native", (value) => value);
+  t.mock.method(fs, "statSync", (value, ...rest) => inodes.has(value)
+    ? { isDirectory: () => true, dev: 1n, ino: inodes.get(value), birthtimeNs: 1n } : statSync(value, ...rest));
+  assert.deepEqual(createHardenedRootPolicy(strictEnv(roots.join(path.delimiter))).roots, roots);
+  inodes.set(roots[1], inodes.get(roots[0]));
+  assert.throws(() => createHardenedRootPolicy(strictEnv(roots.join(path.delimiter))), /distinct directories/);
 });
 
 test("hardened relay rejects raw, accountless, and unverified frames before dispatch", async () => {

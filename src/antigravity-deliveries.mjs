@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureBridgeDirectory } from "./antigravity-ipc.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -26,7 +27,7 @@ export class AntigravityDeliveries {
     return path.join(this.directory, `${requestId}.json`);
   }
 
-  read(requestId) {
+  #readRaw(requestId) {
     const file = this.file(requestId);
     let descriptor;
     try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)); }
@@ -49,12 +50,21 @@ export class AntigravityDeliveries {
       record = JSON.parse(buffer.subarray(0, bytes).toString("utf8"));
     } finally { fs.closeSync(descriptor); }
     if (record.requestId !== requestId) throw new Error("Delivery identity mismatch");
-    if (record.status === "pending" && !this.active.has(requestId)) {
+    return record;
+  }
+
+  #materialize(record) {
+    if (!record) return null;
+    if (record.status === "pending" && !this.active.has(record.requestId)) {
       const error = Object.assign(new Error("This process cannot observe the original worker. Inspect the original delivery receipt; do not resend or open a chat to load the relay."), { code: "ANTIGRAVITY_WORKER_UNAVAILABLE", phase: "receipt", deliveryState: "unknown" });
-      const diagnostic = bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation ?? "send", requestId, conversationId: record.conversationId });
+      const diagnostic = bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation ?? "send", requestId: record.requestId, conversationId: record.conversationId });
       return { ...record, status: "unknown", reason: diagnostic.reason, diagnostic };
     }
     return record;
+  }
+
+  read(requestId) {
+    return this.#materialize(this.#readRaw(requestId));
   }
 
   identify(requestId, conversationId) {
@@ -68,29 +78,90 @@ export class AntigravityDeliveries {
     if (!this.active.has(requestId)) throw new Error("Cannot prepare inactive delivery observation");
     if (observation?.version !== 1 || !["ready", "unavailable"].includes(observation.status)
         || !/^[a-f0-9]{64}$/.test(observation.promptSha256 ?? "") || typeof observation.projectId !== "string"
+        || observation.workspaceSha256 !== undefined && !/^[a-f0-9]{64}$/.test(observation.workspaceSha256)
         || observation.status === "ready" && (!UUID.test(observation.trajectoryId ?? "") || !Number.isSafeInteger(observation.beforeStepIndex) || observation.beforeStepIndex < -1)) throw new Error("Invalid native observation boundary");
     const record = this.read(requestId);
     record.nativeObservation = { version: 1, status: observation.status, promptSha256: observation.promptSha256, projectId: observation.projectId,
+      ...(observation.workspaceSha256 ? { workspaceSha256: observation.workspaceSha256 } : {}),
       ...(observation.status === "ready" ? { trajectoryId: observation.trajectoryId, beforeStepIndex: observation.beforeStepIndex } : { code: "ANTIGRAVITY_TRANSCRIPT_UNAVAILABLE" }) };
     this.write(record);
   }
 
   async refresh(requestId, observe) {
-    const record = this.read(requestId);
-    if (!record || this.active.has(requestId)) return record;
-    const refreshed = await observe(record);
-    if (!refreshed || refreshed.requestId !== record.requestId || refreshed.digest !== record.digest || refreshed.cwd !== record.cwd
-        || refreshed.conversationId !== record.conversationId || refreshed.surface !== record.surface || JSON.stringify(refreshed.sender) !== JSON.stringify(record.sender)) throw new Error("Observation changed the delivery identity");
-    const current = this.read(requestId);
-    if (this.active.has(requestId) || JSON.stringify(current) !== JSON.stringify(record)) return current;
-    if (refreshed.status === "reply_received") this.write(refreshed);
+    const beforeRaw = this.#readRaw(requestId);
+    if (!beforeRaw || this.active.has(requestId)) return this.#materialize(beforeRaw);
+    const record = this.#materialize(beforeRaw);
+    const observed = await observe(record);
+    if (!observed || observed.requestId !== record.requestId || observed.digest !== record.digest || observed.cwd !== record.cwd
+        || observed.conversationId !== record.conversationId || observed.surface !== record.surface
+        || (beforeRaw.taskId !== undefined && observed.taskId !== beforeRaw.taskId)
+        || JSON.stringify(observed.sender) !== JSON.stringify(record.sender)) throw new Error("Observation changed the delivery identity");
+    let refreshed = observed;
+    if (["reply_received", "completed"].includes(observed.status) && (observed.reason !== undefined || observed.diagnostic !== undefined)) {
+      const { reason: _reason, diagnostic: _diagnostic, ...clean } = observed;
+      refreshed = clean;
+    }
+    const afterRaw = this.#readRaw(requestId);
+    if (!afterRaw || this.active.has(requestId) || JSON.stringify(afterRaw) !== JSON.stringify(beforeRaw)) return this.#materialize(afterRaw);
+    const persistable = ["reply_received", "completed", "failed", "refused", "held", "denied", "expired", "dropped", "interrupted"].includes(refreshed.status);
+    if (persistable && (refreshed.status === "reply_received" || ["pending", "accepted", "sent_unconfirmed", "unknown"].includes(afterRaw.status))) {
+      this.write(refreshed);
+    }
     return refreshed;
   }
 
   write(record) {
-    const temporary = `${this.file(record.requestId)}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-    fs.renameSync(temporary, this.file(record.requestId));
+    const temporary = `${this.file(record.requestId)}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+      replaceFileSync(temporary, this.file(record.requestId));
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
+  list({ filter, limit = 20 } = {}) {
+    const max = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 20;
+    let dirStat;
+    try { dirStat = fs.lstatSync(this.directory); }
+    catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
+    const entries = fs.readdirSync(this.directory);
+    const records = [];
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!UUID.test(id)) continue;
+      let record;
+      try { record = this.read(id); }
+      catch { continue; }
+      if (!record) continue;
+      if (filter && !filter(record)) continue;
+      records.push(record);
+    }
+    records.sort((a, b) => Date.parse(b.createdAt ?? 0) - Date.parse(a.createdAt ?? 0));
+    return records.slice(0, max);
+  }
+
+  some(predicate) {
+    let dirStat;
+    try { dirStat = fs.lstatSync(this.directory); }
+    catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error("Invalid delivery directory");
+    for (const name of fs.readdirSync(this.directory)) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!UUID.test(id)) continue;
+      let record;
+      try { record = this.read(id); }
+      catch { continue; }
+      if (record && predicate(record)) return true;
+    }
+    return false;
   }
 
   async dispatch(request, operation, diagnosticOptions = {}) {
@@ -101,7 +172,21 @@ export class AntigravityDeliveries {
       if (existing.digest !== digest) throw Object.assign(new Error("requestId was already used for a different delivery; inspect the original receipt before further action"), { code: "ANTIGRAVITY_REQUEST_ID_CONFLICT", phase: "validation", deliveryState: "not_sent" });
       return existing;
     }
-    const record = { requestId, digest, status: "pending", operation: diagnosticOptions.operation ?? "send", cwd: request.cwd, sender: request.sender, conversationId: request.conversationId ?? null, surface: request.surface, createdAt: new Date().toISOString() };
+    const record = {
+      requestId,
+      digest,
+      status: "pending",
+      operation: diagnosticOptions.operation ?? "send",
+      cwd: request.cwd,
+      sender: request.sender,
+      conversationId: request.conversationId ?? null,
+      ...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+      ...(request.model !== undefined ? { model: request.model } : {}),
+      ...(request.effort !== undefined ? { effort: request.effort } : {}),
+      ...(request.title !== undefined ? { title: request.title } : {}),
+      surface: request.surface,
+      createdAt: new Date().toISOString(),
+    };
     const diagnose = (error) => bridgeDiagnostic(error, { component: "antigravity-deliveries", operation: record.operation, ...diagnosticOptions, requestId, conversationId: record.conversationId, msgId: error.msgId });
     try { fs.writeFileSync(this.file(requestId), JSON.stringify(record), { flag: "wx", mode: 0o600 }); }
     catch (error) {
@@ -125,6 +210,7 @@ export class AntigravityDeliveries {
       record.diagnostic = diagnose(error);
       record.status = record.diagnostic.deliveryState === "not_sent" ? "failed" : "unknown";
       record.reason = record.diagnostic.reason;
+      if (typeof error.conversationId === "string" && UUID.test(error.conversationId)) record.conversationId = error.conversationId;
       if (typeof error.msgId === "string" && UUID.test(error.msgId)) record.result = { msgId: error.msgId, completed: false };
       if (error.accountContext) record.result = { ...record.result, accountContext: error.accountContext };
     }).finally(() => {

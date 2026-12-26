@@ -58,7 +58,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZE_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_INITIALIZE_DELAY)));
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZED_MARKER) fs.writeFileSync(process.env.TEST_INITIALIZED_MARKER, 'answered');
     if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:process.env.TEST_NO_LIST_CHANGED ? {} : {listChanged:true}},serverInfo:{name:'fixture',version:VERSION}};
-    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'}}]};
+    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]};
     else if (msg.method === 'ping') result = {};
     else result = await control.run(async () => {
       const name = msg.params.name;
@@ -68,6 +68,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
         catch(error) { return {content:[{type:'text',text:error.message}],isError:true,structuredContent:{code:error.code}}; }
       }
 
+      if (msg.params.arguments?.exit) process.exit(9);
       if (name === 'hold') pending = true;
       if (name === 'release') pending = false;
       if (name === 'waitForCancel') {
@@ -195,6 +196,18 @@ for (const entry of ["index.mjs", "claude-bridge.mjs", "native-relay-companion.m
   });
 }
 
+it("reads the whole installation only when a marker file changes or the long interval ends", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RELOAD_INSPECT_MS: "600000" });
+  assert.equal((await api.call()).structuredContent.version, "A");
+  await new Promise(resolve => setTimeout(resolve, 500));
+  fixture.update("B");
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal((await api.call()).structuredContent.version, "A");
+  fs.writeFileSync(path.join(fixture.root, "package.json"), '{"type":"module","version":"2"}');
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+});
+
 it("reports what changed in the tool list a client already holds", () => {
   const status = { name: "status", description: "old" };
   const removed = { name: "start_session" };
@@ -311,6 +324,62 @@ it("releases a cancelled tool request even when the MCP worker sends no final re
   assert.equal(ledger(), "started\ncancelled\n");
 });
 
+it("drains every accepted call when the client closes its output before the replies", { timeout: 60000 }, async t => {
+  const fixture = installation(t, "claude-bridge.mjs");
+  fs.writeFileSync(path.join(fixture.root, "src", fixture.entry), `
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { createReloadControl, exitWhenClientCloses } from './reload-control.mjs';
+const record = text => fs.appendFileSync(process.env.TEST_LEDGER, text + '\\n');
+const control = createReloadControl({entry: 'claude-bridge.mjs'});
+control.listen();
+exitWhenClientCloses({busy: () => control.working ? 'calls are still active' : null, exit: code => { record('exit ' + code); process.exit(code); }});
+readline.createInterface({input: process.stdin}).on('line', async line => {
+  const msg = JSON.parse(line);
+  if (!msg.method || !Object.hasOwn(msg, 'id')) return;
+  let result = {};
+  if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'A'}};
+  else if (msg.method === 'tools/call') result = await control.run(async () => {
+    const {delay} = msg.params.arguments;
+    record('started ' + delay);
+    await new Promise(resolve => setTimeout(resolve, delay));
+    record('done ' + delay);
+    return {content:[]};
+  });
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result}) + '\\n');
+});
+`);
+  const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), CODEX_BRIDGE_EARLY_HANDSHAKE: "0", TEST_LEDGER: fixture.ledger,
+    HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: path.join(fixture.root, "Roaming"), LOCALAPPDATA: path.join(fixture.root, "Local"),
+    CLAUDE_CONFIG_DIR: path.join(fixture.root, ".claude"), CODEX_HOME: path.join(fixture.root, ".codex") };
+  const child = spawn(process.execPath, [fixture.launcher], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const closed = new Promise(resolve => child.once("exit", resolve));
+  t.after(async () => { child.kill(); await closed; fixture.cleanup(); });
+  child.stdin.on("error", () => {});
+  let stderr = "";
+  child.stderr.on("data", data => { stderr += data; });
+  let stdout = "";
+  child.stdout.on("data", data => { stdout += data; });
+  const until = async (ready, detail) => {
+    const deadline = Date.now() + 20000;
+    while (!ready()) {
+      if (Date.now() > deadline) assert.fail(`${detail}\n${stderr}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const ledger = () => fs.existsSync(fixture.ledger) ? fs.readFileSync(fixture.ledger, "utf8").trim().split("\n") : [];
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+  await until(() => stdout.includes("serverInfo"), "the worker did not initialize");
+  for (const [id, delay] of [[2, 1000], [3, 2500]]) send({ id, method: "tools/call", params: { name: "wait", arguments: { delay } } });
+  await until(() => ledger().length === 2, "the calls did not start");
+  child.stdout.destroy();
+  child.stderr.destroy();
+  child.stdin.end();
+  assert.equal(await closed, 0);
+  assert.deepEqual(ledger(), ["started 1000", "started 2500", "done 1000", "done 2500", "exit 0"]);
+});
+
 it("retains pending deliveries and waits until their original result is confirmed", async t => {
   const fixture = installation(t);
   const api = await connect(t, fixture);
@@ -413,6 +482,18 @@ it("does not interrupt active calls and does not replay writes after a worker cr
   await assert.rejects(api.call("crash", {value:"uncertain"}), /not retried|may be unknown/);
   await assert.rejects(api.call("add", {value:"must-not-send"}), /unknown/);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\nuncertain\n");
+});
+
+it("asks for a repeat when the worker exits during a call that only reads", async t => {
+  const api = await connect(t, installation(t), { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  await api.client.listTools();
+  await assert.rejects(api.call("codex_bridge_status", { exit: true }), (error) => {
+    assert.match(error.message, /only reads and sent nothing\. Call it again/);
+    assert.doesNotMatch(error.message, /may already have been dispatched/);
+    assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+    assert.equal(error.data.diagnostic.deliveryState, "not_applicable");
+    return true;
+  });
 });
 
 it("recovers a crashed native relay on its original MCP connection without replaying writes", async t => {

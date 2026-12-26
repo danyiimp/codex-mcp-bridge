@@ -382,9 +382,37 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     const records = f.turn();
-    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "progress", turn_id: TURN_ID, text: "x".repeat(100) } });
+    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID, message: "x".repeat(100) } });
     f.append(records);
     assert.match(f.read(watermark, {}, { maxRolloutBytes: 2048 }).reason, /retained-record limit/);
+  });
+
+  it("returns the reply when tool output alone exceeds the retained-record limit", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    for (let i = 0; i < 40; i++) {
+      records.splice(3, 0,
+        { type: "response_item", payload: { type: "function_call_output", call_id: `call-${i}`, output: "x".repeat(1000), turn_id: TURN_ID } },
+        { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: { type: "CommandExecution", id: `item-${i}`, output: "x".repeat(1000) } } });
+    }
+    f.append(records);
+    const result = f.read(watermark, {}, { maxRolloutBytes: 16384 });
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
+  it("returns the final reply when Codex also sent an asynchronous message during the turn", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    records.splice(3, 0, { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: {
+      type: "AgentMessage", id: "call_progress", phase: "final_answer", delivery: "async", content: [{ type: "Text", text: "Still working" }],
+    } } });
+    f.append(records);
+    const result = f.read(watermark);
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
   });
 
   it("captures and reads exact final replies from both native Desktop origins", (t) => {
@@ -564,6 +592,27 @@ describe("native Codex response observation", () => {
         assert.deepEqual(result.assistantItems, []);
         assert.equal(result.text, "");
       }
+    }
+  });
+
+  it("names a known cause of a failed turn without returning the original error", (t) => {
+    const cases = [
+      [{ type: "task_complete", error: { message: "You\u2019ve hit your usage limit. private-error-text", codex_error_info: "usage_limit_exceeded" } }, /reached the usage limit/],
+      [{ type: "task_complete", error: { message: "Your access token could not be refreshed because private-error-text" } }, /sign in again/],
+      [{ type: "task_complete", error: { message: "Fatal error: application network permission was revoked private-error-text" } }, /network permission/],
+      [{ type: "turn_aborted", reason: "private-error-text" }, /was stopped before it finished/],
+      [{ type: "task_complete", error: { message: "private-error-text", codex_error_info: { private: true } } }, /without a recognized cause/],
+    ];
+    for (const [payload, expected] of cases) {
+      const f = fixture(t);
+      const records = f.turn();
+      records[records.length - 1] = { type: "event_msg", payload: { turn_id: TURN_ID, ...payload } };
+      f.append(records);
+      const result = inspectCodexNativeTurn({ threadId: THREAD_ID, turnId: TURN_ID, expectedCwd: f.cwd }, { env: f.env });
+      assert.equal(result.status, "unavailable");
+      assert.match(result.reason, expected);
+      assert.match(result.reason, /check=lifecycle_failure; count=1/);
+      assert.ok(!result.reason.includes("private-error-text"));
     }
   });
 

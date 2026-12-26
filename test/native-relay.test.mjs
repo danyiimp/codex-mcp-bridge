@@ -427,6 +427,26 @@ describe("relay executor thread resolution", () => {
     );
   });
 
+  it("never replaces a config that could not be read", (t) => {
+    const home = tempHome();
+    const env = { CODEX_HOME: home };
+    const file = writeRelayConfig({ relayThreadId: "keep", desktopTasks: false }, env);
+    const saved = fs.readFileSync(file, "utf8");
+    const read = fs.readFileSync;
+    let failures = 1;
+    t.mock.method(fs, "readFileSync", (target, ...args) => {
+      if (target === file && failures-- > 0) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return read(target, ...args);
+    });
+    assert.equal(readRelayConfig(env, { strict: true }).relayThreadId, "keep");
+    failures = Infinity;
+    assert.throws(() => writeRelayConfig({ desktopTasks: true }, env), { code: "EBUSY" });
+    assert.equal(readRelayConfig(env), null);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(file, "utf8"), saved);
+    assert.deepEqual(fs.readdirSync(home), [path.basename(file)]);
+  });
+
   it("ignores a corrupt or non-object config instead of throwing", () => {
     const home = tempHome();
     fs.writeFileSync(relayConfigPath({ CODEX_HOME: home }), "not json at all");
@@ -2607,4 +2627,28 @@ it("relay account context accepts Codex-only bindings and rejects Claude-only on
   for (const bad of [{ claude: "b".repeat(64) }, {}, { codex: "x" }, { codex: "a".repeat(64), extra: "a".repeat(64) }, null, []]) {
     assert.throws(() => relayAccountContext(bad), (error) => error.code === "RELAY_BAD_REQUEST" && error.sent === false);
   }
+});
+
+describe("native relay configuration file", () => {
+  it("keeps settings saved with a byte order mark", (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-config-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const env = { CODEX_HOME: directory };
+    fs.writeFileSync(path.join(directory, "native-relay.json"), `\uFEFF${JSON.stringify({ relayThreadId: "existing", desktopTasks: true })}`);
+    assert.deepEqual(readRelayConfig(env), { relayThreadId: "existing", desktopTasks: true });
+  });
+
+  it("keeps a copy of an unreadable file and leaves no temporary file", (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-config-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const env = { CODEX_HOME: directory };
+    const file = path.join(directory, "native-relay.json");
+    fs.writeFileSync(file, '{"relayThreadId":"exist');
+    writeRelayConfig({ relayThreadId: "new" }, env);
+    writeRelayConfig({ relayThreadId: "newer" }, env);
+    assert.deepEqual(readRelayConfig(env), { relayThreadId: "newer" });
+    const others = fs.readdirSync(directory).filter((name) => name !== path.basename(file));
+    assert.equal(others.length, 1);
+    assert.equal(fs.readFileSync(path.join(directory, others[0]), "utf8"), '{"relayThreadId":"exist');
+  });
 });

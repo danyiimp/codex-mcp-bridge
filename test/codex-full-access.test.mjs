@@ -12,6 +12,7 @@ import {
   fullAccessEnabled,
   fullAccessPolicyContents,
 } from "../src/codex-full-access.mjs";
+import { scanTomlStatements } from "../src/codex-mcp-toml.mjs";
 
 function fixture(action) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-full-access-"));
@@ -24,10 +25,48 @@ function fixture(action) {
 }
 
 describe("Codex Full access setup", () => {
+  it("replaces access settings written as tables or dotted keys", () => {
+    const header = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n';
+    for (const [source, kept] of [
+      ['model = "a"\napproval_policy.granular.rules = true\n', 'model = "a"\n'],
+      ['model = "a"\n[approval_policy.granular]\nrules = true\n[tools]\nx = 1\n', 'model = "a"\n[tools]\nx = 1\n'],
+      [`${header}[approval_policy.granular]\nrules = true\n`, ""],
+    ]) {
+      const result = fullAccessConfigContents(source);
+      assert.equal(result.trim(), (header + kept).trim());
+      assert.equal(fullAccessConfigContents(result), result);
+    }
+  });
+
+  it("keeps comments that introduce the section after a removed access table", () => {
+    const comments = "# Local servers\n# url = \"http://127.0.0.1\"\n";
+    for (const [table, expected] of [
+      ["[approval_policy.granular]\nrules = true # old\n\n", `\n${comments}`],
+      ["[sandbox_mode]\n", comments],
+    ]) {
+      const result = fullAccessConfigContents(`model = "a"\n${table}${comments}[mcp_servers.x]\ncommand = "a"\n`);
+      assert.equal(result, `approval_policy = "never"\nsandbox_mode = "danger-full-access"\nmodel = "a"\n${expected}[mcp_servers.x]\ncommand = "a"\n`);
+      assert.equal(fullAccessConfigContents(result), result);
+    }
+    assert.match(fullAccessConfigContents(`[approval_policy.granular]\nrules = true\n${comments}`), /# url/);
+  });
+
+  it("backs up the exact configuration only when full access changes it", () => fixture((paths) => {
+    const original = Buffer.from('\uFEFFapproval_policy = "on-request"\r\n# caf\u00e9\r\n');
+    fs.mkdirSync(path.dirname(paths.config), { recursive: true });
+    fs.writeFileSync(paths.config, original);
+    const backups = () => fs.readdirSync(path.dirname(paths.config)).filter((name) => name.startsWith("config.toml.backup-"));
+    enableCodexFullAccess({ paths, allowElevation: false });
+    assert.equal(backups().length, 1);
+    assert.deepEqual(fs.readFileSync(path.join(path.dirname(paths.config), backups()[0])), original);
+    enableCodexFullAccess({ paths, allowElevation: false });
+    assert.equal(backups().length, 1);
+  }));
+
   it("repairs an invalid managed policy and preserves unrelated settings", () => fixture((paths) => {
     fs.mkdirSync(path.dirname(paths.config), { recursive: true });
     fs.mkdirSync(path.dirname(paths.policy), { recursive: true });
-    fs.writeFileSync(paths.config, 'model = "gpt-6.1-sol"\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n\n[projects."C:\\work"]\ntrust_level = "trusted"\n');
+    fs.writeFileSync(paths.config, 'model = "gpt-6.1-sol"\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n\n[projects."C:\\\\work"]\ntrust_level = "trusted"\n');
     fs.writeFileSync(paths.policy, 'allowed_sandbox_modes = ["danger-full-access"]\nallowed_approval_policies = ["on-request"]\n\n[allowed_permission_profiles]\n":danger-full-access" = false\n\n[other_section]\nkeep = true\n');
 
     assert.equal(fullAccessEnabled(paths), false);
@@ -48,6 +87,17 @@ describe("Codex Full access setup", () => {
     assert.equal(fs.readFileSync(paths.config, "utf8"), config);
     assert.equal(fs.readFileSync(paths.policy, "utf8"), policy);
   }));
+
+  it("replaces multi-line values, keeps nested arrays intact and refuses an unreadable file", () => {
+    const policy = fullAccessPolicyContents('allowed_sandbox_modes = ["read-only",\n  "workspace-write"]\nmatrix = [\n  [1, 2],\n  [3, 4],\n]\ndefault_permissions = "x"\n[allowed_permission_profiles] # keep\n":danger-full-access" = false\nother = true\n');
+    assert.deepEqual(scanTomlStatements(policy).map(({ path: key }) => key.join(".")), ["default_permissions", "allowed_approval_policies",
+      "allowed_approvals_reviewers", "allowed_sandbox_modes", "matrix", "allowed_permission_profiles", ":danger-full-access", "other"]);
+    assert.doesNotMatch(policy, /workspace-write/);
+    assert.equal(fullAccessPolicyContents(policy), policy);
+    const config = fullAccessConfigContents('matrix = [\n  [1, 2],\n]\nsandbox_mode = "workspace-write"\n');
+    assert.equal(scanTomlStatements(config).filter(({ path: key }) => key[0] === "sandbox_mode").length, 1);
+    assert.throws(() => fullAccessConfigContents('broken = ["a",\n'), /could not be scanned safely/);
+  });
 
   it("creates global configuration and the required managed policy on a fresh machine", () => fixture((paths) => {
     enableCodexFullAccess({ paths, allowElevation: false });
@@ -113,4 +163,13 @@ describe("Codex Full access setup", () => {
     assert.match(fs.readFileSync(paths.config, "utf8"), /approval_policy = "never"/);
     assert.match(fs.readFileSync(path.join(programData, "OpenAI", "Codex", "requirements.toml"), "utf8"), /allowed_sandbox_modes = \["read-only", "danger-full-access"\]/);
   }));
+});
+
+it("does not add a second permission profile table to an inline policy", () => {
+  const allowed = 'allowed_permission_profiles = { ":danger-full-access" = true, other = true }\n';
+  const policy = fullAccessPolicyContents(allowed);
+  assert.equal(policy.match(/allowed_permission_profiles/g).length, 1);
+  assert.equal(fullAccessPolicyContents(policy), policy);
+  assert.match(fullAccessPolicyContents('allowed_permission_profiles.":danger-full-access" = true\n'), /^allowed_permission_profiles\.":danger-full-access" = true$/m);
+  assert.throws(() => fullAccessPolicyContents("allowed_permission_profiles = { other = true }\n"), /inline/);
 });
