@@ -2,6 +2,110 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+## [2.15.2-csb.1] - 2026-12-26
+
+### Changed
+
+- Integrated the upstream session and worktree fixes while keeping the shared relay, fork package identity and explicit installation.
+
+## [2.15.2] - 2026-12-25
+
+### Fixed
+
+- **Antigravity handoffs now match registered Git worktrees of the same repository** in both directions (`antigravity-bridge` and `agent-bridge`), while unrelated repositories, nested separate repositories, non-root subdirectories, unregistered or tampered worktrees, and mid-flight scope changes are refused before dispatch (`not_sent`). Automatic selection without a `conversationId` stays in the exact `args.cwd` on inbound sends and the sender's exact directory on outbound sends, `create_agent_task` stays in the sender's directory, and delivery receipts stay bound to the exact sender.
+- **Antigravity prompt schema limits match Desktop behavior:** `create_antigravity_conversation` advertises a 30,000-character maximum, and `send_to_antigravity_conversation` states the 30,000-character Desktop limit (including the handoff header) while keeping the 65,536-character CLI limit.
+- **An Antigravity receipt no longer takes a progress note for the final reply.** When Antigravity ended a turn to wait for a background command or a subagent, the receipt reported `reply_received` with that note. It now follows the background work that the handoff started and returns the reply given after it. A background result that arrives in the middle of a turn no longer makes the reply ambiguous. If another message arrived while the work was still running, the reply stays unconfirmed.
+
+## [2.15.1] - 2026-12-25
+
+### Fixed
+
+- **A receipt for a new Antigravity conversation now says which model really answered.** The bridge checked the model only at creation, before Antigravity had recorded it, so `modelApplied` stayed `false` even when the requested model ran. It now reads the recorded model together with the reply, and `model` names the actual model when Antigravity used another one.
+
+## [2.15.0] - 2026-12-25
+
+### Added
+
+- **Codex and Claude can create an Antigravity Desktop conversation** with `create_antigravity_conversation`, with an optional title and model. The receipt says which model was requested and reports `modelApplied: true` only when the bridge read that model back. `plan_work` now sends Antigravity tasks this way. Restart Antigravity once after updating so that its sidecar supports this.
+- **Antigravity CLI can send work to Codex and Claude** through `agent-bridge`. The bridge verifies the installed `agy` program, its conversation and its permission mode. It reports `bypass` only when the session was started with `--dangerously-skip-permissions` and no sandbox, mode, ask rule or deny rule applies.
+- **An exited Antigravity CLI session can be resumed** by the sender that started it, in the same project, by passing its `conversationId` to `start_antigravity_cli_session`.
+- **Messages to an existing Antigravity Desktop conversation can carry a title.** They stay marked as agent messages. A model cannot be chosen there, because Antigravity allows that only for messages sent as the user.
+
+### Fixed
+
+- **Sending to Claude from Antigravity no longer needs a signed-in Codex account.**
+- **Delivery receipts stay readable when the Antigravity sidecar stops,** and `list_antigravity_deliveries` returns the stored ones as a partial result.
+- **The Claude Desktop handshake accepts a collapsed sidebar in more layouts** and still refuses to send while the window shows Claude mode, a cloud session or a ticked worktree.
+- **A pending message from a Claude-only setup no longer blocks bridge updates** until its reply arrives.
+
+## [2.14.0] - 2026-12-25
+
+### Added
+
+- **`send_to_claude_session` can start work in a second Claude Desktop window on macOS:** `claudeAccount` takes a name or fingerprint from the new `claudeAccounts` list in `list_claude_sessions`. The window must be a separate copy of the app that is already open with its own `--user-data-dir`. Without the field, the main window is used as before.
+
+### Fixed
+
+- **Starting a Claude Desktop session on macOS no longer fails with `app_unverified` when two Claude windows are open.** The bridge finds the window by its account data folder and addresses every step to that process. Sessions moved to their own windows or shown side by side no longer block it, even when one covers the Send button. It refuses an account window that is closed, two windows it cannot tell apart, and a copy that Anthropic did not sign.
+- **A copy of Claude Desktop is no longer listed as a Claude Code process** or accepted as the Claude Code CLI for background workers.
+
+## [2.13.1] - 2026-12-25
+
+### Changed
+
+- **Optional usage statistics are sent to a new service at `bridge-stats.minhspark.com`,** a Cloudflare Worker that replaces the paused previous one. Reporting is still off by default and sends the same fields: a random installation ID, UTC day, version and OS. Rows are deleted after 90 days and only totals can be read. Installations that enabled reporting need this version for their reports to arrive.
+
+### Fixed
+
+- **The "Used by" badge has a working source again:** Libraries.io started to require an API key, so the number now comes from the GitHub dependents page.
+
+## [2.13.0] - 2026-12-25
+
+### Added
+
+- **`plan_work` can plan again after a wave or a failure:** send the same tasks with `status`, `doneBy` and `failure`. Finished tasks are not assigned again, an account that ran out is skipped for that task (`spentAccounts`), and a failed route goes last. The tool still stores nothing.
+- **A poor result is retried on a stronger model,** one tier up on the same agent, then on the next agent. When no stronger option is left, the row asks the user.
+- **Capacity:** tasks accept `size`, parallel tasks are divided over the accounts of an agent by remaining quota, and `summary.warnings` names an account planned beyond its quota. The costs are estimates and never block a task.
+- **Every row names a `fallback`** with its agent, account, model and route, or says why there is none, and `checkBeforeNext` says what to verify before the next wave.
+- **`area: "backend"` keeps backend debugging and tests on Codex** under the same rule as backend work; `area: "frontend"` uses the frontend order.
+- **The plan has a `summary`** with waves, tasks per account, estimated share and warnings.
+
+### Changed
+
+- **Some existing plans get different assignments without using any new field:** load counts per wave instead of over the whole plan, accounts of one agent share tasks by remaining quota, and critical tasks avoid an account below 20% when another is usable.
+- **`plan_work` rejects unknown task fields** and names them, so a misspelled `dependsOn` or `irreversible` no longer disappears.
+- **Tasks that change files but do not list them run apart from other writing tasks.**
+- **The id of a Claude account other than the main one now names its folder,** for example `claude-acc2`, and the text copy of the result is no longer indented.
+
+### Fixed
+
+- **An author no longer reviews its own work while another agent has quota,** whatever the load, and also for backend reviews.
+- **An account last read at 0% stays out until its reset time** even when the reading is out of date.
+- **Accounts that the conversation cannot use are named with their remaining quota** instead of being ignored, and Codex is no longer offered a Claude account that the send would refuse.
+- **Globs and absolute paths are matched to the files they cover,** so two writers of one file no longer share a wave.
+- **Antigravity is offered only when its bridge is registered and a Gemini model is available.**
+- **Review, architecture and debugging tasks never get a light model,** and a row without a model tells the agent to omit it.
+- **The `quota` field says whether readings are live, partial or unavailable,** and the largest plans no longer block the bridge for seconds.
+
+## [2.12.4] - 2026-12-25
+
+### Fixed
+
+- **An Antigravity send is no longer reported as not sent after it was accepted:** with `waitSec`, a failed sender check or receipt read after dispatch now reports `deliveryState: "unknown"` and `retrySafe: false` on `send_to_antigravity_conversation`, `start_antigravity_cli_session`, `send_to_agent_task` and `create_agent_task`, and a brief sidecar parent-check failure keeps polling and returns the last known receipt. A retry without `conversationId` whose receipt lookup loses the sidecar also reports `unknown` instead of `not_sent`.
+- **Errors returned by a running Antigravity sidecar keep their real cause:** a failure such as a locked conversation database shows its own code and message instead of `ANTIGRAVITY_SIDECAR_UNAVAILABLE`, and the request that makes the sidecar shut down receives its `not_sent` refusal before the connection closes.
+- **Codex replies are found after an uncertain send from Antigravity:** `read_agent_delivery` and `waitSec` now use the observation saved before dispatch when the outcome is unknown or the bridge stopped before saving it.
+- **Antigravity no longer picks a destination from an incomplete task list:** `send_to_agent_task` without `conversationId` stops with `ANTIGRAVITY_RECIPIENT_UNVERIFIED` and names each source it could not check. With Codex signed out, `list_agent_tasks` returns the Claude tasks as a partial result and `agent_bridge_status` reports `claude.sendBlocked`.
+- **Antigravity CLI sessions release their slots and report refused prompts honestly:** exited sessions no longer count toward the limit of four or block hot reload, a close that timed out can be retried, and a follow-up refused by a busy or closed session is recorded as not sent.
+- **Antigravity Desktop listing and long prompts:** conversations are no longer hidden by more than 100 newer ones in other projects, and a prompt whose native process cannot start on Windows is reported as not sent with advice to shorten it.
+- **Reusing an existing Codex Desktop task no longer fails when its reply receipt belongs to another Claude session or was pruned:** `delegate_to_codex` and `start_codex_thread` return the verified `threadId`, `send_to_codex_thread` keeps the `deliveryId` when a send fails after the prompt was written, and a failed rename in legacy app-server mode keeps the new thread.
+- **An MCP client that disconnects while calls are running no longer crashes the supervisor:** a late reply to the closed pipe used to end it with an unhandled `EPIPE`, which on Windows also stopped the other accepted calls.
+- **Background and native relay:** on Windows a Codex account added while the background relay is running is hosted without a restart, and the native relay no longer hangs up on a caller whose request takes longer than 30 seconds.
+- **`send_to_claude_session` with target `auto` starts a session when only another signed-in Claude account has one open in the project.**
+- **`plan_work` moves backend work to Claude whenever every Codex account is out of quota,** and to Antigravity only when Claude has no quota left either.
+- **Setup and install:** setup retries when a running Claude Code session rewrites `~/.claude.json`, a failed Codex CLI download no longer fails `npm install -g`, enabling full access keeps comments in `config.toml` and saves a backup first, and hardened mode accepts allowed roots that differ only by case on case-sensitive systems.
+
 ## [2.12.3-csb.1] - 2026-12-25
 
 ### Changed
