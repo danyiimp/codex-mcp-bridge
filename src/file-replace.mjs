@@ -10,9 +10,13 @@ export function isSharingViolation(error, platform = process.platform) {
   return platform === "win32" && BUSY.has(error?.code);
 }
 
-export function replaceFileSync(from, to, { platform = process.platform, delayMs = 50 } = {}) {
+export function replaceFileSync(from, to, options) {
+  return retrySharingViolationSync(() => fs.renameSync(from, to), options);
+}
+
+export function retrySharingViolationSync(operation, { platform = process.platform, delayMs = 50 } = {}) {
   for (let attempt = 1; ; attempt += 1) {
-    try { return fs.renameSync(from, to); }
+    try { return operation(); }
     catch (error) {
       if (attempt === ATTEMPTS || !isSharingViolation(error, platform)) throw error;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * attempt);

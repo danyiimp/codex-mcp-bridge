@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { lstatWithDeviceSync } from "./file-identity.mjs";
+import { retrySharingViolationSync } from "./file-replace.mjs";
 import { isNodeLauncher, stableNodeBin } from "./install-paths.mjs";
 import { homeDir, windowsPowerShell } from "./platform.mjs";
 
@@ -118,11 +119,13 @@ function publish(home, paths, { hash, bytes }) {
     fs.writeFileSync(file, bytes, { flag: "wx", mode: 0o700, flush: true });
     if (!WINDOWS) fs.chmodSync(file, 0o700);
     verifyCopy(file, hash);
-    if (existing) {
-      try { fs.rmdirSync(paths.version); }
-      catch (error) { if (error.code !== "ENOENT") throw error; }
-    }
-    fs.renameSync(temporary, paths.version);
+    retrySharingViolationSync(() => {
+      if (existing && directory(paths.version, trustedMode)) {
+        try { fs.rmdirSync(paths.version); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }
+      fs.renameSync(temporary, paths.version);
+    });
   } catch (error) {
     fs.rmSync(file, { force: true });
     fs.rmdirSync(temporary);
