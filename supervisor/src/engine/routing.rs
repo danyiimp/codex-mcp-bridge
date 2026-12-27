@@ -8,6 +8,7 @@ fn status_tool(tool: &str) -> bool {
             | "native_relay_status"
             | "antigravity_bridge_status"
             | "agent_bridge_status"
+            | "bridge_status"
     )
 }
 
