@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listAntigravityConversations } from "./antigravity-desktop.mjs";
 import { assertAccountIdentity, claudeAccounts, matchClaudeAccount, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { readCodexAccountContext } from "./codex-account-context.mjs";
 import { NativeDesktopRelay } from "./native-relay.mjs";
 import { assertClaudeSessionProcess, listClaudeSessions } from "./peer-protocol.mjs";
 import { RELAY_UUID } from "./background-relay-config.mjs";
@@ -9,15 +10,18 @@ import { captureProjectScope } from "./project-scope.mjs";
 
 const liveStatus = new Map([
   ["active", "running"], ["running", "running"], ["working", "running"], ["busy", "running"],
-  ["inprogress", "running"], ["cascade_run_status_running", "running"], ["idle", "idle"],
+  ["inprogress", "running"], ["cascade_run_status_running", "running"],
+  ["idle", "idle"], ["cascade_run_status_idle", "idle"],
   ["waiting", "waiting"], ["waitingforinput", "waiting"], ["waitingforapproval", "waiting"],
   ["needsinput", "waiting"], ["blocked", "waiting"],
 ]);
+const MAX_IDLE_ANTIGRAVITY_DESKTOP = 20;
+const MAX_IDLE_ANTIGRAVITY_CLI = 20;
 
-function sameProject(row, cwd, authorize) {
-  if (typeof row.cwd !== "string" || !path.isAbsolute(row.cwd)) return false;
+function matchesDirectory(candidate, cwd, authorize) {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return false;
   try {
-    const nativeCwd = fs.realpathSync.native(row.cwd);
+    const nativeCwd = fs.realpathSync.native(candidate);
     if (path.relative(cwd, nativeCwd) === "") return true;
     if (!authorize) return false;
     captureProjectScope(cwd, nativeCwd);
@@ -26,8 +30,18 @@ function sameProject(row, cwd, authorize) {
   catch { return false; }
 }
 
+function projectMatch(row, cwd, authorize) {
+  if (matchesDirectory(row.cwd, cwd, authorize)) return "primary";
+  if (Array.isArray(row.workspacePaths) && row.workspacePaths.some(entry => matchesDirectory(entry, cwd, authorize))) return "secondary";
+  return null;
+}
+
+function sameProject(row, cwd, authorize) {
+  return projectMatch(row, cwd, authorize) !== null;
+}
+
 async function codexSnapshot() {
-  const accountContext = requireBridgeAccounts(readBridgeAccounts());
+  const accountContext = requireBridgeAccounts({ codex: readCodexAccountContext() }, { providers: ["codex"] });
   const { result } = await new NativeDesktopRelay().requestDesktop("list_threads", { limit: 50 }, {
     accountContext, beforeSend: () => assertAccountIdentity(accountContext), timeoutMs: 5000,
   });
@@ -77,17 +91,23 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
   const sessions = [];
   const notes = [];
   const seen = new Set();
-  function add(agent, id, title, status) {
+  function add(agent, id, title, status, extra = {}) {
     const key = agent + ":" + id;
-    if (!RELAY_UUID.test(id) || !status || seen.has(key)) return;
+    if (!RELAY_UUID.test(id) || !status || seen.has(key)) return false;
     seen.add(key);
-    sessions.push({ agent, id, title: String(title || id).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256), status });
+    sessions.push({ agent, id, title: String(title || id).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 256), status, ...extra });
+    return true;
   }
+  let antigravityDesktopIdle = 0;
+  let antigravityCliIdle = 0;
+  let antigravityDesktopIdleCut = 0;
+  let antigravityCliIdleCut = 0;
   for (const [index, result] of snapshots.entries()) {
     if (result.status !== "fulfilled") continue;
     if (result.value.note) notes.push(result.value.note);
     for (const row of result.value.rows) {
-      if (!sameProject(row, cwd, authorize)) continue;
+      const match = projectMatch(row, cwd, authorize);
+      if (!match) continue;
       if (index === 0 && row.kind === "codex" && row.hostId === "local") {
         const status = row.status?.type ?? row.status;
         const waiting = Array.isArray(row.status?.activeFlags) && row.status.activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag));
@@ -96,10 +116,26 @@ export async function listFleetSessions(project, { codex = codexSnapshot, claude
         add("claude", row.id, row.title, liveStatus.get(String(row.activity).toLowerCase()) || "connected");
       } else if (index === 2) {
         const status = liveStatus.get(String(row.status).toLowerCase());
-        if (status === "running" || status === "waiting") add("antigravity", row.conversationId, row.title, status);
+        const surface = row.surface === "cli" ? "cli" : "desktop";
+        if (status === "idle") {
+          if (surface === "cli") {
+            if (antigravityCliIdle >= MAX_IDLE_ANTIGRAVITY_CLI) { antigravityCliIdleCut += 1; continue; }
+          } else if (antigravityDesktopIdle >= MAX_IDLE_ANTIGRAVITY_DESKTOP) {
+            antigravityDesktopIdleCut += 1;
+            continue;
+          }
+        }
+        const nonTargetable = match === "secondary" || surface !== "desktop" || typeof row.projectId !== "string" || !row.projectId;
+        const extra = nonTargetable ? { targetable: false } : {};
+        if (add("antigravity", row.conversationId, row.title, status, extra) && status === "idle") {
+          if (surface === "cli") antigravityCliIdle += 1;
+          else antigravityDesktopIdle += 1;
+        }
       }
     }
   }
+  if (antigravityDesktopIdleCut > 0) notes.push(`Đã ẩn ${antigravityDesktopIdleCut} phiên Antigravity Desktop đang rảnh (giới hạn ${MAX_IDLE_ANTIGRAVITY_DESKTOP}).`);
+  if (antigravityCliIdleCut > 0) notes.push(`Đã ẩn ${antigravityCliIdleCut} phiên Antigravity CLI đang rảnh (giới hạn ${MAX_IDLE_ANTIGRAVITY_CLI}).`);
   const rank = { running: 0, waiting: 1, connected: 2, idle: 3 };
   sessions.sort((a, b) => rank[a.status] - rank[b.status]);
   const missing = providers.filter((_, i) => snapshots[i].status === "rejected");

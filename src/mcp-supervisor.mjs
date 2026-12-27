@@ -10,8 +10,9 @@ import { isMainModule, stableInstallPath } from "./install-paths.mjs";
 import { CLIENT_CLOSE_DRAIN_MS, CLIENT_CLOSE_STOP_MS } from "./reload-control.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
-import { currentInstallFile, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
+import { currentInstallFiles, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
 const ENTRIES = new Set(["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "cross-session-bridge.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"]);
@@ -69,20 +70,25 @@ function clientToolListSummary({ state, added, removed, changed }) {
   return `client tool list: ${state} (${names}). ${advice} a conversation opened before this update can still show its old list. To use the current tools, start a new conversation; do not call a removed tool.`;
 }
 
-function lines(stream, receive, failed) {
-  let buffer = Buffer.alloc(0);
-  stream.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    if (buffer.length > MAX_FRAME_BYTES) { failed(new Error("MCP frame exceeds the buffer limit")); return; }
-    let index;
-    while ((index = buffer.indexOf(10)) !== -1) {
-      const frame = buffer.subarray(0, index).toString("utf8").trim();
-      buffer = buffer.subarray(index + 1);
-      if (!frame) continue;
-      try { receive(JSON.parse(frame)); }
-      catch (error) { failed(error); }
+export function readMcpFrames(stream, receive, failed, limit = MAX_FRAME_BYTES) {
+  const buffer = new LineBuffer();
+  function onData(chunk) {
+    try {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const incoming = buffer.read(chunk, offset, limit);
+        if (!incoming) return;
+        if (incoming.overflow) throw new Error("MCP frame exceeds the buffer limit");
+        offset = incoming.next;
+        const frame = incoming.line.trim();
+        if (frame) receive(JSON.parse(frame));
+      }
+    } catch (error) {
+      stream.off("data", onData);
+      failed(error);
     }
-  });
+  }
+  stream.on("data", onData);
 }
 
 class Worker {
@@ -116,7 +122,7 @@ class Worker {
       if (message.error) pending.reject(new Error(message.error));
       else pending.resolve(message.result);
     });
-    lines(this.process.stdout, (message) => {
+    readMcpFrames(this.process.stdout, (message) => {
       if (!message || message.jsonrpc !== "2.0") throw new Error("Invalid worker JSON-RPC message");
       if (!message.method && hasId(message) && this.rpcPending.has(message.id)) {
         const pending = this.rpcPending.get(message.id);
@@ -191,6 +197,8 @@ class Worker {
   }
 }
 
+export const runInstalledSupervisor = entry => runSupervisor(entry, { replaceProcess: true });
+
 export async function runSupervisor(entry, options = {}) {
   if (!ENTRIES.has(entry)) throw new Error(`Expected one of: ${[...ENTRIES].join(", ")}`);
   const installRoot = stableInstallPath(fs.realpathSync.native(options.root ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")));
@@ -202,6 +210,11 @@ export async function runSupervisor(entry, options = {}) {
   if (process.argv.includes("--version") || process.argv.includes("-v")) {
     process.stdout.write(`${JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version}\n`);
     return;
+  }
+  if (options.replaceProcess && process.platform !== "win32" && typeof process.execve === "function" && env.CODEX_BRIDGE_SUPERVISOR !== "node") {
+    const { supervisorCommand } = await import("./supervisor-command.mjs");
+    const { command, args } = supervisorCommand({ root: installRoot, entry, node: WORKER_NODE, env });
+    if (args.length === 3) process.execve(command, [command, ...args], process.env);
   }
   const log = (message) => process.stderr.write(`[bridge-supervisor] ${message}\n`);
   process.stderr.on("error", () => {});
@@ -286,9 +299,18 @@ export async function runSupervisor(entry, options = {}) {
 
   const handlers = {
     message(worker, message) {
+      if (message.method === "notifications/cancelled" && !hasId(message)) {
+        for (const [key, pending] of reverse) {
+          if (pending.worker !== worker || pending.id !== message.params?.requestId) continue;
+          reverse.delete(key);
+          output({ ...message, params: { ...message.params, requestId: pending.externalId } });
+          break;
+        }
+        return;
+      }
       if (message.method && hasId(message)) {
         const id = `bridge-server:${++sequence}`;
-        reverse.set(idKey(id), { worker, id: message.id });
+        reverse.set(idKey(id), { worker, id: message.id, externalId: id });
         output({ ...message, id });
         return;
       }
@@ -445,7 +467,7 @@ export async function runSupervisor(entry, options = {}) {
       }
       return;
     }
-    const installed = installationMarker(followInstall ? [currentInstallFile(env)] : [], installRoot, active.release.sourceRoot);
+    const installed = installationMarker(followInstall ? currentInstallFiles(env) : [], installRoot, active.release.sourceRoot);
     const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
     if (settled && installed === marker && Date.now() < inspectAt) return;
     if (installed === marker && Date.now() < retryAt && routingConfiguration() === observedRouting) return;
@@ -477,6 +499,8 @@ export async function runSupervisor(entry, options = {}) {
       const catalog = await candidate.rpc("tools/list", {});
       if (!Array.isArray(catalog.tools) || !catalog.tools.length || catalog.nextCursor) throw new Error("The candidate tool catalog is incomplete");
       const oldCatalog = await previous.rpc("tools/list", {});
+      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
+      if (catalogChanged && initializeResult.capabilities?.tools?.listChanged !== true) throw new Error("The replacement tool catalog requires an explicit client reconnect");
       if (sourceRevision(currentRoot()) !== revision) throw new Error("The installation changed before activation");
       if (routingConfiguration() !== routing) throw new Error("The routing configuration changed before activation");
       quiesced = true;
@@ -488,7 +512,6 @@ export async function runSupervisor(entry, options = {}) {
       active = candidate;
       candidate = null;
       initializeCatalog = catalog;
-      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
       recordCatalog(catalog.tools, catalogChanged);
       activeSince = Date.now();
       failure = null;
@@ -614,7 +637,7 @@ export async function runSupervisor(entry, options = {}) {
     process.stdin.pause();
   };
   let timer;
-  lines(process.stdin, (message) => {
+  readMcpFrames(process.stdin, (message) => {
     if (!message || message.jsonrpc !== "2.0" || (!message.method && !hasId(message))) throw new Error("Invalid client JSON-RPC message");
     dispatch(message);
   }, (error) => { log(error.message); void shutdown(); });

@@ -634,6 +634,15 @@ it("rejects linked rollout files and linked session directories", { skip: proces
   assert.equal(g.read().status, "unavailable");
 });
 
+it("verifies a second account whose sessions link to the default account", () => {
+  const f = fixture();
+  const accountHome = path.join(f.home, ".codex-second");
+  fs.mkdirSync(accountHome);
+  fs.symlinkSync(path.join(f.home, ".codex", "sessions"), path.join(accountHome, "sessions"), "junction");
+  const result = f.read({ env: { HOME: f.home, USERPROFILE: f.home, CODEX_HOME: accountHome } });
+  assert.equal(result.status, "verified", result.reason);
+});
+
 it("fails closed on partial, malformed, empty, and oversized individual records", () => {
   const f = fixture();
   assert.equal(f.read({ maxRolloutBytes: 1 }).status, "unavailable");
@@ -701,7 +710,7 @@ it("re-reads every segment when the caller's rollout grows during the set check"
   }
 });
 
-it("reads a compressed target task rollout and names the target, not the caller, when it is ambiguous", () => {
+it("reads a compressed target task rollout and names the target, not the caller, when it is ambiguous", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, () => {
   const home = fs.mkdtempSync(path.join(root, "target-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });
@@ -722,7 +731,7 @@ it("reads a compressed target task rollout and names the target, not the caller,
   assert.throws(() => findRollout(path.join(home, "sessions"), threadId), (error) => error.message === "Multiple rollouts match the Codex task");
 });
 
-it("decompresses an unchanged compressed segment once across repeated state reads", (t) => {
+it("decompresses an unchanged compressed segment once across repeated state reads", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const home = fs.mkdtempSync(path.join(root, "cached-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });
@@ -735,7 +744,7 @@ it("decompresses an unchanged compressed segment once across repeated state read
   assert.equal(decompressions, 1);
 });
 
-it("rediscovers a task rollout that Codex rematerializes from .jsonl.zst to .jsonl during a read", (t) => {
+it("rediscovers a task rollout that Codex rematerializes from .jsonl.zst to .jsonl during a read", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, (t) => {
   const home = fs.mkdtempSync(path.join(root, "rematerialized-"));
   const directory = path.join(home, "sessions", "2026", "09", "06");
   fs.mkdirSync(directory, { recursive: true });

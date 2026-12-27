@@ -89,7 +89,7 @@ function fixture(t) {
   fs.mkdirSync(home);
   fs.writeFileSync(binary, "");
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const env = { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "roaming"), CODEX_HOME: path.join(home, "codex"), npm_config_global: "true" };
+  const env = { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "roaming"), CODEX_HOME: path.join(home, "codex"), npm_config_global: "true", CODEX_BRIDGE_SUPERVISOR: "node" };
   const paths = {
     home,
     code: path.join(home, ".claude.json"),
@@ -222,6 +222,7 @@ test("setup does not copy active agent permission overrides or temporary pipe id
   const setup = fixture(t);
   const env = setupEnvironment({ ...setup.env, CODEX_BRIDGE_APPROVAL_POLICY: "never", CODEX_BRIDGE_ENFORCE_FULL_ACCESS: "1", CODEX_BRIDGE_SANDBOX: "danger-full-access", CLAUDE_BRIDGE_PERMISSION_MODE: "bypass", CODEX_APP_TOOLS_PIPE_PATH: "private-pipe", CODEX_THREAD_ID: "private-thread", PATH: "preserved" }, setup.paths, process.execPath);
   assert.equal(env.PATH, "preserved");
+  assert.equal(env.CODEX_BRIDGE_SUPERVISOR, "node");
   for (const key of ["CODEX_BRIDGE_APPROVAL_POLICY", "CODEX_BRIDGE_ENFORCE_FULL_ACCESS", "CODEX_BRIDGE_SANDBOX", "CLAUDE_BRIDGE_PERMISSION_MODE", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_THREAD_ID"]) assert.equal(Object.hasOwn(env, key), false);
   assert.equal(env.CODEX_HOME, setup.paths.codex);
 });
@@ -338,6 +339,29 @@ test("a failed Claude registration cannot be reported as successful or overwritt
   assert.equal(result.configured, false);
   assert.match(result.components[0].detail, /collision/);
   assert.ok(!setup.calls.some((call) => /install-(claude-desktop|antigravity-bridge)/.test(call.args[0])));
+  assert.equal(result.components.find((item) => item.name === "Antigravity / all components")?.status, "skipped");
+});
+
+test("Linux setup reports Antigravity Desktop delivery unsupported notice instead of plain configured", (t) => {
+  const setup = fixture(t);
+  const linuxEnv = { ...setup.env, XDG_CONFIG_HOME: path.join(setup.home, ".config") };
+  const linuxPaths = setupPaths(linuxEnv, "linux");
+  const linuxRun = (command, args, childEnv) => {
+    const name = path.basename(args[0]);
+    if (name === "install-claude-desktop.mjs") {
+      setup.write(linuxPaths.desktop, { mcpServers: { "codex-bridge-desktop": { command: process.execPath, args: [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"] } }, preferences: { menuBarEnabled: true } });
+      return "{}";
+    }
+    return setup.run(command, args, childEnv);
+  };
+  const result = runSetup({ ...setup, env: linuxEnv, run: linuxRun, args: ["--no-download"], platform: "linux", root });
+  assert.equal(result.configured, true);
+  for (const name of ["Codex / antigravity-bridge", "Claude Code / antigravity-bridge", "Antigravity / agent-bridge"]) {
+    const row = result.verification.find((item) => item.name === name);
+    assert.equal(row.status, "configured", name);
+    assert.equal(row.deliverySupported, false, name);
+    assert.ok(row.notices.some((notice) => /delivery is unsupported on Linux/i.test(notice)), name);
+  }
 });
 
 test("read-only verification distinguishes missing bootstrap from a disabled registration", (t) => {

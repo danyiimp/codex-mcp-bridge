@@ -1,3 +1,4 @@
+import { lstatWithDevice } from "./file-identity.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -8,6 +9,8 @@ import { desktopDirectory } from "./desktop-workspace.mjs";
 import { isSharingViolation, replaceFile } from "./file-replace.mjs";
 
 const CHANGED = new Error("The receipt changed while it was being read");
+const MAX_REPLACEMENTS = 64;
+const REPLACEMENT_WINDOW_MS = 2000;
 const HASH = /^[a-f0-9]{64}$/;
 const REQUEST_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const FIELDS = new Set(["version", "key", "cwd", "promptHash", "state", "startedAt", "threadId", "projectId", "projectName", "name", "accountContext", "requestId", "deliveryId", "claude"]);
@@ -81,18 +84,24 @@ export class DesktopReceiptStore {
   }
 
   async read(key) {
-    let changed;
+    let transient, deadline;
     for (let attempt = 1; ; attempt += 1) {
+      let receipt;
       try {
-        const receipt = await this.#readOnce(key);
-        if (!receipt && changed) throw changed;
-        return receipt;
+        receipt = await this.#readOnce(key);
+      } catch (error) {
+        const replaced = error.cause === CHANGED;
+        if (!replaced && !isSharingViolation(error.cause)) throw error;
+        transient = error;
+        const now = performance.now();
+        deadline ??= now + REPLACEMENT_WINDOW_MS;
+        const delay = replaced ? Math.min(2 ** (attempt - 1), 32) : 20 * attempt;
+        if (attempt >= (replaced ? MAX_REPLACEMENTS : 5) || now + delay >= deadline) throw error;
+        await sleep(delay);
+        continue;
       }
-      catch (error) {
-        if (error.cause === CHANGED) changed = error;
-        if (attempt === 5 || error.cause !== CHANGED && !isSharingViolation(error.cause)) throw error;
-        await sleep(20 * attempt);
-      }
+      if (!receipt && transient) throw transient;
+      return receipt;
     }
   }
 
@@ -100,9 +109,10 @@ export class DesktopReceiptStore {
     assertKey(key);
     if (!await this.ensureDirectory()) return null;
     const file = path.join(this.directory, `${key}.json`);
-    let handle;
+    let handle, observed = false;
     try {
-      const info = await fs.lstat(file, { bigint: true });
+      const info = await lstatWithDevice(file, { bigint: true });
+      observed = true;
       if (info.nlink === 0n) throw CHANGED;
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw unsafeReceipt(key);
       handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -120,14 +130,14 @@ export class DesktopReceiptStore {
         offset += bytesRead;
       }
       const after = await handle.stat({ bigint: true });
-      const current = await fs.lstat(file, { bigint: true });
+      const current = await lstatWithDevice(file, { bigint: true });
       if (current.nlink === 0n) throw CHANGED;
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n) throw unsafeReceipt(key);
       if (!matches(opened, after) || !matches(after, current)) throw CHANGED;
       return this.validate(key, JSON.parse(data.toString("utf8")));
     } catch (err) {
-      if (err.code === "ENOENT" && !handle) return null;
-      if (err.code === "ENOENT") throw unsafeReceipt(key, CHANGED);
+      if (err.code === "ENOENT" && !observed) return null;
+      if (err.code === "ENOENT" || err.code === "ESTALE") throw unsafeReceipt(key, CHANGED);
       throw unsafeReceipt(key, err);
     } finally {
       await handle?.close();
@@ -147,7 +157,7 @@ export class DesktopReceiptStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await replaceFile(temporary, path.join(this.directory, `${key}.json`));
+      await replaceFile(temporary, path.join(this.directory, `${key}.json`), { maxDelayMs: 120 });
       if (process.platform !== "win32") {
         const directory = await fs.open(this.directory, "r");
         try {
@@ -189,12 +199,13 @@ export class DesktopReceiptStore {
         const owned = await handle.stat({ bigint: true });
         const data = Buffer.alloc(Buffer.byteLength(token));
         const { bytesRead } = await handle.read(data, 0, data.length, 0);
-        const current = await fs.lstat(file, { bigint: true });
+        const current = await lstatWithDevice(file, { bigint: true });
         if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || owned.dev !== current.dev || owned.ino !== current.ino || owned.size !== BigInt(data.length) || current.size !== BigInt(data.length) || bytesRead !== data.length || data.toString("utf8") !== token) {
           throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock");
         }
         await fs.unlink(file);
       } catch (error) {
+        if (!failure && error.code === "ESTALE") throw new Error("Desktop task creation lock changed; inspect the existing task before repairing the lock", { cause: error });
         if (!failure) throw error;
       } finally {
         await handle.close();

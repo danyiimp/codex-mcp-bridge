@@ -192,6 +192,20 @@ function parseStringArray(text, statement) {
   return { values, lastEnd, trailingComma, close: statement.valueStart + cursor };
 }
 
+export function readTomlStringArray(text, statement) {
+  try { return parseStringArray(text, statement).values; }
+  catch { return null; }
+}
+
+export function readTomlString(text, statement) {
+  const raw = text.slice(statement.valueStart, statement.valueEnd);
+  if (!/^["']/.test(raw)) return null;
+  try {
+    const parsed = readString(raw, 0);
+    return parsed.end === raw.length ? parsed.value : null;
+  } catch { return null; }
+}
+
 function appendToStringArray(contents, statement, array, missing, newline) {
   const lineStart = contents.lastIndexOf("\n", array.close - 1) + 1;
   const closeOwnsLine = lineStart > statement.valueStart && !contents.slice(lineStart, array.close).trim();

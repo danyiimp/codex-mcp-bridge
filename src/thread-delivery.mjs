@@ -8,9 +8,10 @@ import { DesktopTaskReceipts } from "./desktop-task-receipts.mjs";
 import { captureCodexRolloutWatermark, inspectCodexNativeTurn, readCodexNativeTurnResponse, readCodexNativeCreationResponse, resolveCodexNativeDispatchResponse } from "./codex-native-response.mjs";
 import { captureDesktopProjectScope, recheckProjectScope } from "./project-scope.mjs";
 import { repositoryBinding } from "./project-policy.mjs";
-import { isRolloutChangedDuringRead } from "./rollout-segments.mjs";
+import { isRolloutChangedDuringRead, isTransientRolloutRead } from "./rollout-segments.mjs";
 import { requireClaudeSenderContext } from "./claude-sender-context.mjs";
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
+import { isConfirmedDesktopSend } from "./desktop-send-result.mjs";
 
 const UNCONFIRMED_CODES = new Set(["RELAY_TIMEOUT", "RELAY_DELIVERY_UNCONFIRMED", "NATIVE_DELIVERY_UNCONFIRMED"]);
 const BEFORE_DISPATCH_CODES = new Set(["RELAY_RELOADING", "RELAY_STOPPING", "RELAY_UNREACHABLE", "RELAY_MESSAGE_TOO_LARGE", "NATIVE_PIPE_UNAVAILABLE", "BRIDGE_ACCOUNT_UNVERIFIED", "BRIDGE_ACCOUNT_CHANGED"]);
@@ -42,8 +43,19 @@ export const WORKSPACE_UNASSIGNED = "DESKTOP_WORKSPACE_UNASSIGNED";
 export const UNASSIGNED_WORKSPACE_GRACE_MS = 120000;
 const RELEASE_STATUSES = new Set(["completed", "interrupted", "failed"]);
 const UNMATCHED_REPLY_GRACE_MS = 3000;
+const ROLLOUT_RETRY_DELAYS_MS = [40, 120, 340, 800];
 const STALE_PROJECT_LOCK_MS = 300000;
 const METADATA_READ_OPTIONS = { includeOutputs: false, maxOutputCharsPerItem: 1 };
+
+function observeCreation(binding) {
+  const seen = readCodexNativeCreationResponse(binding);
+  if (seen.status !== "unavailable") return seen;
+  if (seen.dispatchObserved && /check=lifecycle_completion_count; count=0;/.test(seen.reason)
+      || !seen.turnId && /check=rollout_discovery/.test(seen.reason)) {
+    return { ...seen, status: "pending" };
+  }
+  return seen;
+}
 
 function unavailableWaitRenderer(error) {
   const cause = error.cause ?? error;
@@ -645,13 +657,31 @@ export class DesktopTaskDelivery {
     }
   }
 
-  async send({ threadId, prompt, cwd, model, effort, name, deadline, onPrepared, ackTimeoutMs }) {
-    const inspected = await this.inspect(threadId, cwd, { deadline });
+  async send({ threadId, prompt, cwd, model, effort, name, deadline, beforeDispatch, onPrepared, ackTimeoutMs }) {
+    let inspected = await this.inspect(threadId, cwd, { deadline });
     const scopeBinding = this.security.hardenedRoots?.mode === "project-policy" ? this.security.hardenedRoots.capture(inspected.thread.cwd) : undefined;
-    if (name) await this.request("set_thread_title", { threadId, title: name.trim().slice(0, 200) }, { deadline, projectScope: inspected.projectScope, scopeBinding });
     const expectedCwd = realpathSync.native(inspected.thread.cwd);
     const accountContext = this.accountContext?.();
-    const watermark = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+    const captureDeadline = Math.min(deadline ?? Infinity, this.now() + 3000);
+    let watermark = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+    for (const delay of ROLLOUT_RETRY_DELAYS_MS) {
+      if (watermark.status !== "unavailable" || !isTransientRolloutRead(watermark.reason) &&
+          !/Multiple rollouts require|rollout is empty/.test(watermark.reason)) break;
+      const remaining = captureDeadline - this.now();
+      if (remaining <= 0) break;
+      await this.sleep(Math.min(delay, remaining));
+      if (this.now() >= captureDeadline) break;
+      const refreshed = await this.inspect(threadId, expectedCwd, { deadline });
+      if (refreshed.executorThreadId !== inspected.executorThreadId || accountContext && !sameAccountContext(accountContext, this.accountContext())) {
+        throw Object.assign(new Error("The native executor or account changed during rollout verification. No prompt was sent."), { sent: false });
+      }
+      inspected = refreshed;
+      const next = this.captureResponse({ threadId, expectedCwd, desktopEvidence: inspected });
+      watermark = next.status === "available" ? next : { ...next, blockDispatch: true };
+    }
+    if (watermark.blockDispatch || isTransientRolloutRead(watermark.reason)) {
+      throw Object.assign(new Error("The pre-send Codex rollout could not be verified. No prompt was sent."), { code: "DESKTOP_ROLLOUT_UNVERIFIED", sent: false });
+    }
     // Preserve the exact pre-send observation before any possibly ambiguous write.
     // An unconfirmed receipt permits observation, never resending or an approval bypass.
     const delivered = {
@@ -663,6 +693,8 @@ export class DesktopTaskDelivery {
         accountContext: accountContext ? { ...accountContext } : null, watermark,
       },
     };
+    if (beforeDispatch) await beforeDispatch(delivered);
+    if (name) await this.request("set_thread_title", { threadId, title: name.trim().slice(0, 200) }, { deadline, projectScope: inspected.projectScope, scopeBinding });
     let envelope;
     try { envelope = await this.request("send_message_to_thread", {
       threadId, prompt,
@@ -679,9 +711,7 @@ export class DesktopTaskDelivery {
       throw error;
     }
     const response = envelope.result;
-    if (response?.threadId !== threadId || response?.success === false || response?.isError === true ||
-        (response?.status !== undefined && !["accepted", "sent"].includes(response.status)) ||
-        (response?.firstTurn && response.firstTurn.status !== "accepted")) {
+    if (!isConfirmedDesktopSend(response, threadId)) {
       throw new Error(`Desktop send is not confirmed for ${threadId}. Do not resend: ${JSON.stringify(response)}`);
     }
     if ((envelope.executorThreadId ?? null) !== inspected.executorThreadId) throw new Error("Native executor changed during dispatch; inspect the existing task without resending");
@@ -707,12 +737,15 @@ export class DesktopTaskDelivery {
     await recheck();
     const initial = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
     if (!resolveDispatch && initial.latestTurnId !== turnId) throw new Error("The selected native task changed before its response could be read; reply content was withheld");
-    const read = resolveDispatch ? this.resolveResponse : responseObservation.operation === "create_thread" ? readCodexNativeCreationResponse : this.readResponse;
+    const read = responseObservation.operation === "create_thread" ? observeCreation : resolveDispatch ? this.resolveResponse : this.readResponse;
     const observed = read({ ...responseObservation, threadId, turnId, desktopEvidence: initial });
     await recheck();
     const inspected = await this.inspect(threadId, expectedCwd, { deadline, tolerateUnassigned: true });
-    if (inspected.latestTurnId !== (resolveDispatch ? initial.latestTurnId : turnId)) throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
     await recheck();
+    if (inspected.latestTurnId !== (resolveDispatch ? initial.latestTurnId : turnId)) {
+      if (responseObservation.operation === "create_thread") return unavailableObservation("The latest native turn changed while reading the creation reply");
+      throw new Error("The selected native task changed before its response could be confirmed; reply content was withheld");
+    }
     return observed;
   }
 
@@ -738,6 +771,7 @@ export class DesktopTaskDelivery {
 
   async wait(threadId, { timeoutMs = 240000, previousTurnId = null, responseObservation = null } = {}) {
     const startedAt = this.now();
+    const creation = responseObservation?.operation === "create_thread";
     let cursor;
     let turnId = null;
     let readSnapshots = false;
@@ -764,7 +798,8 @@ export class DesktopTaskDelivery {
     const observe = async (selectedTurnId, resolveDispatch = false) => {
       try {
         const observed = await this.observeNativeResponse(threadId, selectedTurnId, responseObservation, { deadline: startedAt + timeoutMs, resolveDispatch });
-        deferredReason = observed?.status === "unavailable" && isRolloutChangedDuringRead(observed.reason) ? observed.reason : null;
+        const transient = creation ? isTransientRolloutRead : isRolloutChangedDuringRead;
+        deferredReason = observed?.status === "unavailable" && transient(observed.reason) ? observed.reason : null;
         return deferredReason ? observeLater : observed;
       } catch (error) {
         if (deadlineError(error)) return null;
@@ -776,6 +811,10 @@ export class DesktopTaskDelivery {
       }
     };
     const pause = () => this.sleep(Math.min(1500, timeoutMs - (this.now() - startedAt)));
+    const uncorrelated = (observationReason) => ({
+      threadId, turnId: null, status: "observation_unavailable", responseStatus: "unavailable", observationStatus: "unavailable",
+      observationReason, text: "", assistantItems: [], replySha256: null, responseSource: null, activity: [], errors: [], durationMs: this.now() - startedAt,
+    });
     for (;;) {
       if (this.now() - startedAt >= timeoutMs) return expired();
       let response;
@@ -807,9 +846,9 @@ export class DesktopTaskDelivery {
       const turn = poll.latestTurn;
       const threadStatus = typeof poll.thread.status === "string" ? poll.thread.status : poll.thread.status?.type;
       const needsAttention = ["systemError", "waitingOnApproval", "waitingOnUserInput"].includes(threadStatus);
-      const attention = () => ({ threadId, turnId: turn?.id !== previousTurnId ? turn?.id ?? null : null, status: threadStatus, text: "", activity: [], errors: [], durationMs: this.now() - startedAt });
-      if (this.resolveResponse && responseObservation?.watermark?.status === "available" && responseObservation.operation !== "create_thread") {
-        const observed = await observe(null, true);
+      const attention = () => ({ threadId, turnId: creation ? turnId : turn?.id !== previousTurnId ? turn?.id ?? null : null, status: threadStatus, text: "", activity: [], errors: [], durationMs: this.now() - startedAt });
+      if (creation || this.resolveResponse && responseObservation?.watermark?.status === "available") {
+        const observed = await observe(creation ? turnId : null, true);
         if (!observed) return expired();
         if (observed === observeLater) {
           unmatchedTerminal = null;
@@ -830,7 +869,7 @@ export class DesktopTaskDelivery {
             activity: [], errors: [], durationMs: this.now() - startedAt,
           };
         }
-        if (needsAttention) return attention();
+        if (needsAttention && (!creation || turnId && turnId === turn?.id)) return attention();
         if (turnId === null && observed.dispatchObserved !== true && threadStatus === "idle" &&
             typeof turn?.id === "string" && turn.id && turn.id !== previousTurnId && RELEASE_STATUSES.has(turn.status)) {
           if (unmatchedTerminal?.id !== turn.id || unmatchedTerminal.status !== turn.status) {
@@ -850,11 +889,7 @@ export class DesktopTaskDelivery {
             }
             const status = typeof snapshot.thread.status === "string" ? snapshot.thread.status : snapshot.thread.status?.type;
             if (status === "idle" && snapshot.latestTurn?.id === unmatchedTerminal.id && snapshot.latestTurn.status === unmatchedTerminal.status) {
-              return {
-                threadId, turnId: null, status: "observation_unavailable", responseStatus: "unavailable", observationStatus: "unavailable",
-                observationReason: "Codex Desktop reports an idle task, but its latest finished turn could not be correlated to this delivery after the rollout grace period. Inspect the existing task and receipt; do not resend the prompt.",
-                text: "", assistantItems: [], replySha256: null, responseSource: null, activity: [], errors: [], durationMs: this.now() - startedAt,
-              };
+            return uncorrelated("Codex Desktop reports an idle task, but its latest finished turn could not be correlated to this delivery after the rollout grace period. Inspect the existing task and receipt; do not resend the prompt.");
             }
             unmatchedTerminal = null;
           }
@@ -879,6 +914,10 @@ export class DesktopTaskDelivery {
           }
           deferredTurn = null;
           const responseStatus = observed.status;
+        if (responseObservation?.watermark?.status === "unavailable" && responseStatus === "unavailable" &&
+            !observed.dispatchObserved && status === "completed") {
+          return uncorrelated("No trusted pre-send rollout watermark is available for this delivery. Inspect the existing task and receipt; do not resend the prompt.");
+        }
           if (existingTurn && !observed.dispatchObserved && !["completed", "completed_no_reply"].includes(responseStatus)) {
             turnId = null;
             if (this.now() - startedAt >= timeoutMs) return expired();

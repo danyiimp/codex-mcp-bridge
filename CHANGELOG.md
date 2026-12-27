@@ -2,7 +2,159 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [3.1.0-csb.1] - 2026-12-27
+
+### Changed
+
+- Integrated upstream delivery receipts and supervisor packaging. Retained the fork’s shared relay, profile isolation, explicit setup and GitHub Packages scope.
+
+## [3.1.0] - 2026-12-27
+
+### Added
+
+- `send_to_claude_session` and `send_to_codex_thread` accept an optional `idempotencyKey` UUID. Keep it for retries of the same Desktop action. A separate intentional send can use a fresh key. The npm package now includes the [delivery and retention rules](https://github.com/buidangminh23/codex-mcp-bridge/blob/v3.1.0/REFERENCE.md#retrying-an-existing-desktop-delivery).
+
+### Fixed
+
+- Direct and queued Claude deliveries now share a durable reservation. Concurrent bridge processes, reconnects and reopened sessions return the original receipt for matching work. A failed receipt lookup blocks another write. Codex task sends reserve the action before renaming the task or sending the prompt.
+- Claude account discovery rejects conflicting profile claims. The selected Codex account now controls relay verification and receipt lookup. Codex-only Fleet operations work independently of Claude sign-in.
+- Fleet preserves uncertain outcomes after transport errors, invalid acknowledgements and restarts. Missing transcripts and unanswered requests no longer occupy an idle Claude session indefinitely. Late replies remain observable.
+- Queued deliveries retain delayed recipient refusals. Transcript reading handles unrelated duplicate entries and retries an incomplete final line. Reload preserves verified pending replies from older clients without opening a composer. Uncertain reply forwarding no longer prevents a safe reload.
+- Native delivery waits for a stable response anchor, rejects unrelated turns and retains creation receipts when the final write fails. A slow workspace assignment can be checked again through the original receipt.
+- Peer messages preserve leading and trailing whitespace. Readiness now reports that Claude session creation is unavailable.
+- Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
+- Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
+- `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
+
+### Verification
+
+- Repeated 30 cases each on Windows and macOS with isolated receivers. The 3.0.2 baseline produced 36 excess writes. This version delivered exactly the expected count in all 60 cases, including distinct intentional messages.
+- Checked 64 cases over bidirectional SSH with synthetic endpoints, including lost acknowledgements and restarts. No test prompts went to live applications.
+
+### Limits
+
+- Duplicate protection depends on retained receipts on the sending host. A new key identifies a new action. If an outcome is uncertain, inspect the original receipt before taking further action.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [3.0.2] - 2026-12-26
+
+### Fixed
+
+- Replies from a second Codex account are read when its `sessions` directory is a link to the default account's `~/.codex/sessions`. Before, work was delivered but `delegate_to_codex` and `wait_codex_reply` reported `The Codex sessions path is not a regular directory`. Tasks in that account can also be verified as senders. Links to any other directory are still refused.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [3.0.1] - 2026-12-26
+
+### Fixed
+
+- On macOS, Codex Desktop accepts messages from the bridge again. Since 2.16.0 the native relay started under the Rust supervisor, which is not signed by the app, and Codex Desktop closed the connection. The relay now uses the Node runtime inside the app, as before. Updating rewrites the saved relay command. Open any task in Codex Desktop afterwards so it starts the relay again.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. For each additional Codex account, run `codex-bridge-add-account <name>` again.
+
+## [3.0.0] - 2026-12-26
+
+### Removed
+
+- The bridge no longer opens new Claude Desktop sessions. Claude Desktop lets other programs start one only by filling in its composer, so that path is gone, together with the `READY` handshake, the folder selection and the macOS Accessibility requirement. `send_to_claude_session` no longer accepts `target: "new"`, `prepareProject` or `requestId`, and `create_agent_task` in Antigravity creates only Codex tasks.
+
+### Changed
+
+- Every message to Claude goes directly to a session that is already open in the exact project folder. `target: "auto"` reaches the only open one. If none is open, nothing is sent and the result asks for a Claude Code session to be opened there.
+
+### Fixed
+
+- `wait_codex_reply` now returns the final answer or reports the turn failure when Claude replies are relayed into the same new Codex turn. A later user message or a different instruction still prevents attribution to the original request.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Keep one Claude Code session open in each project that receives work. If a new-session request from an earlier version is still unconfirmed, look for its session in Claude before sending that work again.
+
+## [2.16.0] - 2026-12-26
+
+### Native MCP supervisor
+
+- Managed installations now launch a Rust supervisor for all five MCP workers on Windows, macOS and Linux, on x64 and arm64. Node.js still runs the tools. Each connection keeps one Node worker after startup.
+- Setup verifies the packaged binary and installs a private copy so a running Windows session can keep its executable open during npm updates. The existing Node supervisor remains available for source checkouts, unsupported targets and explicit opt-outs.
+- The supervisor keeps pending operations on their original worker, translates cancellation IDs in both directions, and reserves room for control traffic when requests back up. It can retire a worker even if the client has stopped reading a large response. A replacement with a changed tool list waits for a reconnect if the client cannot be notified.
+- Simultaneous first starts share dependency verification. Workers hash large source files in bounded chunks. Supervisor binaries stay outside the worker snapshots.
+- Receipt readers tolerate bursts of atomic replacements and still refuse missing or invalid records after a detected change.
+- Existing connections adopt the new supervisor on their next MCP reconnect. Run `codex-bridge-add-account <name>` again for each additional account. To select the Node supervisor, run setup with `CODEX_BRIDGE_SUPERVISOR=node`.
+
+## [2.15.6] - 2026-12-26
+
+### Changed
+
+- A new Claude Desktop session started from a full-access Codex task or Antigravity conversation now receives the brief as its first message. The bridge no longer sends a `Reply only READY` message first. The message says it came through the bridge and carries a request ID, which the bridge uses to track the reply and to avoid sending the brief twice. A brief too long for one message is saved in `~/.claude/bridge-desktop-receipts/briefs`, and the first message points to that file. Senders with restricted permissions still use the handshake, so the bridge can check the new session's permissions before it sends work.
+
+### Fixed
+
+- On Windows, new sessions no longer show "Trust this workspace?" for a directory Claude already trusts, including when a parent directory is trusted. The bridge chooses the project folder inside Claude Desktop instead of passing it in the session link, which made the app ask every time.
+- On Windows, opening a session on a busy computer no longer stops while Claude Desktop is still showing the draft, or when another program's window appears briefly in front. The Codex installer now sets a 360-second tool timeout for the Claude bridge when none is configured, as it already did on macOS.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.15.5] - 2026-12-26
+
+### Fixed
+
+- `wait_codex_reply` and `delegate_to_codex` now find the original creation turn even after a later user turn starts or finishes. Repeated waits and reconnects use the exact creation prompt and executor from the same receipt, including receipts from `start_codex_thread`.
+- On Windows with two Claude Desktop accounts open, new sessions from Codex and Antigravity now open in the window of the right account instead of stopping with `desktop_window_unavailable`. The bridge matches each window by its data folder and starts the session link in that same instance. It still blocks, with nothing sent, when that account's window is closed, when several windows match, or when it cannot tell which account is meant.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.15.4] - 2026-12-26
+
+### Fixed
+
+- Codex tasks created by another agent or adopted from the CLI can now reach Antigravity Desktop and CLI when Claude Desktop has multiple profiles or is signed out. The native relay verifies the original Codex account, task, workspace and active turn. Operations involving both accounts still verify both.
+
+Upgrade with `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [2.15.3] - 2026-12-26
+
+### Delivery and recovery
+
+- Fleet now pins each request to its original host, checkout, session and UUID. Retries, overlapping reads and restarts honor the same receipt. A stopped creator can be resumed explicitly when its receipt allows it. Unconfirmed sends stay uncertain and are never replayed automatically.
+- An idle-session check that runs out of time no longer counts toward releasing an occupied session. The original caller can still collect a late reply.
+- Workers recheck enablement, project permissions and pinned Git revisions immediately before launch. Removing a worker's output now leaves a compact receipt without the prompt or reply, so a restart cannot replay that request. Receipts already deleted by earlier versions cannot be reconstructed.
+- Fleet keeps running and queued workers visible even when more than 50 newer jobs have finished. It counts each active job once and limits history cleanup to the visible jobs confirmed under the same filters.
+- Claude preserves queue order, releases unused reservations and rechecks the active account before sending. Duplicate requests verify both accounts and directories before returning the stored outcome. Reply tracking waits for related background results across parallel tool calls and recognizes messages containing both text and images as user input.
+- Codex keeps a pending turn protected across disconnects and ignores unrelated completions. Both ends of the native relay check the recipient and reject conflicting acknowledgements. VS Code keeps pending Claude replies bound to their original caller. Late socket events cannot invalidate a newer connection.
+- Sites connectors coordinate journal recovery across processes and retry an upload until the server confirms persistence. Conflicting results remain available for inspection. The Sites worker enforces the ten-job limit under concurrent requests and recognizes UUIDs regardless of letter case.
+- The connector checks its journal directory and pairing before saving a result. File identity checks reject parent traversal and recheck the named file while recovering a missing Windows volume ID. Claude reports an inaccessible session directory separately from missing metadata.
+
+### Antigravity and agent tasks
+
+- Fleet can dispatch to CLI workers that report `canAcceptWork`. It lists idle Desktop and CLI sessions separately, reports omitted rows above 20 per group, and marks entries that cannot be targeted. Fleet also recognizes `agy` processes.
+- Desktop stop codes release the conversation slot. Permanent reply ambiguity, interleaving and transcript replacement settle as uncertain. Reads verify project, conversation and sender across sidecar restarts, including older target fingerprints. Adapter calls share the receiver's deadline.
+- Outbound tasks use the correct destination account. A newly created Codex task can recover a late turn ID from its rollout. Claude tasks can resolve a missing task ID from the live session. Generated Codex titles omit source metadata. Delivery listings label accounts and accept all stored statuses.
+- Fleet and Antigravity can recover the original Codex creation reply even when a follow-up turn has already started. Both require a unique matching dispatch before accepting a different turn. Fleet shares one time budget across recipient checks and delivery. Desktop rechecks oversized replies after the idle grace period so a final answer can still replace a partial response.
+- Receipt storage keeps rejection outcomes, normalizes UUIDs and preserves compact records after pruning. Active deliveries and the latest receipt needed to resume each CLI conversation remain available. A new client checks existing receipts before sending to an older sidecar and verifies the account before showing previews.
+- Desktop reply tracking handles empty turns, large replies, oversized non-message steps and 64-bit values. A turn that ends without a reply settles after a short grace period. Fleet checks the 30,000-character limit including the handoff header, and outbound schemas document the 65,536-byte limit.
+- A CLI answer arriving after a timeout can update the original receipt while that session is still running. The bridge verifies the session and receipt before saving the answer. A session that exits without a result leaves the outcome unknown.
+- Setup preserves shared opt-in project policies, honors disabled TOML entries, removes owned outbound registrations and falls back from stale CLI paths. The updater detects outdated sidecars and reports when Antigravity needs a restart.
+
+### Performance and compatibility
+
+- The bridge assembles fragmented IPC messages in one pass and applies the MCP size limit to each message in a batch. Antigravity listings retain only the requested previews. Full replies remain available through individual reads.
+- The bridge reuses verified Claude task listings and avoids hashing unchanged source files on every idle poll. It still checks all source bytes every 30 seconds and whenever metadata changes.
+- Concurrent starts share a verified runtime as soon as it appears. If another process is still preparing the runtime after one minute, a waiting process can prepare and verify its own copy. Dependency hashing reuses one buffer. Windows snapshots use bounded, exclusive writes.
+- The macOS relay uses standard scheduling to keep responding when background work is heavily throttled. The installer preserves a running service and disabled settings. A running service can keep its previous scheduling policy until the next login.
+- Windows file checks work when Node.js 22.13 omits volume identifiers. Linux process discovery also recognizes Node.js 26 servers launched from paths containing spaces.
+
+### Upgrade and verification
+
+For managed installations, including older Windows relay services, run the updater in an interactive terminal. Use `npm.cmd` in Windows PowerShell.
+
+```sh
+npm exec --yes --ignore-scripts --package=@minhspark/codex-mcp-bridge@latest -- codex-bridge-update
+```
+
+For a direct global installation with the setup hook enabled, run `npm install -g @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`. Existing project grants, account settings and disabled services are preserved.
+
+Sites operators should apply the `0001_colossal_krista_starr.sql` migration with the worker update. It adds an owner and request ID index and keeps the existing receipt history.
+
+Verification included Windows and Linux test suites, macOS checks for APFS and launch behavior, concurrent startup from a packed installation, and a two-turn test with a real local Codex app-server and a simulated model. Windows ARM64 was cross-compiled. A successful installation does not establish that an already open client has loaded the new version. Check the version in the live bridge status.
 
 ## [2.15.2-csb.1] - 2026-12-26
 

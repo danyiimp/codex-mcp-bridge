@@ -5,11 +5,14 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { privateRelayDirectory } from "../src/background-relay-config.mjs";
 import { createFleetSessionRouter, sessionHostConfiguration } from "../src/fleet-session-routing.mjs";
+import { registerFleetSessionTools } from "../src/fleet-session-tools.mjs";
 import { recheckProjectScope } from "../src/project-scope.mjs";
 import { runSessionCreator, windowsCreatorScript } from "../src/fleet-session-creator.mjs";
 import { handleFleetSessionRequest } from "../src/fleet-session-receiver.mjs";
-import { SessionReceipts } from "../src/fleet-session-protocol.mjs";
+import { fail, hash, SessionReceipts, targetSlot } from "../src/fleet-session-protocol.mjs";
 import { fleetSshArgs } from "../src/fleet-host.mjs";
 
 const gib = 1024 ** 3;
@@ -57,7 +60,7 @@ test("registered worktrees inherit their checkout's mapping, exact mappings win,
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-sessions-"));
-  const sourceStore = new SessionReceipts("source", dir);
+  let sourceStore = new SessionReceipts("source", dir);
   const remoteStore = new SessionReceipts("receiver", dir);
   const session = db => Object.assign(Object.create(db), { close() {} });
   t.after(() => {
@@ -104,8 +107,38 @@ function fixture(t) {
     if (frame.action === "send" && state.lost) throw Error("SSH reply lost");
     return result;
   };
-  state.router = createFleetSessionRouter({ ...scoped, config: () => settings, contact: state.contact, receipts: () => session(sourceStore) });
+  const router = () => createFleetSessionRouter({ ...scoped, config: () => settings, contact: state.contact, receipts: () => session(sourceStore) });
+  state.router = router();
+  state.restart = () => {
+    sourceStore.close();
+    sourceStore = new SessionReceipts("source", dir);
+    state.sourceStore = sourceStore;
+    state.router = router();
+  };
   return state;
+}
+
+function toolsFor(state) {
+  const sender = source("codex");
+  const tools = {};
+  registerFleetSessionTools((name, definition, call) => { tools[name] = call; }, {
+    identify: () => ({ sender }),
+    loadRouter: async () => ({ sendFleetSession: state.router.send, readFleetSession: state.router.read }),
+  });
+  return tools;
+}
+
+function assertUnconfirmed(response, requestId, code) {
+  assert.equal(response.isError, true);
+  const diagnostic = response.structuredContent.diagnostic;
+  assert.equal(diagnostic?.code, code);
+  assert.equal(diagnostic.ids.requestId, requestId);
+  assert.equal(diagnostic.deliveryState, "unknown");
+  assert.equal(diagnostic.phase, "delivery");
+  assert.equal(diagnostic.sent, null);
+  assert.equal(diagnostic.retrySafe, false);
+  assert.match(diagnostic.nextAction, /original delivery receipt/i);
+  assert.doesNotMatch(JSON.stringify(response), /unrelated output|No message was sent/);
 }
 
 test("every native sender can address every native destination and only that source can read the returned result", async t => {
@@ -143,21 +176,158 @@ test("an ambiguous SSH result pins the destination and a duplicate only reads th
   await assert.rejects(f.router.read(args), { code: "FLEET_SESSION_CONFIG" });
 });
 
-test("a retry sends the work once when SSH dropped before the receiver recorded it", async t => {
+test("lost and invalid acknowledgements never mark dispatched work safe to retry, even after restarting", async t => {
   const f = fixture(t);
-  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
-  f.peer = async (host, frame) => { if (frame.action === "send") throw Error("SSH dropped"); return f.receive(host, frame); };
-  assert.equal((await f.router.send(args)).status, "uncertain");
-  assert.equal((await f.router.read(args)).status, "uncertain");
+  const created = creating(f);
+  f.onLaunch = job => f.creator(job);
+  const tools = toolsFor(f);
+  for (const failure of ["request", "target", "status", "transport", "create", "storage"]) {
+    const input = { requestId: randomUUID(), host: "mac", prompt: failure, waitSec: 0,
+      ...failure === "create" ? { agent: "codex" } : { agent: "claude", sessionId: f.rows.claude.id } };
+    const count = () => f.sends.length + created.length;
+    const before = count();
+    f.peer = async (host, frame) => {
+      const result = await f.receive(host, frame);
+      if (!["send", "create"].includes(frame.action)) return result;
+      if (failure === "storage") {
+        f.sourceStore.update = () => { throw fail("RECEIPT", "Cannot save the receipt"); };
+        return result;
+      }
+      if (failure === "transport") throw fail("TRANSPORT", "SSH reply lost after dispatch");
+      if (failure === "target") return { ...result, target: { ...result.target, id: randomUUID() } };
+      if (failure === "status") return { ...result, status: "invalid" };
+      return { ...result, requestId: randomUUID(), output: "unrelated output" };
+    };
+    const response = await tools.send_to_fleet_session(input);
+    assert.equal(count(), before + 1, failure);
+    assertUnconfirmed(response, input.requestId, failure === "transport" ? "FLEET_SESSION_TRANSPORT" : "FLEET_SESSION_RECEIPT");
+    if (failure === "transport") assert.equal(response.structuredContent.status, "uncertain");
+    if (failure === "request" || failure === "storage") f.restart();
+    if (failure !== "storage") {
+      const saved = f.sourceStore.lookup(input.requestId);
+      assert.equal(saved.state, "uncertain");
+      assert.equal(JSON.parse(saved.result).deliveryState, "unknown");
+    }
+    f.peer = async (host, frame) => {
+      if (frame.action === "read") throw fail("MISSING", "The receiver cannot find this receipt");
+      return f.receive(host, frame);
+    };
+    const checkpoint = f.frames.length;
+    const missing = await tools.send_to_fleet_session(input);
+    assert.deepEqual(f.frames.slice(checkpoint).map(frame => frame.action), ["read"], failure);
+    assertUnconfirmed(missing, input.requestId, "FLEET_SESSION_MISSING");
+    f.peer = null;
+    const recovered = await tools.send_to_fleet_session(input);
+    assert.equal(recovered.structuredContent.status, "completed");
+    assert.equal(recovered.structuredContent.output, "receipt " + input.requestId);
+    assert.equal(count(), before + 1, failure);
+  }
+});
+
+test("a host change is safe to retry only before dispatch and an existing request ID keeps its delivery history", async t => {
+  const f = fixture(t);
+  const tools = toolsFor(f);
+  const input = { requestId: randomUUID(), host: "mac", agent: "claude", sessionId: f.rows.claude.id, prompt: "work", waitSec: 0 };
+  const original = f.settings.hosts[0];
+  const changeHost = () => { f.settings.hosts[0] = { ...original, sshHost: "replacement" }; };
+  f.peer = async (host, frame) => {
+    const result = await f.receive(host, frame);
+    if (frame.action === "inspect") changeHost();
+    return result;
+  };
+  const preflight = (await tools.send_to_fleet_session(input)).structuredContent.diagnostic;
+  assert.equal(preflight.code, "FLEET_SESSION_CONFIG");
+  assert.equal(preflight.sent, false);
+  assert.equal(preflight.retrySafe, true);
   assert.equal(f.sends.length, 0);
+  f.settings.hosts[0] = original;
   f.peer = null;
-  f.delay = true;
-  assert.equal((await f.router.send(args)).status, "running");
-  assert.equal((await f.router.send(args)).status, "running");
+  f.onDispatch = changeHost;
+  assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_CONFIG");
+  assert.equal(f.sends.length, 1);
+  const contacted = f.frames.length;
+  f.restart();
+  assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_CONFIG");
+  assertUnconfirmed(await tools.send_to_fleet_session({ ...input, prompt: "changed" }), input.requestId, "FLEET_SESSION_OWNER");
+  assert.equal(f.frames.length, contacted);
+  f.settings.hosts[0] = original;
+  f.peer = async () => { throw fail("MISSING", "No remote receipt"); };
+  assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_MISSING");
+  assert.deepEqual(f.frames.slice(contacted).map(frame => frame.action), ["read"]);
+  f.peer = async () => { throw Object.assign(new Error("The account changed. No message was sent."), { code: "BRIDGE_ACCOUNT_CHANGED" }); };
+  assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "BRIDGE_ACCOUNT_CHANGED");
+  f.peer = null;
+  const recovered = await tools.read_fleet_session_delivery({ requestId: input.requestId, waitSec: 0 });
+  assert.equal(recovered.structuredContent.status, "completed");
   assert.equal(f.sends.length, 1);
 });
 
-test("a retry that overtakes a slow first send keeps the delivered outcome", async t => {
+test("loss of both the SSH acknowledgement and the destination receipt cannot replay a native write", async t => {
+  const f = fixture(t);
+  const input = { requestId: randomUUID(), host: "mac", agent: "claude", sessionId: f.rows.claude.id, prompt: "work", waitSec: 0 };
+  const tools = toolsFor(f);
+  f.lost = true;
+  assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_TRANSPORT");
+  assert.equal(f.sends.length, 1);
+  f.lost = false;
+  f.restart();
+  assert.equal(f.remoteStore.db.prepare("DELETE FROM deliveries WHERE id=?").run(input.requestId).changes, 1);
+  for (let i = 0; i < 2; i++) {
+    const result = await tools.send_to_fleet_session(input);
+    assert.equal(f.sends.length, 1);
+    assertUnconfirmed(result, input.requestId, "FLEET_SESSION_MISSING");
+  }
+});
+
+test("a pending write and legacy outbox rows without proof of a failed write only permit receipt reads", async t => {
+  const f = fixture(t);
+  const input = { requestId: randomUUID(), host: "mac", agent: "claude", sessionId: f.rows.claude.id, prompt: "work", waitSec: 0 };
+  const tools = toolsFor(f);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.peer = async (host, frame) => {
+    if (frame.action === "send" && f.frames.length === 2) {
+      entered.resolve();
+      await release.promise;
+    }
+    return f.receive(host, frame);
+  };
+  const first = tools.send_to_fleet_session(input);
+  await entered.promise;
+  try {
+    assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_MISSING");
+    assert.deepEqual(f.frames.map(frame => frame.action), ["inspect", "send", "read"]);
+  } finally { release.resolve(); await first; }
+  assert.equal(f.sends.length, 1);
+  f.peer = async () => { throw fail("MISSING", "No destination receipt"); };
+  const checkpoint = f.frames.length;
+  for (const [state, result] of [["reserved", null], ["uncertain", { status: "uncertain", retryable: true, refusedAt: 1 }]]) {
+    f.sourceStore.db.prepare("UPDATE deliveries SET state=?,result=? WHERE id=?").run(state, result && JSON.stringify(result), input.requestId);
+    f.restart();
+    const read = await tools.read_fleet_session_delivery({ requestId: input.requestId, waitSec: 0 });
+    assert.equal(read.structuredContent.status, "uncertain");
+    assertUnconfirmed(await tools.send_to_fleet_session(input), input.requestId, "FLEET_SESSION_MISSING");
+  }
+  assert.deepEqual(f.frames.slice(checkpoint).map(frame => frame.action), ["read", "read", "read", "read"]);
+});
+
+test("a retry sends the work once when SSH could not start before the first write", async t => {
+  const f = fixture(t);
+  const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
+  f.peer = async (host, frame) => { if (frame.action === "send") throw Object.assign(fail("TRANSPORT", "SSH did not start"), { nativeWriteStarted: false }); return f.receive(host, frame); };
+  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_TRANSPORT", deliveryState: "not_sent", sent: false });
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  assert.equal(f.sends.length, 0);
+  f.restart();
+  f.peer = null;
+  f.delay = true;
+  const both = await Promise.all([f.router.send(args), f.router.send(args)]);
+  assert.ok(both.some(result => result.status === "running"));
+  assert.equal((await f.router.send(args)).status, "running");
+  assert.equal(f.frames.filter(frame => frame.action === "send").length, 2);
+  assert.equal(f.sends.length, 1);
+});
+
+test("a delayed refusal cannot replace a delivery already confirmed by the destination", async t => {
   const f = fixture(t);
   const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
   for (const receiverRechecks of [true, false]) {
@@ -177,6 +347,8 @@ test("a retry that overtakes a slow first send keeps the delivered outcome", asy
     const before = f.sends.length;
     const first = f.router.send(request);
     await listing;
+    const frame = f.frames.at(-1);
+    await f.receive(f.settings.hosts[0], { ...frame, nonce: randomUUID() });
     assert.equal((await f.router.send(request)).status, "running");
     release();
     assert.notEqual((await first).status, "failed");
@@ -192,10 +364,10 @@ test("a refused resend settles as failed once no earlier send can still arrive",
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   let sends = 0;
   f.peer = async (host, frame) => {
-    if (frame.action === "send") throw Object.assign(new Error("not delivered"), { code: sends++ ? "FLEET_SESSION_BUSY" : "FLEET_SESSION_UNAVAILABLE" });
+    if (frame.action === "send") throw Object.assign(fail(sends++ ? "BUSY" : "UNAVAILABLE", "not delivered"), { nativeWriteStarted: false });
     return f.receive(host, frame);
   };
-  assert.equal((await f.router.send(args)).status, "uncertain");
+  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_UNAVAILABLE", deliveryState: "not_sent" });
   assert.equal((await f.router.send(args)).status, "uncertain");
   assert.equal(sends, 2);
   assert.equal((await f.router.read(args)).status, "uncertain");
@@ -210,8 +382,8 @@ test("a refused resend settles as failed once no earlier send can still arrive",
 test("a retry does not resend work whose first attempt is too old to rule out", async t => {
   const f = fixture(t);
   const args = { sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "hostname", host: "mac", agent: "codex", sessionId: f.rows.codex.id };
-  f.peer = async (host, frame) => { if (frame.action === "send") throw Error("SSH dropped"); return f.receive(host, frame); };
-  await f.router.send(args);
+  f.peer = async (host, frame) => { if (frame.action === "send") throw Object.assign(fail("TRANSPORT", "SSH did not start"), { nativeWriteStarted: false }); return f.receive(host, frame); };
+  await assert.rejects(f.router.send(args), { deliveryState: "not_sent" });
   f.peer = null;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 3 * 3600000 });
   assert.equal((await f.router.send(args)).status, "uncertain");
@@ -323,7 +495,7 @@ test("an idle target is released by exact completion evidence after its first ca
   const f = fixture(t);
   const a = { sender: source("codex"), checkSender: () => {}, requestId: randomUUID(), prompt: "first", host: "mac", agent: "claude", sessionId: f.rows.claude.id };
   assert.equal((await f.router.send(a)).status, "running");
-  f.output = "a".repeat(300 * 1024);
+  f.output = "a" + "🚀".repeat(75 * 1024);
   const b = { ...a, sender: source("antigravity"), requestId: randomUUID(), prompt: "second" };
   const next = await f.router.send(b);
   assert.equal(next.status, "running");
@@ -333,6 +505,22 @@ test("an idle target is released by exact completion evidence after its first ca
   const answer = await f.router.read(a);
   assert.equal(answer.status, "completed");
   assert.match(answer.output, /truncated at 240 KiB/);
+  assert.ok(!answer.output.includes("\ufffd"));
+});
+
+test("large escaped replies fit the persisted JSON receipt without losing the completion", async t => {
+  const f = fixture(t);
+  const args = newWork("codex", { sessionId: f.rows.codex.id });
+  await f.router.send(args);
+  f.output = ("ế" + "\u001b".repeat(8)).repeat(21500);
+  const done = await f.router.read(args);
+  assert.equal(done.status, "completed");
+  assert.match(done.output, /truncated/);
+  assert.ok(!done.output.includes("\ufffd"));
+  assert.ok(f.output.startsWith(done.output.split("\n")[0]));
+  assert.ok(Buffer.byteLength(f.remoteStore.lookup(args.requestId).result) <= 1024 * 1024);
+  assert.deepEqual(await f.router.send(args), done);
+  assert.equal(f.sends.length, 1);
 });
 
 const newWork = (agent = "codex", extra = {}) => ({ sender: source("claude"), checkSender: () => {}, requestId: randomUUID(), prompt: "independent work", host: "mac", agent, ...extra });
@@ -407,13 +595,120 @@ test("lost replies, retries and duplicate requests launch one creator", async t 
   assert.equal(created.length, 1);
 });
 
+test("a delayed unbound or conflicting response cannot replace the verified creation target", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  const pending = Promise.withResolvers(), release = Promise.withResolvers();
+  const bound = randomUUID();
+  let reported = bound;
+  f.peer = async (host, frame) => {
+    if (frame.action === "inspect") return f.receive(host, frame);
+    if (frame.action === "create") {
+      pending.resolve();
+      await release.promise;
+      return { requestId: frame.requestId, status: "running", target: { agent: "codex", id: null } };
+    }
+    return { requestId: frame.requestId, status: "running", target: { agent: "codex", id: reported } };
+  };
+  const slow = f.router.send(args);
+  await pending.promise;
+  const observed = await f.router.read(args);
+  release.resolve();
+  assert.equal(observed.target.id, bound);
+  assert.deepEqual(await slow, observed);
+  reported = randomUUID();
+  await assert.rejects(f.router.read(args), { code: "FLEET_SESSION_RECEIPT", deliveryState: "unknown", sent: null });
+  assert.equal(JSON.parse(f.sourceStore.lookup(args.requestId).result).target.id, bound);
+});
+
+test("a launcher timeout after the native write fence keeps the active creator and its receipt", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  const finish = Promise.withResolvers(), started = Promise.withResolvers();
+  let worker;
+  f.adapters.createSession = async input => {
+    input.beforeWrite();
+    started.resolve();
+    await finish.promise;
+    input.onPrepared(f.rows.codex, { turn: input.requestId });
+    return { status: "running", adapterReceipt: { turn: input.requestId } };
+  };
+  f.onLaunch = async job => {
+    worker = f.creator(job);
+    await started.promise;
+    throw new Error("Launcher timed out");
+  };
+  const receipt = await f.router.send(args);
+  finish.resolve();
+  await worker;
+  assert.equal(receipt.status, "running");
+  const done = await f.router.read(args);
+  assert.equal(done.status, "completed");
+  assert.equal(done.target.id, f.rows.codex.id);
+  assert.equal(f.launches.length, 1);
+});
+
+test("a delayed native creation receipt can bind on explicit recovery without another write", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  let writes = 0;
+  f.onLaunch = job => f.creator(job);
+  f.adapters.createSession = async input => {
+    if (!input.recoverOnly) {
+      input.beforeWrite();
+      writes++;
+      throw Object.assign(new Error("Native receipt still pending"), { deliveryState: "unknown" });
+    }
+    assert.equal(input.prompt, args.prompt);
+    input.onPrepared(f.rows.codex, { turn: input.requestId });
+    return { status: "running", adapterReceipt: { turn: input.requestId } };
+  };
+  const first = await f.router.send(args);
+  assert.equal(first.status, "uncertain");
+  assert.equal(first.resumeRequired, true);
+  assert.equal((await f.router.read(args)).resumeRequired, true);
+  assert.equal(f.launches.length, 1);
+  await assert.rejects(f.router.send({ ...args, prompt: "changed" }), { code: "FLEET_SESSION_OWNER" });
+  const recovered = await f.router.send(args);
+  assert.equal(recovered.target.id, f.rows.codex.id);
+  assert.equal((await f.router.read(args)).status, "completed");
+  assert.equal(f.remoteStore.creation(args.requestId).route.prompt, undefined);
+  assert.equal(writes, 1);
+  assert.equal(f.launches.length, 2);
+});
+
+test("exhausting native receipt lookups closes the uncertain creation without replay", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  let writes = 0;
+  f.onLaunch = job => f.creator(job);
+  f.adapters.createSession = async input => {
+    if (!input.recoverOnly) { input.beforeWrite(); writes++; }
+    throw Object.assign(new Error("No response from native relay"), { deliveryState: "unknown" });
+  };
+  for (let i = 0; i < 2; i++) assert.equal((await f.router.send(args)).resumeRequired, true);
+  const last = await f.router.send(args);
+  assert.equal(last.status, "uncertain");
+  assert.equal(last.final, true);
+  assert.equal(last.resumeRequired, undefined);
+  assert.deepEqual(await f.router.send(args), last);
+  assert.equal(f.launches.length, 3);
+  assert.equal(writes, 1);
+  assert.ok(f.remoteStore.creation(args.requestId).closedAt);
+  assert.equal(f.remoteStore.creation(args.requestId).route.prompt, undefined);
+});
+
 test("a stopped creator resumes the same request and a bound session is never created twice", async t => {
   const f = fixture(t);
   const created = creating(f);
   const args = newWork();
   await f.router.send(args);
   f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  assert.equal((await f.router.read(args)).status, "running");
+  const interrupted = await f.router.read(args);
+  assert.equal(interrupted.status, "uncertain");
+  assert.match(interrupted.output, /same requestId/);
+  assert.equal(f.launches.length, 1);
+  assert.equal((await f.router.send(args)).status, "running");
   assert.equal(f.launches.length, 2);
   assert.equal(f.launches[1].requestId, args.requestId);
   await f.creator(f.launches[0]);
@@ -428,7 +723,7 @@ test("a stopped creator resumes the same request and a bound session is never cr
   await f.router.send(lost);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-    await f.router.read(lost);
+    await f.router.send(lost);
   }
   assert.equal(f.launches.length, 5);
   assert.match((await f.router.read(lost)).output, /signed in to the desktop/);
@@ -454,12 +749,241 @@ test("a resumed creation that fails stays uncertain, because the first attempt m
   const args = newWork();
   await f.router.send(args);
   f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
-  await f.router.read(args);
+  await f.router.send(args);
   f.adapters.createSession = async () => { throw new Error("relay timeout"); };
   await f.creator(f.launches[1]);
   const result = await f.router.read(args);
   assert.equal(result.status, "uncertain");
   assert.doesNotMatch(result.output, /not delivered/);
+});
+
+test("a failed replacement launcher does not claim that nothing reached Codex", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  await f.router.send(args);
+  f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
+  f.onLaunch = () => { throw new Error("replacement failed"); };
+  const result = await f.router.send(args);
+  assert.equal(f.launches.length, 2);
+  assert.equal(result.status, "uncertain");
+  assert.doesNotMatch(result.output, /not delivered|nothing was sent/i);
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  assert.equal(f.launches.length, 2);
+});
+
+test("an expired lease after a native write permits receipt lookup only", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  await f.router.send(args);
+  const original = f.launches[0];
+  const store = f.remoteStore;
+  store.markCreationAttempt(original.requestId, original.token);
+  store.db.prepare("UPDATE creators SET beat=1").run();
+  await f.router.send(args);
+  const replacement = f.launches[1];
+  assert.ok(replacement);
+  assert.throws(() => store.markCreationAttempt(args.requestId, replacement.token), { code: "FLEET_SESSION_BUSY" });
+  assert.throws(() => store.bindCreation(args.requestId, f.rows.codex, {}, original.token), { code: "FLEET_SESSION_BUSY" });
+  let recoverOnly;
+  f.adapters.createSession = async input => {
+    recoverOnly = input.recoverOnly;
+    throw new Error("No native receipt");
+  };
+  await f.creator(replacement);
+  assert.equal(recoverOnly, true);
+  assert.equal((await f.router.read(args)).status, "uncertain");
+  assert.equal((await f.router.send(args)).status, "uncertain");
+  assert.equal(f.launches.length, 2);
+});
+
+test("an expired creator cannot overwrite, bind or clear the replacement's request", async t => {
+  const f = fixture(t);
+  const args = newWork();
+  await f.router.send(args);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  f.adapters.createSession = async input => {
+    entered.resolve();
+    await release.promise;
+    input.check();
+  };
+  const first = f.creator(f.launches[0]);
+  await entered.promise;
+  f.remoteStore.db.prepare("UPDATE creators SET beat=1").run();
+  await f.router.send(args);
+  release.resolve();
+  await first;
+  const row = f.remoteStore.creation(args.requestId);
+  assert.equal(row.state, "reserved");
+  assert.equal(row.route.prompt, args.prompt);
+  assert.equal(f.remoteStore.creatorActive(args.requestId), true);
+  const made = creating(f);
+  await f.creator(f.launches[1]);
+  assert.equal(made.length, 1);
+  assert.equal((await f.router.read(args)).status, "completed");
+});
+
+test("a request finishing behind a thousand newer receipts retains its reply and cannot be replayed after pruning", async t => {
+  const f = fixture(t);
+  const args = newWork("codex", { sessionId: f.rows.codex.id });
+  await f.router.send(args);
+  for (const store of [f.sourceStore, f.remoteStore]) {
+    store.db.exec("BEGIN");
+    try {
+      for (let i = 0; i < 1001; ++i) {
+        const id = randomUUID();
+        store.reserve(id, "other", "digest", {});
+        store.update(id, "completed", { output: "other" });
+      }
+    } finally { store.db.exec("COMMIT"); }
+  }
+  const done = await f.router.read(args);
+  assert.equal(done.status, "completed");
+  assert.equal(done.output, "receipt " + args.requestId);
+  assert.deepEqual(await f.router.send(args), done);
+  f.sourceStore.prune(0);
+  f.remoteStore.prune(0);
+  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_EXPIRED", deliveryState: "unknown", sent: null });
+  assert.equal(f.sends.length, 1);
+});
+
+test("a missing acknowledged receipt is never permission to replay an existing or new session", async t => {
+  for (const create of [false, true]) {
+    const f = fixture(t);
+    const args = newWork("codex", create ? {} : { sessionId: f.rows.codex.id });
+    assert.equal((await f.router.send(args)).status, "running");
+    f.peer = async (host, frame) => {
+      if (frame.action === "read") throw Object.assign(new Error("lost"), { code: "FLEET_SESSION_MISSING" });
+      return f.receive(host, frame);
+    };
+    const start = f.frames.length;
+    for (let i = 0; i < 2; i++) assert.equal((await f.router.send(args)).status, "uncertain");
+    assert.deepEqual(f.frames.slice(start).map(frame => frame.action), ["read", "read"]);
+    assert.equal(f.sends.length + f.launches.length, 1);
+  }
+});
+
+test("a UUID changed only in case reads the same source and native receipts", async t => {
+  const f = fixture(t);
+  const args = newWork("claude", { sessionId: f.rows.claude.id, requestId: randomUUID().toUpperCase() });
+  await f.router.send(args);
+  const lower = args.requestId.toLowerCase();
+  assert.equal(f.sends[0][2], lower);
+  assert.equal((await f.router.read({ ...args, requestId: lower })).status, "completed");
+  assert.equal((await f.router.send(args)).requestId, args.requestId);
+  const frame = f.frames.find(frame => frame.action === "send");
+  assert.equal((await f.receive(f.settings.hosts[0], { ...frame, requestId: args.requestId })).status, "completed");
+  assert.equal(f.sends.length, 1);
+  await assert.rejects(f.router.send({ ...args, requestId: lower, prompt: "changed" }), { code: "FLEET_SESSION_OWNER" });
+});
+
+test("legacy mixed-case IDs retain their native spelling and collisions fail closed", async t => {
+  const f = fixture(t);
+  const args = newWork("claude", { sessionId: f.rows.claude.id });
+  await f.router.send(args);
+  const upper = args.requestId.toUpperCase();
+  for (const store of [f.sourceStore, f.remoteStore]) {
+    store.db.prepare("UPDATE deliveries SET id=?,result=replace(result,?,?) WHERE id=?").run(upper, args.requestId, upper, args.requestId);
+  }
+  f.peer = async (host, frame) => ({ ...await f.receive(host, frame), requestId: frame.requestId.toLowerCase() });
+  assert.equal((await f.router.read(args)).output, "receipt " + upper);
+  assert.equal(f.frames.at(-1).requestId, upper);
+  f.sourceStore.db.prepare("INSERT INTO deliveries(id,owner,digest,route,state) SELECT ?,owner,digest,route,'reserved' FROM deliveries WHERE id=?").run(args.requestId, upper);
+  assert.throws(() => f.sourceStore.update(upper, "running", {}), { code: "FLEET_SESSION_COLLISION" });
+  await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_COLLISION", deliveryState: "unknown", sent: null });
+  assert.equal(f.sends.length, 1);
+});
+
+test("an existing inbox upgrade preserves active slots, terminal outcomes and legacy creator IDs", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-upgrade-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  privateRelayDirectory(dir);
+  const file = path.join(dir, "inbox.db");
+  fs.closeSync(fs.openSync(file, "wx", 0o600));
+  const db = new DatabaseSync(file);
+  const running = randomUUID().toUpperCase(), final = randomUUID(), creation = randomUUID().toUpperCase(), token = randomUUID();
+  const row = target("codex");
+  try {
+    db.exec("CREATE TABLE deliveries (id TEXT PRIMARY KEY, owner TEXT NOT NULL, digest TEXT NOT NULL, route TEXT NOT NULL, destination TEXT, state TEXT NOT NULL, result TEXT); CREATE TABLE creators (id TEXT PRIMARY KEY, token TEXT, beat INTEGER NOT NULL, attempts INTEGER NOT NULL)");
+    const insert = db.prepare("INSERT INTO deliveries VALUES(?,'owner','digest',?,?,?,?)");
+    insert.run(running, JSON.stringify({ target: row }), hash([cwd, row]), "running", null);
+    insert.run(final, "{}", hash([cwd, "other"]), "uncertain", JSON.stringify({ final: true, output: "original" }));
+    insert.run(creation, JSON.stringify({ create: { agent: "codex" }, prompt: "original" }), null, "reserved", null);
+    db.prepare("INSERT INTO creators VALUES(?,?,?,1)").run(creation, token, Date.now());
+  } finally { db.close(); }
+  const store = new SessionReceipts("receiver", dir);
+  try {
+    assert.equal(store.get(running.toLowerCase(), "owner").id, running);
+    assert.equal(store.creation(creation.toLowerCase()).id, creation);
+    assert.equal(store.creatorActive(creation.toLowerCase()), true);
+    assert.equal(store.beat(creation.toLowerCase(), token), true);
+    store.releaseCreation(creation.toLowerCase(), token);
+    assert.equal(store.creatorActive(creation), false);
+    assert.deepEqual([...store.occupied()], [targetSlot(cwd, row)]);
+    assert.equal(store.update(final, "running", {}), false);
+    assert.equal(store.get(final, "owner").result.output, "original");
+    assert.throws(() => store.reserve(randomUUID(), "owner", "digest", { target: row }, targetSlot(cwd, row)), { code: "FLEET_SESSION_BUSY" });
+  } finally { store.close(); }
+});
+
+test("session slots lock the native target across worktree mappings and legacy destination keys", async t => {
+  const f = fixture(t);
+  const target = f.rows.claude;
+  const linked = path.join(cwd, "linked");
+  const options = { ...scoped, authorize: value => value, adapters: f.adapters, receipts: () => Object.assign(Object.create(f.remoteStore), { close() {} }) };
+  const request = location => ({ version: 1, nonce: randomUUID(), cwd: location, repository: origin, sender: source("codex"),
+    action: "send", requestId: randomUUID(), target, prompt: "same native target" });
+  const results = await Promise.allSettled([cwd, linked].map(location => handleFleetSessionRequest(request(location), options)));
+  assert.equal(results.filter(row => row.status === "fulfilled").length, 1);
+  assert.equal(results.find(row => row.status === "rejected").reason.code, "FLEET_SESSION_BUSY");
+  assert.equal(targetSlot(cwd, target), targetSlot(linked, target));
+  f.remoteStore.db.prepare("UPDATE deliveries SET destination=?").run(hash([cwd, target]));
+  await assert.rejects(handleFleetSessionRequest(request(linked), options), { code: "FLEET_SESSION_BUSY" });
+  assert.equal(f.sends.length, 1);
+});
+
+test("a delayed running observation cannot replace a final uncertain outcome in either store", async t => {
+  const f = fixture(t);
+  const args = newWork("antigravity", { sessionId: f.rows.antigravity.id });
+  const first = Promise.withResolvers();
+  const last = Promise.withResolvers();
+  await f.router.send(args);
+  let observations = 0;
+  f.adapters.readSessionReply = async () => {
+    if (observations++ === 0) {
+      first.resolve();
+      await last.promise;
+      return { status: "running" };
+    }
+    return { status: "uncertain", final: true, output: "Ambiguous native reply" };
+  };
+  const slow = f.router.read(args);
+  await first.promise;
+  const final = await f.router.read(args);
+  last.resolve();
+  assert.equal(final.final, true);
+  assert.deepEqual(await slow, final);
+  assert.equal(f.remoteStore.occupied().size, 0);
+  const count = f.frames.length;
+  assert.deepEqual(await f.router.send(args), final);
+  assert.equal(f.frames.length, count);
+  assert.equal(observations, 2);
+});
+
+test("cancelling during inspection prevents both a native send and a new creator", async t => {
+  for (const create of [false, true]) {
+    const f = fixture(t);
+    const controller = new AbortController();
+    const args = newWork("codex", { signal: controller.signal, ...create ? {} : { sessionId: f.rows.codex.id } });
+    f.peer = async (host, frame) => {
+      const result = await f.receive(host, frame);
+      if (frame.action === "inspect") controller.abort();
+      return result;
+    };
+    await assert.rejects(f.router.send(args), { code: "FLEET_SESSION_CANCELLED", deliveryState: "not_sent" });
+    assert.equal(f.sends.length + f.launches.length, 0);
+    assert.equal(f.sourceStore.db.prepare("SELECT COUNT(*) AS n FROM deliveries").get().n, 0);
+  }
 });
 
 test("an oversized prompt is refused before any contact and a finished receipt drops its prompt", async t => {

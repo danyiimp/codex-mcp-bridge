@@ -8,9 +8,10 @@ import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { handleRemoteRequest, validateRemoteRequest, remoteSshArguments, exchangeRemoteRequest, readRemoteProfile, repositoryIdentity, forwardRemoteRequest, remoteRequestResponse, remoteNativeAdapter } from "../src/remote-codex.mjs";
-import { RelaySocketServer } from "../src/native-relay-companion.mjs";
+import { createRelayServers, RelaySocketServer } from "../src/native-relay-companion.mjs";
 import { registerRemoteCodexTools } from "../src/remote-codex-tools.mjs";
 import { NativeCreationReceipts, creationRequestHash } from "../src/native-creation-receipts.mjs";
+import { readCodexAccountContext } from "../src/codex-account-context.mjs";
 
 const ROOT = path.resolve(os.tmpdir(), "remote-codex-project");
 const TARGET = randomUUID(), SENDER = randomUUID(), EXECUTOR = randomUUID();
@@ -55,6 +56,38 @@ function fixture(overrides = {}) {
   };
   return { options, calls, rows, project, thread, accounts, sends: () => calls.filter((call) => call.operation === "send_message_to_thread") };
 }
+
+test("remote delivery verifies and rechecks the receiving home independently of the daemon account", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "remote-account-"));
+  const previous = process.env.CODEX_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  process.env.CODEX_HOME = path.join(directory, "signed-out");
+  const env = { CODEX_HOME: directory };
+  const write = account => {
+    const claims = Buffer.from(JSON.stringify({ sub: account })).toString("base64url");
+    fs.writeFileSync(path.join(directory, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: account, id_token: `test.${claims}.test` } }), { mode: 0o600 });
+  };
+  write("secondary");
+  const f = fixture({ env, readAccounts: undefined, assertAccounts: undefined });
+  const input = request();
+  const delivered = await handleRemoteRequest(input, f.options);
+  assert.equal(delivered.status, "submitted");
+  assert.equal(f.rows.get(input.requestId).accounts.codex, readCodexAccountContext({ env }).fingerprint);
+  process.env.CODEX_HOME = directory;
+  assert.equal((await handleRemoteRequest(input, f.options)).duplicate, true);
+  const dispatch = f.options.relay.requestDesktop;
+  f.options.relay.requestDesktop = async (...args) => {
+    const response = await dispatch(...args);
+    write("switched");
+    return response;
+  };
+  await assert.rejects(handleRemoteRequest(request(), f.options), { code: "REMOTE_ACCOUNT_CHANGED" });
+  assert.equal(f.sends().length, 1);
+});
 
 test("remote delivery permits different Codex accounts and preserves the real sender", async () => {
   const f = fixture(), input = request();
@@ -104,6 +137,32 @@ test("sequential and concurrent retries never dispatch a send twice", async () =
   await assert.rejects(handleRemoteRequest({ ...input, message: "Changed" }, f.options), /binding mismatch/);
   assert.equal(f.sends().length, 1);
 });
+
+for (const [name, response] of [
+  ["unknown outcome", { threadId: TARGET, status: "outcome-unknown" }],
+  ["failed first turn", { threadId: TARGET, success: true, firstTurn: { status: "failed" } }],
+  ["different task", { threadId: randomUUID(), status: "accepted" }],
+  ["missing task", { success: true }],
+  ["declined", { threadId: TARGET, success: false }],
+]) {
+  test(`remote delivery with ${name} stays unconfirmed on retry`, async () => {
+    const f = fixture(), input = request();
+    const original = f.options.relay.requestDesktop;
+    f.options.relay.requestDesktop = async (operation, ...args) => {
+      const value = await original(operation, ...args);
+      return operation === "send_message_to_thread" ? { result: response } : value;
+    };
+    await assert.rejects(handleRemoteRequest(input, f.options), { code: "REMOTE_DELIVERY_UNCONFIRMED" });
+    const retry = await handleRemoteRequest(input, f.options);
+    assert.equal(retry.status, "unconfirmed");
+    const stored = f.rows.get(input.requestId);
+    f.rows.set(input.requestId, { ...stored, state: "completed", result: response });
+    const legacy = await handleRemoteRequest(input, f.options);
+    assert.equal(legacy.status, "unconfirmed");
+    assert.equal(legacy.result, null);
+    assert.equal(f.sends().length, 1);
+  });
+}
 
 test("a disconnected native send leaves a durable non-retryable outcome", async () => {
   const f = fixture(), input = request();
@@ -160,6 +219,56 @@ test("refuses the internal relay executor as a target", async () => {
   const f = fixture({ executor: () => TARGET });
   await assert.rejects(handleRemoteRequest(request(), f.options), { code: "REMOTE_THREAD_MISMATCH" });
   assert.equal(f.sends().length, 0);
+});
+
+test("keeps a deferred remote result between requests to the same companion", async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "remote-codex-deferred-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(cwd);
+  execFileSync("git", ["init", "--quiet", cwd], { windowsHide: true });
+  execFileSync("git", ["-C", cwd, "config", "remote.origin.url", "https://example.com/org/repo.git"], { windowsHide: true });
+  const env = { CODEX_HOME: root, CODEX_RELAY_ID: EXECUTOR, CODEX_BRIDGE_ALLOWED_ROOTS: cwd };
+  const claims = Buffer.from(JSON.stringify({ sub: "receiver" })).toString("base64url");
+  fs.writeFileSync(path.join(root, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "receiver", id_token: `test.${claims}.test` } }), { mode: 0o600 });
+  const f = fixture();
+  f.project.path = cwd;
+  f.thread.cwd = cwd;
+  const nativeTools = { async dispatchDesktop({ operation, arguments: args }, options) {
+    const { result } = await f.options.relay.requestDesktop(operation, args, options);
+    return { success: true, structuredContent: result };
+  } };
+  const { remoteRelay } = createRelayServers({ nativeTools, env, signalExit: false });
+  const input = { ...request(), cwd };
+  const open = fs.openSync;
+  const blocked = t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+    if (flags === "wx" && String(file).endsWith(".pending")) throw Object.assign(Error("Storage full"), { code: "ENOSPC" });
+    return open(file, flags, ...rest);
+  });
+  const delivered = await remoteRelay.requestHandler(input);
+  assert.equal(delivered.result?.status, "submitted", JSON.stringify(delivered.error));
+  blocked.mock.restore();
+  const recovered = await remoteRelay.requestHandler(input);
+  assert.deepEqual(recovered.result, { ...delivered.result, duplicate: true });
+  assert.equal(f.sends().length, 1);
+});
+
+test("retains a confirmed remote send after a denied receipt replacement", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-codex-denied-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const directory = path.join(root, "receipts"), input = request();
+  const receipts = new NativeCreationReceipts({ directory, accountProviders: ["codex"] });
+  const write = receipts.write.bind(receipts);
+  t.mock.method(receipts, "write", (row, exclusive) => {
+    if (row.state === "completed") throw Object.assign(Error("Replacement denied"), { code: "EPERM" });
+    return write(row, exclusive);
+  });
+  const f = fixture({ receipts });
+  const result = await handleRemoteRequest(input, f.options);
+  assert.equal(result.status, "submitted");
+  f.options.receipts = new NativeCreationReceipts({ directory, accountProviders: ["codex"] });
+  assert.deepEqual(await handleRemoteRequest(input, f.options), { ...result, duplicate: true });
+  assert.equal(f.calls.filter(({ operation }) => operation === "send_message_to_thread").length, 1);
 });
 
 test("signed receipts survive receiver restart and bind both accounts and the request", async (t) => {
@@ -243,6 +352,33 @@ function fakeSsh(answer) {
   return child;
 }
 
+function submittedReply(input) {
+  return { version: 1, ok: true, action: input.action, requestId: input.requestId,
+    result: { status: "submitted", threadId: input.threadId, requestId: input.requestId, result: { threadId: input.threadId, status: "accepted" } } };
+}
+
+test("SSH rejects malformed or conflicting confirmations from older receivers without a resend", async () => {
+  const input = request();
+  const reply = submittedReply(input);
+  const send = (output) => exchangeRemoteRequest(profile, input, { spawnProcess() {
+    return fakeSsh(child => {
+      child.stdout.write(typeof output === "string" ? output : JSON.stringify(output));
+      child.emit("close", 0);
+    });
+  } });
+  for (const output of [
+    "{", null, { ...reply, ok: "true" }, { ...reply, result: { status: "submitted" } },
+    { ...reply, result: { ...reply.result, requestId: randomUUID() } },
+    { ...reply, result: { ...reply.result, threadId: randomUUID() } },
+    { ...reply, result: { ...reply.result, result: { threadId: randomUUID() } } },
+    { ...reply, result: { ...reply.result, result: { threadId: input.threadId, status: "outcome-unknown" } } },
+    { ...reply, result: { ...reply.result, result: { threadId: input.threadId, firstTurn: { status: "failed" } } } },
+  ]) await assert.rejects(send(output), { code: "REMOTE_DELIVERY_UNCONFIRMED" });
+  const pending = { ...reply.result, status: "unconfirmed", duplicate: true, result: null };
+  assert.deepEqual(await send({ ...reply, result: pending }), pending);
+  await assert.rejects(send({ ...reply, ok: false, result: undefined, error: { code: "REMOTE_PROJECT_MISMATCH", message: "different project" } }), { code: "REMOTE_PROJECT_MISMATCH" });
+});
+
 test("SSH receives prompt only on stdin and uses pinned host verification", async () => {
   const input = request(); input.message = "$(touch escaped); `command`; quote ' \" \n Tiếng Việt";
   const result = await exchangeRemoteRequest(profile, input, { spawnProcess(command, args, options) {
@@ -252,7 +388,7 @@ test("SSH receives prompt only on stdin and uses pinned host verification", asyn
     assert.ok(!args.join(" ").includes(input.message));
     return fakeSsh((child, payload) => {
       assert.deepEqual(JSON.parse(payload), input);
-      child.stdout.write(JSON.stringify({ version: 1, ok: true, action: input.action, requestId: input.requestId, result: { status: "submitted" } }));
+      child.stdout.write(JSON.stringify(submittedReply(input)));
       child.emit("close", 0);
     });
   } });
@@ -355,12 +491,29 @@ test("the private companion socket forwards only verified remote operations", as
   t.after(async () => { server.stop(); await server.closed; fs.rmSync(directory, { recursive: true, force: true }); });
   await server.start();
   if (process.platform !== "win32") assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600);
+  assert.equal((await forwardRemoteRequest(request("list"), { socketPath })).threads[0].id, TARGET);
+  assert.equal((await forwardRemoteRequest(request("read"), { socketPath })).thread.id, TARGET);
   const input = request();
   assert.equal((await forwardRemoteRequest(input, { socketPath })).status, "submitted");
   assert.equal((await forwardRemoteRequest(input, { socketPath })).duplicate, true);
   assert.equal(f.sends().length, 1);
   assert.throws(() => forwardRemoteRequest({ ...input, sender: { ...input.sender, mode: "prompting" } }, { socketPath }), { code: "REMOTE_SENDER_PERMISSION" });
   assert.equal(f.sends().length, 1);
+});
+
+test("the companion socket rejects legacy submitted receipts for a different task", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "remote-legacy-"));
+  const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\codex-native-relay-remote-test-${randomUUID()}` : path.join(directory, "relay.sock");
+  const server = new RelaySocketServer({ socketPath, strict: true, signalExit: false, requestHandler: async input => {
+    if (input.action === "read") return { version: 1, ok: true, action: input.action, requestId: null, result: { thread: { id: randomUUID() } } };
+    const reply = submittedReply(input);
+    reply.result.result.threadId = randomUUID();
+    return reply;
+  } });
+  t.after(async () => { server.stop(); await server.closed; fs.rmSync(directory, { recursive: true, force: true }); });
+  await server.start();
+  await assert.rejects(forwardRemoteRequest(request(), { socketPath }), { code: "REMOTE_DELIVERY_UNCONFIRMED" });
+  await assert.rejects(forwardRemoteRequest(request("read"), { socketPath }), { code: "REMOTE_DELIVERY_UNCONFIRMED" });
 });
 
 test("native adapter executes the destination guard before dispatch without Claude account options", async () => {

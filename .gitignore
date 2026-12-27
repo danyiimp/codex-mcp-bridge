@@ -11,4 +11,6 @@ receipt*.json
 /sessions/
 /extensions/*.mcpb
 /native/target/
+/supervisor/target/
 /src/native/
+/libexec/

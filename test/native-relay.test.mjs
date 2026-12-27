@@ -29,6 +29,7 @@ import {
   relayConfigPath,
   relaySocketPath,
   resolveRelayThreadId,
+  createNativeRelayParentResolver,
   resolveNativeToolsPipePath,
   writeRelayConfig,
   validateDesktopOperation,
@@ -379,6 +380,27 @@ function tempNamedPipe() {
   return "\\\\.\\pipe\\LOCAL\\codex-native-relay-test-" + process.pid + "-" + Math.random().toString(16).slice(2);
 }
 
+function replyInChunks(t, chunks) {
+  const socket = new net.Socket();
+  t.mock.method(net, "connect", () => {
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  });
+  return t.mock.method(socket, "write", () => {
+    queueMicrotask(() => {
+      for (const chunk of chunks) socket.emit("data", chunk);
+    });
+    return true;
+  });
+}
+
+function splitResponse(frame) {
+  const split = frame.indexOf(Buffer.from("ế")) + 1;
+  const chunks = [frame.subarray(0, 1), frame.subarray(1, 3), frame.subarray(3, split)];
+  for (let offset = split; offset < frame.length; offset += 4096) chunks.push(frame.subarray(offset, offset + 4096));
+  return chunks;
+}
+
 function windowsCommandLine(args) {
   return args.map((arg) => `"${arg.replace(/(\\*)"/g, (_match, slashes) => `${slashes.repeat(2)}\\"`).replace(/(\\+)$/, "$1$1")}"`).join(" ");
 }
@@ -543,6 +565,30 @@ describe("companion request handling", () => {
       assert.equal(response.error.code, "RELAY_BAD_REQUEST");
     }
     assert.equal(dispatched, 0, "a malformed request must never reach Codex");
+  });
+
+  it("rejects a contradictory native send even if the outer call succeeded", async () => {
+    const targetThreadId = "open-thread";
+    const send = result => handleRelayRequest({ targetThreadId, message: "once" }, {
+      dispatch: async () => result, resolveExecutor: executor,
+    });
+    for (const payload of [
+      { threadId: "wrong" }, { targetThreadId: "wrong" }, { threadId: targetThreadId, success: false },
+      { threadId: targetThreadId, isError: true }, { threadId: targetThreadId, status: "failed" },
+      { threadId: targetThreadId, firstTurn: { status: "rejected" } }, { threadId: null },
+      { success: "false" }, { error: { message: "not delivered" } }, false, [],
+    ]) {
+      for (const wrapper of [{ structuredContent: payload }, { contentItems: [{ type: "inputText", text: JSON.stringify(payload) }] }]) {
+        const response = await send({ success: true, ...wrapper });
+        assert.equal(response.ok, false, JSON.stringify(wrapper));
+        assert.equal(response.error.code, "NATIVE_DELIVERY_UNCONFIRMED");
+        assert.notEqual(response.error.sent, false);
+      }
+    }
+    const confirmed = { success: true, structuredContent: { threadId: targetThreadId, status: "accepted" } };
+    assert.equal((await send(confirmed)).ok, true);
+    assert.equal((await send({ ...confirmed, status: "failed" })).ok, false);
+    assert.equal((await send({ ...confirmed, threadId: "wrong" })).ok, false);
   });
 
   /**
@@ -774,11 +820,61 @@ describe("relay socket round trip", () => {
     try {
       const relay = new NativeDesktopRelay({ socketPath, env: {} });
       await assert.rejects(() => relay.requestDesktop("read_thread", { threadId: "task" }), {
-        code: "RESPONSE_TOO_LARGE", reachedCompanion: true,
+        code: "RESPONSE_TOO_LARGE", reachedCompanion: true, boundary: "companion-to-bridge",
+        bytes: MAX_RESPONSE_FRAME_BYTES + 1, limit: MAX_RESPONSE_FRAME_BYTES,
       });
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  it("assembles fragmented companion responses without recopying earlier chunks", async t => {
+    const text = "ế" + "x".repeat(256 * 1024);
+    const line = Buffer.from(JSON.stringify({ v: 1, ok: true, targetThreadId: "target", result: { success: true, text } }) + "\n");
+    const writes = replyInChunks(t, splitResponse(line));
+    const concat = t.mock.method(Buffer, "concat");
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    assert.equal((await relay.sendMessage("target", "once")).result.text, text);
+    assert.equal(writes.mock.callCount(), 1);
+    assert.ok(concat.mock.calls.reduce((total, call) => total + call.result.length, 0) <= line.length);
+  });
+
+  it("counts the companion newline at the exact byte limit and ignores trailing data", async t => {
+    const response = { v: 1, ok: true, targetThreadId: "target", result: { success: true, text: "ế" } };
+    response.result.text += "x".repeat(MAX_RESPONSE_FRAME_BYTES - Buffer.byteLength(JSON.stringify(response)) - 1);
+    const body = Buffer.from(JSON.stringify(response));
+    const writes = replyInChunks(t, [body, Buffer.from("\ntrailing data")]);
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    assert.equal((await relay.sendMessage("target", "once")).result.text, response.result.text);
+    assert.equal(writes.mock.callCount(), 1);
+  });
+
+  for (const [scenario, response] of [
+    ["missing acknowledgement", {}],
+    ["different recipient", { targetThreadId: "other", result: { success: true } }],
+    ["rejected turn", { targetThreadId: "target", result: { success: true, structuredContent: { threadId: "target", firstTurn: { status: "rejected" } } } }],
+  ]) it(`checks a legacy relay response for a ${scenario} before confirming a send`, async t => {
+    const writes = replyInChunks(t, [Buffer.from(JSON.stringify({ v: 1, ok: true, ...response }) + "\n")]);
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    await assert.rejects(relay.sendMessage("target", "once"), { code: "RELAY_DELIVERY_UNCONFIRMED", reachedCompanion: true });
+    assert.equal(writes.mock.callCount(), 1);
+  });
+
+  it("rejects an over-limit companion newline before parsing a second frame", async t => {
+    const writes = replyInChunks(t, [Buffer.alloc(MAX_RESPONSE_FRAME_BYTES, 32), Buffer.from('\n{"v":1,"ok":true}\n')]);
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    await assert.rejects(() => relay.sendMessage("target", "once"), {
+      code: "RESPONSE_TOO_LARGE", reachedCompanion: true, boundary: "companion-to-bridge",
+      bytes: MAX_RESPONSE_FRAME_BYTES + 1, limit: MAX_RESPONSE_FRAME_BYTES,
+    });
+    assert.equal(writes.mock.callCount(), 1);
+  });
+
+  it("rejects a malformed fragmented companion response without accepting a later line", async t => {
+    const writes = replyInChunks(t, [Buffer.from('{"v":'), Buffer.from('}\n{"v":1,"ok":true}\n')]);
+    const relay = new NativeDesktopRelay({ socketPath: tempSocket(), env: {} });
+    await assert.rejects(() => relay.sendMessage("target", "once"), { code: "RELAY_BAD_RESPONSE", reachedCompanion: true });
+    assert.equal(writes.mock.callCount(), 1);
   });
 
   /**
@@ -1637,6 +1733,61 @@ describe("native tools pipe discovery", () => {
     assert.deepEqual(probed, [10]);
   });
 
+  it("pins the native relay supervisor and launcher process identities across discovery attempts", async () => {
+    const pid = process.ppid;
+    const launcher = pid + 1;
+    let rows = [{ pid, parentPid: launcher, processStart: "200" }, { pid: launcher, parentPid: launcher + 1, processStart: "100" }];
+    const resolve = createNativeRelayParentResolver(async options => {
+      assert.deepEqual(options, { parentPid: pid, maxDepth: 2 });
+      return rows;
+    });
+    assert.equal(await resolve(), launcher);
+    assert.equal(await resolve(), launcher);
+    const [wrapper, host] = rows;
+    for (const next of [
+      [],
+      [wrapper],
+      [{ ...wrapper, pid: pid + 3 }, host],
+      [{ ...wrapper, parentPid: launcher + 2 }, host],
+      [{ ...wrapper, processStart: "201" }, host],
+      [wrapper, { ...host, processStart: "101" }],
+      [{ ...wrapper, parentPid: launcher + 1 }, { ...host, pid: launcher + 1 }],
+    ]) {
+      rows = next;
+      assert.equal(await resolve(), null);
+    }
+  });
+
+  it("rediscovers a rotated Desktop pipe through the native relay worker's verified launcher", async t => {
+    const key = Symbol.for("bridge.reloadChannel");
+    const original = globalThis[key];
+    t.after(() => { if (original === undefined) delete globalThis[key]; else globalThis[key] = original; });
+    const calls = [];
+    const snapshot = modernSnapshot();
+    snapshot.ancestors[0].executablePath = String.raw`C:\Temp\mcp-supervisor.exe`;
+    assert.equal(nativeToolsPipeCandidatesFromWindowsSnapshot(snapshot, { parentPid: 10, localAppData }), null);
+    const options = {
+      env: { LOCALAPPDATA: localAppData }, platform: "win32",
+      readParentCommandLine: async () => null,
+      readWindowsSnapshot: async pid => {
+        calls.push(pid);
+        return { ...snapshot, ancestors: pid === 20 ? snapshot.ancestors.slice(1) : snapshot.ancestors };
+      },
+      probeWindowsPipe: async () => true,
+    };
+    globalThis[key] = { resolveRelayParent: async () => 20 };
+    assert.equal(await resolveNativeToolsPipePath(options), modernPipe);
+    snapshot.pipes[0].path += "-rotated";
+    assert.equal(await resolveNativeToolsPipePath(options), modernPipe + "-rotated");
+    snapshot.pipes[0].serverPid = 40;
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    globalThis[key].resolveRelayParent = async () => null;
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    globalThis[key].resolveRelayParent = async () => { throw new Error("Supervisor exited"); };
+    assert.equal(await resolveNativeToolsPipePath(options), null);
+    assert.deepEqual(calls, [20, 20, 20]);
+  });
+
   it("supports a direct app-server parent and its bundled runtime", () => {
     const snapshot = modernSnapshot();
     snapshot.ancestors.shift();
@@ -2160,6 +2311,41 @@ describe("native tools pipe protocol", () => {
       client.close();
       await native.close();
     }
+  });
+
+  it("assembles a split native header and fragmented body without recopying earlier chunks", async t => {
+    const text = "ế" + "x".repeat(256 * 1024);
+    const frame = nativeFrame({ jsonrpc: "2.0", id: 1, result: { text } });
+    const writes = replyInChunks(t, splitResponse(frame));
+    const concat = t.mock.method(Buffer, "concat");
+    const copy = t.mock.method(Buffer.prototype, "copy");
+    const client = new NativeToolsClient({ env: {}, socketPath: tempSocket() });
+    try {
+      const result = await client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "once" });
+      assert.equal(result.text, text);
+      assert.equal(writes.mock.callCount(), 1);
+      assert.equal(client.pending.size, 0);
+      const copied = concat.mock.calls.reduce((total, call) => total + call.result.length, 0)
+        + copy.mock.calls.filter(call => call.this.buffer === frame.buffer).reduce((total, call) => total + call.result, 0);
+      assert.ok(copied <= frame.length + writes.mock.calls[0].arguments[0].length);
+    } finally { client.close(); }
+  });
+
+  it("resets the native frame length when a body ends alongside the next split header", async t => {
+    const unrelated = nativeFrame({ jsonrpc: "2.0", id: 100, result: { text: "unrelated" } });
+    const target = nativeFrame({ jsonrpc: "2.0", id: 1, result: { text: "confirmed" } });
+    const writes = replyInChunks(t, [
+      unrelated.subarray(0, 4), unrelated.subarray(4, -1),
+      Buffer.concat([unrelated.subarray(-1), target.subarray(0, 2)]),
+      target.subarray(2, 4), target.subarray(4),
+    ]);
+    const client = new NativeToolsClient({ env: {}, socketPath: tempSocket() });
+    try {
+      const result = await client.dispatch({ executorThreadId: "executor", targetThreadId: "target", message: "once" });
+      assert.equal(result.text, "confirmed");
+      assert.equal(writes.mock.callCount(), 1);
+      assert.equal(client.pending.size, 0);
+    } finally { client.close(); }
   });
 
   it("routes concurrent responses by id with byte framing and fragmented UTF-8", async () => {
