@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { lstatWithDeviceSync } from './file-identity.mjs';
 
 const lifecycleTypes = new Set(['task_started', 'task_complete', 'task_completed', 'turn_started', 'turn_complete', 'turn_completed', 'turn_aborted', 'task_aborted']);
 
@@ -38,7 +39,7 @@ export function readRolloutState(file, { tailBytes = 8 * 1024 * 1024 } = {}) {
       if (record.type === 'event_msg' && lifecycleTypes.has(record.payload?.type)) lifecycle = record.payload;
     }
     const after = fs.fstatSync(fd);
-    const current = fs.lstatSync(file);
+    const current = lstatWithDeviceSync(file);
     if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev || current.isSymbolicLink()) throw new Error('Sender rollout changed while reading');
     if (!context || !lifecycle) throw new Error('Current sender context/lifecycle not found in bounded rollout tail; no older rollout used');
     return { session: first.payload, context, lifecycle };

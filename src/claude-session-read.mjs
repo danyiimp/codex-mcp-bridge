@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -50,7 +51,7 @@ function readSnapshot(configDir, slug, sessionId) {
   const directories = [root, projectsRoot, path.join(projectsRoot, slug)];
   const versions = [rootInfo, ...directories.slice(1).map(directoryInfo)];
   const file = path.join(directories[2], `${sessionId}.jsonl`);
-  const info = fs.lstatSync(file);
+  const info = lstatWithDeviceSync(file);
   if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
     throw failure("UNSAFE", "Claude transcript must be a regular file without links.");
   }
@@ -68,7 +69,7 @@ function readSnapshot(configDir, slug, sessionId) {
       if (count === 0) throw failure("CHANGED", "Claude transcript changed while reading it; retry the read.");
       offset += count;
     }
-    if (!sameVersion(opened, fs.fstatSync(descriptor)) || !sameVersion(opened, fs.lstatSync(file))
+    if (!sameVersion(opened, fs.fstatSync(descriptor)) || !sameVersion(opened, lstatWithDeviceSync(file))
         || !sameVersion(projectsLinkInfo, fs.lstatSync(projectsLink)) || fs.realpathSync.native(projectsLink) !== projectsRoot
         || directories.some((directory, index) => {
           const current = directoryInfo(directory);
