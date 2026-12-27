@@ -34,6 +34,7 @@ fn start() -> Result<()> {
             entry.as_str(),
             "index.mjs"
                 | "claude-bridge.mjs"
+                | "cross-session-bridge.mjs"
                 | "native-relay-companion.mjs"
                 | "antigravity-bridge.mjs"
                 | "antigravity-outbound-bridge.mjs"

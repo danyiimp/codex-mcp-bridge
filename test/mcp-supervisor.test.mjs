@@ -912,7 +912,11 @@ for (const threadSource of ['user', 'agent_created_thread']) it(`retains a real 
       buffer += data;
       if (!buffer.includes('\n')) return;
       const request = JSON.parse(buffer.split('\n')[0]);
-      if (request.targetThreadId) relayMessages.push(request);
+      if (request.targetThreadId) {
+        relayMessages.push(request);
+        socket.end(JSON.stringify({ ok: true, v: request.v, targetThreadId: request.targetThreadId, result: { success: true, threadId: request.targetThreadId } }) + '\n');
+        return;
+      }
       const result = request.operation === 'read_thread'
         ? { thread: { id: threadId, title: 'fixture-task', kind: 'codex', hostId: 'local' } }
         : { pinnedThreads: [], threads: [] };

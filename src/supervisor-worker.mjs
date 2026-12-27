@@ -42,7 +42,7 @@ function installTransport(context) {
       try {
         const current = managed ? readCurrentInstall({ ownRoot: installRoot }) : null;
         const source = fs.realpathSync.native(current?.packageRoot ?? installRoot);
-        const routing = entry === "native-relay-companion.mjs" || entry.startsWith("antigravity-") ? null : desktopTasksConfigured();
+        const routing = entry === "native-relay-companion.mjs" || entry === "cross-session-bridge.mjs" || entry.startsWith("antigravity-") ? null : desktopTasksConfigured();
         const result = { revision: sourceRevision(source), routing, root: source };
         channel.send({ type: "bridge:control-result", id, result });
       } catch (error) {

@@ -6,7 +6,7 @@ import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { isNodeLauncher, stableNodeBin } from "./install-paths.mjs";
 import { homeDir, windowsPowerShell } from "./platform.mjs";
 
-const WORKERS = new Set(["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"]);
+const WORKERS = new Set(["index.mjs", "claude-bridge.mjs", "cross-session-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"]);
 const TARGET = `${process.platform}-${process.arch}`;
 const SUPPORTED = /^(win32|darwin|linux)-(x64|arm64)$/.test(TARGET);
 const WINDOWS = process.platform === "win32";

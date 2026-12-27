@@ -714,7 +714,7 @@ export class NativeToolsClient {
       return new Promise((resolve, reject) => {
       const socket = net.connect({ path: this.socketPath });
       this.connectingSocket = socket;
-      const frames = new LengthPrefixedBuffer(MAX_RESPONSE_FRAME_BYTES);
+      const frames = new LengthPrefixedBuffer(MAX_NATIVE_RESPONSE_BYTES);
       let connected = false;
       let failed = false;
       const timer = globalThis.setTimeout(() => {
@@ -746,8 +746,8 @@ export class NativeToolsClient {
           let frame;
           try { frame = frames.read(chunk, offset); }
           catch (error) {
-            fail(error.frameBytes > MAX_RESPONSE_FRAME_BYTES
-              ? responseTooLargeError("native-pipe", error.frameBytes)
+            fail(error.frameBytes > MAX_NATIVE_RESPONSE_BYTES
+              ? responseTooLargeError("native-pipe", error.frameBytes, MAX_NATIVE_RESPONSE_BYTES)
               : new NativeRelayError("Invalid Codex Desktop native frame length", "NATIVE_BAD_RESPONSE"));
             return;
           }

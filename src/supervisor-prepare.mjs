@@ -13,7 +13,7 @@ const send = (payload) => new Promise((resolve, reject) => {
 
 async function prepare() {
   const [requested, entry, mode, follow, early, expected] = process.argv.slice(2);
-  if (!["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(entry)) throw new Error("Invalid worker entry");
+  if (!["index.mjs", "claude-bridge.mjs", "cross-session-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(entry)) throw new Error("Invalid worker entry");
   if (!requested || !path.isAbsolute(requested) || requested.split(path.sep).includes("..")) throw new Error("Invalid supervisor package root");
   if (!["first", "replacement", "version"].includes(mode) || !["0", "1"].includes(follow) || !["0", "1"].includes(early) ||
       expected && !/^[a-f0-9]{64}$/.test(expected)) throw new Error("Invalid supervisor preparation options");
@@ -46,7 +46,7 @@ async function prepare() {
   const release = createReleaseSnapshot(root, { cache: snapshotRoot(env), expectedRevision: expected || undefined, lease: true });
   const { directory, key, revision, copy } = release;
   try {
-    const routing = relay || entry.startsWith("antigravity-") ? null : (await import("./native-relay.mjs")).desktopTasksConfigured(env);
+    const routing = relay || entry === "cross-session-bridge.mjs" || entry.startsWith("antigravity-") ? null : (await import("./native-relay.mjs")).desktopTasksConfigured(env);
     const claude = current?.claudeDataRoot;
     const repin = claude && env.CLAUDE_DESKTOP_USER_DATA !== undefined && env.CLAUDE_DESKTOP_USER_DATA !== claude
       && !(await import("./claude-data-pin.mjs")).claudeDataPinUsable(env);

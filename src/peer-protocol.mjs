@@ -343,9 +343,10 @@ function findTranscriptFile(sessionId, cwd) {
 }
 
 function containedTranscript(file) {
+  const canonical = fs.realpathSync.native(file);
   const root = projectsDirs().find(dir => dir === path.dirname(path.dirname(file)));
   if (!root) throw new Error("Unrecognized transcript profile");
-  const resolved = storagePath(fs.realpathSync.native(file), root);
+  const resolved = storagePath(canonical, root);
   if (path.basename(file) !== path.basename(resolved)) throw new Error("Transcript identity changed");
   return resolved;
 }
