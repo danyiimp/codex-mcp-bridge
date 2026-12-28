@@ -24,6 +24,91 @@ it("preserves the exact response binding across a fresh store instance", (t) => 
   assert.deepEqual(new DesktopReplyReceipts({ directory: f.directory }).read(id, f.context), f.delivered);
 });
 
+it("validates receipt roots before any offline send lookup", t => {
+  const { directory, context, delivered } = fixture(t);
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  const parent = path.parse(directory).root;
+  const traversal = directory + path.sep + ".." + path.sep + "other";
+  for (const root of ["relative", parent, traversal, directory + "\n"]) {
+    assert.throws(() => new DesktopReplyReceipts({ directory: root }), /local directory|Unsafe Desktop path/);
+  }
+  const previous = process.env.CODEX_HOME;
+  try {
+    process.env.CODEX_HOME = traversal;
+    assert.throws(() => new DesktopReplyReceipts(), /Unsafe Desktop path/);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  }
+  const nested = path.join(directory, "receipts");
+  const store = new DesktopReplyReceipts({ directory: nested });
+  assert.equal(store.findSend(query, context), null);
+  fs.mkdirSync(nested);
+  assert.equal(store.findSend(query, context), null);
+  fs.renameSync(nested, nested + ".saved");
+  assert.throws(() => store.findSend(query, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  fs.mkdirSync(nested);
+  assert.throws(() => store.findSend(query, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.deepEqual(fs.readdirSync(nested), []);
+});
+
+it("checks cached deliveries without creating or repairing an offline send index", t => {
+  const { directory, store, context, delivered } = fixture(t);
+  const idle = path.join(directory, "missing");
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  assert.equal(new DesktopReplyReceipts({ directory: idle }).findSend(query, context), null);
+  assert.equal(fs.existsSync(idle), false);
+  assert.equal(store.findSend(query, context), null);
+  assert.deepEqual(fs.readdirSync(directory), []);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const idempotencyKey = randomUUID();
+  const pending = store.reserveSend(prepared, context, { idempotencyKey });
+  const again = new DesktopReplyReceipts({ directory });
+  const snapshot = () => fs.readdirSync(directory).sort().map(file => [file, fs.statSync(path.join(directory, file)).mtimeMs]);
+  const original = snapshot();
+  assert.equal(again.findSend(query, context, { idempotencyKey }).id, pending.id);
+  assert.equal(again.findSend(query, context).delivered.deliveryStatus, "unconfirmed");
+  assert.equal(again.findSend(query, context, { idempotencyKey: randomUUID() }), null);
+  assert.deepEqual(snapshot(), original);
+  const marker = path.join(directory, "send-index.identity");
+  fs.unlinkSync(marker);
+  assert.throws(() => again.findSend(query, context, { idempotencyKey }), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.equal(fs.existsSync(marker), false);
+});
+
+it("matches offline sends only inside the same receipt, account, caller, options and time window", t => {
+  const { directory, store, context, delivered } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const query = { threadId: delivered.threadId, prompt: delivered.responseObservation.prompt };
+  const idempotencyKey = randomUUID();
+  const options = { idempotencyKey, name: "Name", model: "fixture", effort: "high" };
+  const implicit = { ...options, idempotencyKey: undefined };
+  const pending = store.reserveSend({ ...delivered, deliveryStatus: "unconfirmed" }, context, options);
+  const find = (changes, sender = context, overrides) => store.findSend({ ...query, ...changes }, sender, { ...options, ...overrides });
+  assert.equal(find({ cwd: directory }, context, { idempotencyKey: idempotencyKey.toUpperCase() }).id, pending.id);
+  for (const changes of [{ prompt: query.prompt + " " }, { threadId: "another" }, { cwd: path.dirname(directory) }]) {
+    assert.throws(() => find(changes), { code: "CODEX_DELIVERY_CONFLICT" });
+  }
+  for (const changes of [{ name: "Renamed" }, { model: "other" }, { effort: "low" }]) {
+    assert.throws(() => find({}, context, changes), { code: "CODEX_DELIVERY_CONFLICT" });
+  }
+  for (const changed of [{ ...context, accounts: { ...context.accounts, codex: "c".repeat(64) } },
+    { ...context, caller: { ...context.caller, sessionId: "other" } }, { ...context, caller: { ...context.caller, taskId: "other" } }]) {
+    assert.throws(() => find({}, changed), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  }
+  now += 3600001;
+  assert.equal(find({}, context, implicit).id, pending.id);
+  store.acknowledge(pending.id, { ...delivered, deliveryStatus: "accepted" }, context);
+  assert.equal(find({}, context, implicit).delivered.deliveryStatus, "accepted");
+  now += 3600000;
+  assert.equal(find({}, context, implicit), null);
+  assert.equal(find({}).id, pending.id);
+  now += 30 * 86400000;
+  assert.equal(find({}), null);
+  assert.equal(store.read(pending.id, context).deliveryStatus, "accepted");
+});
+
 it("retains uncertain Codex writes beyond the one-hour accepted delivery window", t => {
   const { store, delivered, context } = fixture(t);
   let now = Date.now();
@@ -70,6 +155,33 @@ it("keeps an earlier uncertain send visible after a newer independent acceptance
   assert.equal(restarted.reserveSend(prepared, context).duplicate, false);
 });
 
+it("finds an uncertain Codex send behind multiple pages of newer accepted actions", t => {
+  const { store, delivered, context, directory } = fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  const oldest = store.reserveSend(prepared, context);
+  const actions = [];
+  for (let i = 0; i < 128; i++) {
+    const options = { idempotencyKey: randomUUID() };
+    const current = store.reserveSend(prepared, context, options);
+    store.acknowledge(current.id, accepted, context);
+    actions.push({ id: current.id, options });
+  }
+  assert.equal(store.reserveSend(prepared, context).id, actions.at(-1).id);
+  now += 3600001;
+  for (const index of [0, 63, 64, 127]) {
+    const reopened = new DesktopReplyReceipts({ directory });
+    assert.equal(reopened.reserveSend(prepared, context).id, oldest.id);
+    assert.equal(reopened.reserveSend(prepared, context, actions[index].options).id, actions[index].id);
+  }
+  assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 129);
+  store.acknowledge(oldest.id, accepted, context);
+  now += 3600001;
+  assert.equal(store.reserveSend(prepared, context).duplicate, false);
+});
+
 it("reserves one native send per action before writing and keeps the original observation", t => {
   const { directory, store, delivered, context } = fixture(t);
   const other = new DesktopReplyReceipts({ directory });
@@ -90,6 +202,87 @@ it("reserves one native send per action before writing and keeps the original ob
   assert.equal(other.reserveSend(retry, context).id, independent.id);
 });
 
+for (const explicit of [true, false]) {
+  it(`serializes receipt publication with ${explicit ? "keyed" : "implicit"} retries after an unsent reservation`, t => {
+    const { store, delivered, context, directory } = fixture(t);
+    const options = explicit ? { idempotencyKey: randomUUID() } : {};
+    const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+    const accepted = { ...prepared, deliveryStatus: "accepted" };
+    const withdrawn = store.reserveSend(prepared, context, options);
+    store.releaseUnsent(withdrawn);
+    const current = store.reserveSend(prepared, context, options);
+    assert.notEqual(current.id, withdrawn.id);
+    const file = store.file(current.id);
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const peer = new DatabaseSync(path.join(directory, "send-index.db"));
+    const rename = fs.renameSync;
+    let locked;
+    try {
+      peer.exec("PRAGMA busy_timeout=0");
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (to === file) {
+          try {
+            peer.exec("BEGIN IMMEDIATE; ROLLBACK");
+            locked = false;
+          } catch (error) {
+            if (error.errcode !== 5) throw error;
+            locked = true;
+          }
+        }
+        return rename(from, to);
+      });
+      store.acknowledge(current.id, accepted, context);
+      assert.equal(locked, true);
+      peer.exec("BEGIN IMMEDIATE; ROLLBACK");
+    } finally {
+      peer.close();
+    }
+    const restarted = new DesktopReplyReceipts({ directory });
+    assert.deepEqual(restarted.reserveSend(prepared, context, options), { id: current.id, duplicate: true, delivered: accepted });
+  });
+}
+
+it("keeps public receipt reads separate from acknowledgement publication", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const { id } = store.reserveSend(prepared, context);
+  const file = store.file(id);
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const peer = new DatabaseSync(path.join(directory, "send-index.db"));
+  const open = fs.openSync;
+  let checked = false;
+  try {
+    peer.exec("PRAGMA busy_timeout=0");
+    t.mock.method(fs, "openSync", (name, ...args) => {
+      if (name === file) {
+        checked = true;
+        assert.throws(() => peer.exec("BEGIN EXCLUSIVE"), { errcode: 5 });
+      }
+      return open(name, ...args);
+    });
+    assert.deepEqual(store.read(id, context), prepared);
+    assert.equal(checked, true);
+    peer.exec("BEGIN EXCLUSIVE; ROLLBACK");
+  } finally {
+    peer.close();
+  }
+});
+
+it("does not replace an indexed receipt without its send index", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const prepared = { ...delivered, deliveryStatus: "unconfirmed" };
+  const accepted = { ...prepared, deliveryStatus: "accepted" };
+  const { id } = store.reserveSend(prepared, context);
+  const file = path.join(directory, "send-index.db");
+  fs.renameSync(file, file + ".saved");
+  assert.throws(() => store.acknowledge(id, accepted, context), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+  assert.deepEqual(store.read(id, context), prepared);
+  assert.equal(fs.existsSync(file), false);
+  fs.renameSync(file + ".saved", file);
+  store.acknowledge(id, accepted, context);
+  assert.deepEqual(store.reserveSend(prepared, context), { id, delivered: accepted, duplicate: true });
+});
+
 it("binds a Codex delivery key to the original prompt, thread, sender and accounts", t => {
   const { directory, store, delivered, context } = fixture(t);
   const options = { idempotencyKey: randomUUID(), name: "Original" };
@@ -105,6 +298,34 @@ it("binds a Codex delivery key to the original prompt, thread, sender and accoun
   ]) assert.throws(() => repeat(...args), { code: "CODEX_DELIVERY_CONFLICT" });
   fs.unlinkSync(path.join(directory, original.id + ".json"));
   assert.throws(() => repeat(delivered, context, options), { code: "CODEX_DELIVERY_UNAVAILABLE" });
+});
+
+it("claims a fresh send index atomically and reuses the first concurrent reservation", t => {
+  const { directory, store, delivered, context } = fixture(t);
+  const options = { idempotencyKey: randomUUID() };
+  const open = fs.openSync;
+  const stat = fs.lstatSync;
+  let first;
+  let winner;
+  let claims = 0;
+  t.mock.method(fs, "lstatSync", (file, ...args) => {
+    if (path.basename(file) === "send-index.db") first ??= "stat";
+    return stat(file, ...args);
+  });
+  t.mock.method(fs, "openSync", (file, flags, ...args) => {
+    if (path.basename(file) === "send-index.db") {
+      first ??= flags;
+      if (++claims === 1) winner = new DesktopReplyReceipts({ directory }).reserveSend(delivered, context, options);
+    }
+    return open(file, flags, ...args);
+  });
+  const second = store.reserveSend(delivered, context, options);
+  assert.equal(first, "wx");
+  assert.equal(winner.duplicate, false);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.id, winner.id);
+  assert.equal(store.reserveSend(delivered, context).id, winner.id);
+  assert.equal(claims, 2);
 });
 
 for (const damage of ["removed", "truncated", "unreadable", "replaced", "missing_table"]) {
@@ -130,6 +351,7 @@ for (const damage of ["removed", "truncated", "unreadable", "replaced", "missing
     const restarted = new DesktopReplyReceipts({ directory });
     for (const key of [options, {}]) {
       assert.throws(() => restarted.reserveSend(delivered, context, key), { code: "CODEX_DELIVERY_UNAVAILABLE", deliveryState: "unknown" });
+      if (damage === "removed") assert.equal(fs.existsSync(file), false);
     }
     assert.deepEqual(restarted.read(first.id, context), delivered);
     assert.equal(fs.readdirSync(directory).filter(name => name.endsWith(".json")).length, 1);

@@ -5,11 +5,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { claudeConfigDir, IS_WINDOWS } from "./platform.mjs";
+import { claudeConfigDir, homeDir, IS_WINDOWS } from "./platform.mjs";
 import { cloneReloadState, drainPendingAccepts } from "./reload-control.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
 import { protectCurrentUserPipe } from "./windows-pipe-acl.mjs";
-import { discoverClaudeDataDirs } from "./claude-config-dirs.mjs";
+import { discoverClaudeConfigDirs, discoverClaudeDataDirs } from "./claude-config-dirs.mjs";
 import { nativeCallSync } from "./native-helper.mjs";
 import { lstatWithDeviceSync, sameFileIdentity, storagePath } from "./file-identity.mjs";
 
@@ -34,9 +34,14 @@ const CLAUDE_VERSION_HINT = "2.1.229";
 const PS_BIN = "/bin/ps";
 
 const sessionsDir = () => path.join(claudeConfigDir(), "sessions");
-const projectsDir = () => path.join(claudeConfigDir(), "projects");
+const projectsDir = () => storagePath("projects", claudeConfigDir());
 const sessionsDirs = () => discoverClaudeDataDirs("sessions").directories.map(row => row.path);
-const projectsDirs = () => discoverClaudeDataDirs("projects").directories.map(row => row.path);
+function transcriptDirectories() {
+  const selected = projectsDir();
+  if (process.env.CLAUDE_CONFIG_DIR || selected !== path.join(homeDir(), ".claude", "projects")) return [selected];
+  const dirs = discoverClaudeConfigDirs().directories.map(({ path: config }) => storagePath("projects", config));
+  return [...new Set([selected, ...dirs])];
+}
 function directoryFiles(directory, warnings) {
   try { return fs.readdirSync(directory); }
   catch (error) { warnings?.push({ path: directory, code: error.code ?? "UNREADABLE" }); return []; }
@@ -332,21 +337,31 @@ export function assertClaudeSessionProcess(session) {
 function findTranscriptFile(sessionId, cwd) {
   if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || /[^a-zA-Z0-9_-]/.test(sessionId)) return null;
   const slug = String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-");
-  const guess = path.join(projectsDir(), slug, `${sessionId}.jsonl`);
-  for (const dir of projectsDirs()) {
-    for (const project of new Set([slug, ...directoryFiles(dir)])) {
-      const candidate = path.join(dir, project, `${sessionId}.jsonl`);
-      if (fs.existsSync(candidate)) return candidate;
+  const inProject = (dir, project) => storagePath(path.join(project, `${sessionId}.jsonl`), dir);
+  const guess = inProject(projectsDir(), slug);
+  let found;
+  for (const dir of transcriptDirectories()) {
+    const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!info) continue;
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Invalid Claude projects directory");
+    const direct = inProject(dir, slug);
+    const projects = fs.existsSync(direct) ? [slug] : fs.readdirSync(dir);
+    for (const project of projects) {
+      const candidate = inProject(dir, project);
+      if (!fs.existsSync(candidate)) continue;
+      const real = containedTranscript(candidate);
+      if (found && found.real !== real) throw new Error("Ambiguous Claude transcript location");
+      found ??= { real, candidate };
     }
   }
-  return guess;
+  return found?.candidate ?? guess;
 }
 
 function containedTranscript(file) {
-  const canonical = fs.realpathSync.native(file);
-  const root = projectsDirs().find(dir => dir === path.dirname(path.dirname(file)));
-  if (!root) throw new Error("Unrecognized transcript profile");
-  const resolved = storagePath(canonical, root);
+  const dir = transcriptDirectories().find(root => root === path.dirname(path.dirname(file)) || root === path.dirname(file));
+  if (!dir || fs.lstatSync(dir).isSymbolicLink()) throw new Error("Invalid Claude projects directory");
+  const root = storagePath(fs.realpathSync.native(dir), fs.realpathSync.native(path.dirname(dir)));
+  const resolved = storagePath(fs.realpathSync.native(file), root);
   if (path.basename(file) !== path.basename(resolved)) throw new Error("Transcript identity changed");
   return resolved;
 }
@@ -367,11 +382,12 @@ function readTranscriptText(file) {
 }
 
 export function readTranscriptPermissionMode(sessionId, cwd) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return null;
   let lines;
-  try { lines = readTranscriptText(file).split("\n"); }
-  catch { return null; }
+  try {
+    const file = findTranscriptFile(sessionId, cwd);
+    if (!file) return null;
+    lines = readTranscriptText(file).split("\n");
+  } catch { return null; }
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (!lines[index].includes('"permissionMode"')) continue;
     let entry;
@@ -382,11 +398,12 @@ export function readTranscriptPermissionMode(sessionId, cwd) {
 }
 
 export function readTranscript(sessionId, cwd, limit = 10) {
-  const file = findTranscriptFile(sessionId, cwd);
-  if (!file) return { file, messages: [] };
-  let lines;
-  try { lines = readTranscriptText(file).split("\n").filter(Boolean); }
-  catch { return { file, messages: [] }; }
+  let file = null, lines;
+  try {
+    file = findTranscriptFile(sessionId, cwd);
+    if (!file) return { file, messages: [] };
+    lines = readTranscriptText(file).split("\n").filter(Boolean);
+  } catch { return { file, messages: [] }; }
   const messages = [];
   for (const line of lines) {
     let entry;
@@ -1303,11 +1320,13 @@ export class PeerEndpoint {
     for (const [msgId, pending] of this.pendingMessages) {
       if (!pending.transcriptSession) continue;
       const { sessionId, cwd } = pending.transcriptSession;
-      const file = findTranscriptFile(sessionId, cwd);
-      if (!file) continue;
       let stamp;
-      try { const stat = fs.statSync(containedTranscript(file), { bigint: true }); stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
-      catch { continue; }
+      try {
+        const file = findTranscriptFile(sessionId, cwd);
+        if (!file) continue;
+        const stat = fs.statSync(containedTranscript(file), { bigint: true });
+        stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+      } catch { continue; }
       if (stamp === pending.transcriptStamp) continue;
       let outcome;
       try { outcome = transcriptOutcome(sessionId, cwd, msgId, { strict: true }, pending.transcriptAnchor); }

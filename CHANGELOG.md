@@ -2,6 +2,130 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.1-csb.1] - 2026-12-28
+
+### Changed
+
+- Integrated the upstream receipt and supervisor fixes. Kept the shared relay, fork registry and explicit setup. An explicitly selected Claude profile now confines transcript lookup to that profile.
+
+## [3.2.1] - 2026-12-28
+
+### Fixed
+
+- Antigravity and background worker requests now report `retrySafe: false` when an ID conflicts with an earlier delivery. A rejected attempt can still report `not_sent` without authorizing a replay. Antigravity no longer advises switching IDs when the original request created a conversation.
+- Delivery diagnostics retain retry restrictions across nested transport errors, older reports and receipts. Peer message ID conflicts, existing Codex deliveries, mismatched Antigravity receipt owners and missing, invalid or expired worker receipts require inspection before further action.
+
+### Verification
+
+- Added regression coverage for conflicting Desktop sends, conversation creation IDs, missing worker receipts and retry decisions carried through multiple error layers. The tests use isolated accounts and simulated transports.
+
+## [3.2.0] - 2026-12-27
+
+### Added
+
+- Antigravity Desktop conversations accept bridge and human-dashboard messages while a turn is already running (`CASCADE_RUN_STATUS_RUNNING` or `busy`) instead of failing with `ANTIGRAVITY_RECIPIENT_BUSY`. Deliveries sent while busy record `deliveredWhileBusy: true` on the accepted receipt; conversations whose state cannot be verified still fail with `ANTIGRAVITY_RECIPIENT_STATE_UNKNOWN` before dispatch.
+- Sidecar `status` reports `midTurnDelivery: true` and bumps `humanDispatchVersion` to `2`. `antigravity-human` accepts `humanDispatchVersion >= 1` for backward compatibility with older sidecars.
+- `antigravity_bridge_status` with `includeSummary: true` now includes `desktop.busy` alongside `desktop.total` and `desktop.idle`.
+
+### Changed
+
+- `send_to_antigravity_conversation` automatic target selection (when `conversationId` is omitted) still prefers a single idle conversation in the exact `cwd`, and falls back to the single running deliverable Desktop conversation there when none are idle.
+- Native reply observation treats notices from background tasks launched earlier in the same execution as continuations while no final reply has been produced yet, so mid-turn deliveries do not fail with `ANTIGRAVITY_REPLY_INTERLEAVED`. Once a final reply exists, prior-launch notices still end observation without replacing that reply.
+
+### Verification
+
+- Added and updated unit tests covering mid-turn delivery on Desktop, unknown-state refusal, prior-launch notice continuation (and non-replacement after a final reply), human-dashboard busy inspect/send, and worktree auto-selection fallback. All 183 targeted Antigravity tests, the full test suite (3,218 passed on the full run; 3 parallel-load flakes passed 149/149 when rerun isolated), and `npm run lint:boundaries` pass.
+
+### Limits
+
+- Cross-host fleet delivery and bridge-owned Antigravity CLI streaming sessions still require idle recipients.
+- Restart Antigravity (or reload the sidecar) so the app-launched sidecar picks up version 3.2.0.
+
+## [3.1.5] - 2026-12-27
+
+### Fixed
+
+- A retry of a Codex Desktop message can recover the original delivery ID and last known acceptance state while the relay is unreachable. A failed connection on the retry no longer tells the caller that an earlier delivery was safe to repeat.
+- Task creation and reply checks keep the original receipt across outages. A pending action stays unconfirmed. For an indexed delivery, a missing, damaged or mismatched receipt blocks automatic retries.
+- A retry after a Claude session closes can recover its receipt without reading the reply. An ambiguous destination, stale session or missing task cannot turn an earlier send into a safe retry. A diagnostic now respects a receipt that forbids resending.
+- When another process holds the Claude queue lock, matching retries can read the saved receipt. A lock timeout without a verifiable receipt now leaves the outcome unknown. New messages still require the exclusive lock.
+- A Windows permission check that times out now reports `WORKER_STORAGE_TIMEOUT` with an unknown outcome. The bridge checks permissions again before accessing receipts and never recommends resending based on that timeout.
+- Receipt lookup checks the caller, both accounts, workspace and original action. Codex recovery uses a read-only transaction and never creates or repairs the send index.
+
+### Verification
+
+- Isolated Windows and macOS tests cover a disconnected relay before and after a send, late acknowledgement, process restart, repeated and conflicting requests, separate accounts and concurrent callers. They also cover closed Claude sessions, expired receipts, stale targets and requests with or without a key. The tests use simulated receivers.
+
+### Limits
+
+- Recovery requires the same local receipt store and original caller. Keep the original idempotency key or creation request ID across retries. An accepted receipt does not confirm a reply.
+
+## [3.1.4] - 2026-12-27
+
+### Fixed
+
+- The background relay keeps serving requests while the managed updater replaces its package. The installer can still request an orderly switch to the new runtime while it holds the update lock.
+- If the daemon exits during a replacement, the service keeps its ownership lock and waits up to two minutes for missing relay entry points. Invalid runtime metadata and missing Node executables still fail immediately.
+- Managed workers use a leased copy of their MCP entry point while npm replaces the installation. The relay waits for accepted queued work and gives authenticated replies up to one second to finish during shutdown.
+
+### Verification
+
+- Regression tests cover partial package trees, inactive update locks, activation during installation, same-version reinstalls, daemon exits, cancellation, queued jobs and pending responses. An isolated Windows service test also checked the relay before, during and after a package swap.
+
+### Limits
+
+- An older service must load this release before it can use the new recovery behavior. The daemon still drains active work before switching versions.
+- If the runtime cache is unavailable, workers use the installed entry point. A missing entry fails before dispatch.
+
+## [3.1.3] - 2026-12-27
+
+### Fixed
+
+- An acknowledgement for an existing Codex task now shares the send index lock with concurrent retries. Receipt readers can finish before the acknowledgement replaces their file. An unrelated file change still fails verification.
+- If the task was accepted and the index becomes unavailable, the first caller keeps the original thread ID, delivery ID and accepted status. Subsequent attempts stop before writing when the original index cannot be verified.
+- A reply can be read across a late acknowledgement, including a wait that times out or a response split across pages. Only the exact original observation can advance from unconfirmed to accepted. A changed prompt, account, owner or task still blocks the read.
+
+### Verification
+
+- Tests cover keyed and implicit retries after a withdrawn send, competing database connections, loss of the index after acceptance, late acknowledgements, pagination and status rollback. The integration tests use isolated receivers.
+
+### Limits
+
+- Keep the same delivery key for retries and retain the original receipt store. A different key represents an independent action. An unknown delivery still requires checking its original receipt before considering another send.
+
+## [3.1.2] - 2026-12-27
+
+### Fixed
+
+- During a routine update with unchanged routing, the Rust supervisor and the Node fallback keep serving the current worker while the replacement prepares its files and checks its tool list.
+- Closing the client no longer waits for a busy cache lock. When an installation moves, the Node supervisor can start its helper from the verified runtime even if the original package was only partially removed.
+- Before transferring state, both supervisors check for requests that arrived during preparation. If a call or a request back to the client is still open, the original worker keeps it and the update retries on a later poll. If a recoverable worker exits during preparation, its recovery timer takes priority and the supervisor never replays a write.
+
+### Verification
+
+- The integration tests hold a real cache lock, call the old worker, and verify one write survives the switch on the same MCP connection. They also hold a client reply open, close the client or exit the worker during preparation, and remove the original installation in part or in full.
+
+### Limits
+
+- A running supervisor keeps its original executable until the client reconnects. Routing changes still pause dispatch during preparation. The supervisor briefly queues calls during state transfer.
+- If a previous runtime lacks a usable helper and the package moves, the Node fallback can still prepare an update synchronously. On macOS, the native relay continues to use the app-signed Node executable.
+
+Upgrade with `npm install --global @minhspark/codex-mcp-bridge@latest --allow-scripts=@minhspark/codex-mcp-bridge --foreground-scripts`.
+
+## [3.1.1] - 2026-12-27
+
+### Fixed
+
+- During a managed update, a supervisor now checks the requested source revision before scanning dependencies and again after it waits for a runtime. A stale request exits before starting a copy.
+- When a shared runtime is missing, workers wait for the publisher before scanning dependencies. A stalled publisher can still be rescued by one fallback. Other workers reuse the verified result or report a busy lock if both publishers are blocked.
+
+### Verification
+
+- Windows and macOS reproduced the stale revision, delayed publication, duplicate fallback and early scan cases in isolated directories. The regression tests also cover a changed dependency while the previous runtime is missing.
+
+### Limits
+
+- A running supervisor can use its previous preparation helper for the upgrade itself. The new helper protects subsequent reloads once that worker has switched. No delivery keys or stored messages need to change.
 ## [3.1.0-csb.1] - 2026-12-27
 
 ### Changed
@@ -17,13 +141,16 @@ Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](ht
 ### Fixed
 
 - Direct and queued Claude deliveries now share a durable reservation. Concurrent bridge processes, reconnects and reopened sessions return the original receipt for matching work. A failed receipt lookup blocks another write. Codex task sends reserve the action before renaming the task or sending the prompt.
+- When Codex has accepted a task or message, a later reply or receipt error preserves its accepted status and delivery ID in the structured response. Conflicting keys and unreadable Claude reservations no longer suggest retrying the send.
 - Claude account discovery rejects conflicting profile claims. The selected Codex account now controls relay verification and receipt lookup. Codex-only Fleet operations work independently of Claude sign-in.
 - Fleet preserves uncertain outcomes after transport errors, invalid acknowledgements and restarts. Missing transcripts and unanswered requests no longer occupy an idle Claude session indefinitely. Late replies remain observable.
 - Queued deliveries retain delayed recipient refusals. Transcript reading handles unrelated duplicate entries and retries an incomplete final line. Reload preserves verified pending replies from older clients without opening a composer. Uncertain reply forwarding no longer prevents a safe reload.
 - Native delivery waits for a stable response anchor, rejects unrelated turns and retains creation receipts when the final write fails. A slow workspace assignment can be checked again through the original receipt.
 - Peer messages preserve leading and trailing whitespace. Readiness now reports that Claude session creation is unavailable.
-- Transcript reads stay within the selected Claude profile. The relay enforces its hardened configuration even if an older option is disabled.
+- Transcript reads stay within the selected Claude profile. A profile alias is supported, but a relative profile or a redirected `projects` directory cannot supply another account's transcript. The relay enforces its hardened configuration even if an older option is disabled.
+- Claude transcript lookup rejects ambiguous project matches and tolerates temporary directory read failures. Setup checks configuration paths and registration names, and Windows verifies the private helper before each use. Delivery locks reject linked files.
 - Desktop task receipts and the Sites journal tolerate longer temporary Windows file locks by retrying only the file replacement.
+- Long Codex retry histories and Antigravity transcripts are read in bounded pages. This keeps the original uncertain delivery visible on Node 22.13.0 even when many later requests have been accepted.
 - `read_antigravity_delivery` now recovers the final reply when Antigravity Desktop automatically resumes an interrupted turn after one or more server restarts. An intervening user or agent message prevents attribution to the original delivery.
 
 ### Verification

@@ -993,6 +993,7 @@ test("older sidecars cannot replay archived sends or creations when they miss th
   assert.equal(f.sidecarRequests.some((request) => request.operation === "list"), false);
   const conflict = await f.call("create_antigravity_conversation", { ...create, title: "Changed" }, f.metadata);
   assert.equal(payload(conflict).code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
+  assert.equal(conflict.structuredContent.diagnostic.retrySafe, false);
   assert.equal(sends, 0);
   const fresh = await f.call("send_to_antigravity_conversation", { ...send, requestId: crypto.randomUUID() }, f.metadata);
   assert.equal(payload(fresh).status, "accepted");
@@ -1173,6 +1174,8 @@ test("retrying or reading a Desktop delivery after the sidecar dies recovers the
   assert.equal(conflict.isError, true);
   assert.equal(conflict.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(conflict.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(conflict.structuredContent.diagnostic.retrySafe, false);
+  assert.match(conflict.structuredContent.diagnostic.nextAction, /inspect the original delivery receipt/i);
 
   const readResp = await f.call("read_antigravity_delivery", { surface: "desktop", requestId }, f.metadata);
   assert.equal(readResp.isError, true);
@@ -1464,6 +1467,9 @@ test("a failed capability check and a reused creation requestId both report that
   assert.equal(reused.isError, true, JSON.stringify(reused));
   assert.equal(reused.structuredContent.diagnostic.code, "ANTIGRAVITY_REQUEST_ID_CONFLICT");
   assert.equal(reused.structuredContent.diagnostic.deliveryState, "not_sent");
+  assert.equal(reused.structuredContent.diagnostic.retrySafe, false);
+  assert.doesNotMatch(reused.structuredContent.diagnostic.reason, /use a fresh requestId/);
+  assert.deepEqual(f.sidecarRequests.map((request) => request.operation), ["status", "receipt"]);
 });
 
 test("list_antigravity_deliveries with surface desktop returns partial fallback rows when the sidecar is unreachable", { timeout: 20000 }, async (t) => {
@@ -1693,15 +1699,26 @@ test("inbound worktree handoffs work across main checkout and sibling worktrees 
   assert.equal(autoSelected.cwd, topo.wtA);
 
   listRows[1].status = "CASCADE_RUN_STATUS_RUNNING";
+  const autoBusy = payload(await f.call("send_to_antigravity_conversation", {
+    requestId: crypto.randomUUID(),
+    surface: "desktop",
+    cwd: topo.wtA,
+    prompt: "Auto select must stay in exact args.cwd when running",
+  }, f.metadata));
+  assert.equal(autoBusy.conversationId, convWtA);
+  assert.equal(autoBusy.cwd, topo.wtA);
+
+  listRows[1].status = "unknown";
   const autoMissing = await f.call("send_to_antigravity_conversation", {
     requestId: crypto.randomUUID(),
     surface: "desktop",
     cwd: topo.wtA,
-    prompt: "Must not pick main checkout when worktree A has no idle conversation",
+    prompt: "Must not pick main checkout when worktree A has no deliverable conversation",
   }, f.metadata);
   assert.equal(autoMissing.isError, true);
   assert.equal(payload(autoMissing).code, "ANTIGRAVITY_RECIPIENT_MISSING");
   assert.equal(payload(autoMissing).deliveryState, "not_sent");
+  listRows[1].status = "CASCADE_RUN_STATUS_IDLE";
 
   const ownReceipt = payload(await f.call("read_antigravity_delivery", { surface: "desktop", requestId: sendMainReqId }, f.metadata));
   assert.equal(ownReceipt.cwd, topo.main);

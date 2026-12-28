@@ -18,6 +18,7 @@ import {
   parseFrame,
   peerKeyPath,
   readTranscript,
+  readTranscriptPermissionMode,
   readTranscriptReply,
   readTranscriptOutcome,
   readPeerProcessIdentity,
@@ -387,6 +388,83 @@ it("rejects invalid process identities before constructing peer key paths", () =
 });
 
 describe("transcript reading", () => {
+  function useProfile(t, profile) {
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    t.after(() => {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+    });
+    process.env.CLAUDE_CONFIG_DIR = profile;
+  }
+
+  it("rejects a relative profile before looking for a transcript in the working directory", t => {
+    useProfile(t, "relative-profile");
+    const visits = t.mock.method(fs, "existsSync", () => false);
+    assert.deepEqual(readTranscriptOutcome("example", "unknown", "first", { reportMissing: true }), { status: "unreadable" });
+    assert.equal(visits.mock.callCount(), 0);
+  });
+
+  it("refuses a redirected projects root before listing projects or reading a matching session", t => {
+    const profile = path.join(sandbox, "selected-profile");
+    const redirected = path.join(profile, "projects");
+    const source = path.join(sandbox, "unrelated-profile", "projects");
+    fs.mkdirSync(profile);
+    fs.mkdirSync(path.join(source, "known"), { recursive: true });
+    fs.writeFileSync(path.join(source, "known", "example.jsonl"), JSON.stringify({
+      sessionId: "example", permissionMode: "default", uuid: "first", message: { role: "user", content: "fixture" },
+    }) + "\n");
+    fs.symlinkSync(source, redirected, isWindows ? "junction" : "dir");
+    t.after(() => fs.unlinkSync(redirected));
+    useProfile(t, profile);
+    const listing = t.mock.method(fs, "readdirSync");
+    for (const project of ["known", "fallback"]) {
+      assert.deepEqual(readTranscript("example", project).messages, []);
+      assert.equal(readTranscriptPermissionMode("example", project), null);
+      assert.deepEqual(readTranscriptOutcome("example", project, "first", { reportMissing: true }), { status: "unreadable" });
+      assert.throws(() => readTranscriptOutcome("example", project, "first", { strict: true }), /projects directory/);
+    }
+    assert.equal(listing.mock.callCount(), 0);
+  });
+
+  it("supports a selected profile alias and distinguishes its missing projects directory", t => {
+    const target = path.join(sandbox, "custom-profile");
+    const alias = path.join(sandbox, "profile-alias");
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, alias, isWindows ? "junction" : "dir");
+    t.after(() => fs.unlinkSync(alias));
+    useProfile(t, alias);
+    assert.deepEqual(readTranscriptOutcome("example", "other", "first", { reportMissing: true }), { status: "missing" });
+    const project = path.join(target, "projects", "original");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "example.jsonl"), JSON.stringify({ sessionId: "example", permissionMode: "plan", message: { role: "user", content: "selected" } }) + "\n");
+    assert.equal(readTranscriptPermissionMode("example", "other"), "plan");
+    assert.deepEqual(readTranscript("example", "original").messages, [{ role: "user", text: "selected" }]);
+  });
+
+  it("does not select an arbitrary transcript when fallback finds the same session in two projects", t => {
+    for (const project of ["copy-one", "copy-two"]) {
+      const folder = path.join(projectsDir, project);
+      fs.mkdirSync(folder);
+      const file = path.join(folder, "shared-name.jsonl");
+      fs.writeFileSync(file, JSON.stringify({ uuid: "request", message: { role: "user", content: project } }) + "\n");
+      t.after(() => { fs.unlinkSync(file); fs.rmdirSync(folder); });
+    }
+    assert.equal(readTranscript("shared-name", "copy-one").messages[0].text, "copy-one");
+    assert.deepEqual(readTranscript("shared-name", "other").messages, []);
+    assert.deepEqual(readTranscriptOutcome("shared-name", "other", "request", { reportMissing: true }), { status: "unreadable" });
+  });
+
+  it("tolerates project listing errors while distinguishing them from missing transcripts", t => {
+    const listing = fs.readdirSync;
+    t.mock.method(fs, "readdirSync", (dir, ...options) => {
+      if (dir === projectsDir) throw Object.assign(new Error("Unavailable"), { code: "EACCES" });
+      return listing(dir, ...options);
+    });
+    assert.deepEqual(readTranscript("no-project-file", "other").messages, []);
+    assert.deepEqual(readTranscriptOutcome("no-project-file", "other", "request", { reportMissing: true }), { status: "unreadable" });
+    assert.throws(() => readTranscriptOutcome("no-project-file", "other", "request", { strict: true }), { code: "EACCES" });
+  });
+
   it("keeps transcript reads inside the configured projects directory", t => {
     const outside = path.join(sandbox, "other-transcripts");
     const link = path.join(projectsDir, "linked-project");
@@ -1844,10 +1922,10 @@ describe("peer endpoint", () => {
     ];
     for (const [name, rows] of cases) {
       fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
-      assert.equal(readTranscriptReply("boundaries", "unused", "request"), null, name);
+      assert.equal(readTranscriptReply("boundaries", "correlation-boundaries", "request"), null, name);
     }
     fs.writeFileSync(file, [root, { uuid: "other", parentUuid: "root", type: "attachment", attachment: { type: "queued_command", prompt: "new question" } }, answer].map((row) => JSON.stringify(row)).join("\n") + "\n");
-    assert.equal(readTranscriptReply("boundaries", "unused", "request")?.text, "answer", "a separate command branch must not cut the original branch");
+    assert.equal(readTranscriptReply("boundaries", "correlation-boundaries", "request")?.text, "answer", "a separate command branch must not cut the original branch");
   });
 
   it("correlates native Desktop compaction through the exact preserved peer ancestry", () => {

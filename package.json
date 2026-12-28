@@ -1,6 +1,6 @@
 {
   "name": "@danyiimp/codex-mcp-bridge",
-  "version": "3.1.0-csb.1",
+  "version": "3.2.1-csb.1",
   "description": "Connect Claude, Codex, and Antigravity through MCP, with native Desktop handoffs and bridge-owned Antigravity CLI sessions.",
   "keywords": [
     "mcp",
@@ -80,6 +80,7 @@
     "install:antigravity": "node scripts/install-antigravity-bridge.mjs",
     "app-server": "codex app-server --listen ws://127.0.0.1:8791",
     "test": "node scripts/run-tests.mjs",
+    "lint:boundaries": "npx --yes dependency-cruiser@18.9.1 src --config .dependency-cruiser.cjs --ignore-known .dependency-cruiser-known-violations.json",
     "check": "node scripts/check.mjs",
     "check:claude": "node scripts/check-claude-bridge.mjs",
     "smoke": "node scripts/smoke.mjs",
