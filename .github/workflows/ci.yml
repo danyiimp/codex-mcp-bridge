@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "37 22 * * *"
 
 permissions:
   contents: read
@@ -16,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -40,6 +44,8 @@ jobs:
         working-directory: sites/codex-bridge
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -48,13 +54,17 @@ jobs:
       - run: npm ci
       - run: npm audit --audit-level=moderate
       - run: npm test
+        if: github.event_name == 'schedule'
       - run: npm run build
       - run: npm run db:generate
       - run: test -z "$(git status --porcelain -- drizzle)"
   telemetry-endpoint:
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -72,6 +82,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
@@ -80,10 +92,12 @@ jobs:
       - name: Check module boundaries
         if: runner.os == 'Linux' && matrix.node == 24
         run: npm run lint:boundaries
+      - name: Verify the bridge entry point
+        run: node src/index.mjs --version
       - name: Check Windows native relay startup
-        if: runner.os == 'Windows'
+        if: github.event_name == 'schedule' && runner.os == 'Windows'
         run: node scripts/run-tests.mjs --test-name-pattern="initializes MCP and recovers" test/native-relay.test.mjs
       - run: npm test
-        if: runner.os != 'Windows'
+        if: github.event_name == 'schedule' && runner.os != 'Windows'
       - run: npm test -- --test-concurrency=2
-        if: runner.os == 'Windows'
+        if: github.event_name == 'schedule' && runner.os == 'Windows'

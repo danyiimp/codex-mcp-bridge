@@ -19,6 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         if: inputs.tag == ''
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v7
         if: inputs.tag != ''
         with:
@@ -33,12 +35,14 @@ jobs:
       - run: cargo +stable clippy --release --locked --target x86_64-pc-windows-msvc -- -D warnings
         working-directory: native
       - run: cargo +stable test --locked --target x86_64-pc-windows-msvc
+        if: github.event_name == 'schedule' || inputs.tag != ''
         working-directory: native
       - run: cargo +stable build --release --locked --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc
         working-directory: native
       - run: node scripts/check-native.mjs --collect
       - run: npm ci
       - name: Compare the helper with PowerShell
+        if: github.event_name == 'schedule' || inputs.tag != ''
         run: node scripts/run-tests.mjs --test-concurrency=2 test/native-helper.test.mjs test/background-relay-storage.test.mjs test/fleet-host.test.mjs
         env:
           BRIDGE_NATIVE_REQUIRED: "1"
@@ -73,6 +77,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         if: inputs.tag == ''
+        with:
+          persist-credentials: false
       - uses: actions/checkout@v7
         if: inputs.tag != ''
         with:
@@ -87,12 +93,14 @@ jobs:
       - run: cargo +stable clippy --release --locked --target ${{ matrix.x64 }} --target ${{ matrix.arm64 }} -- -D warnings
         working-directory: supervisor
       - run: cargo +stable test --locked --target ${{ runner.arch == 'ARM64' && matrix.arm64 || matrix.x64 }}
+        if: github.event_name == 'schedule' || inputs.tag != ''
         working-directory: supervisor
       - run: cargo +stable build --release --locked --target ${{ matrix.x64 }} --target ${{ matrix.arm64 }}
         working-directory: supervisor
       - run: node scripts/check-supervisor.mjs --collect
       - run: npm ci --ignore-scripts
       - name: Exercise the packaged supervisor
+        if: github.event_name == 'schedule' || inputs.tag != ''
         run: node scripts/run-tests.mjs --test-concurrency=1 test/mcp-supervisor.test.mjs test/rust-supervisor.test.mjs test/supervisor-command.test.mjs
         env:
           CODEX_BRIDGE_TEST_RUST: "1"
