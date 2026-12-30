@@ -2,6 +2,59 @@
 
 Follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [SemVer](https://semver.org/).
 
+## [3.2.5-csb.1] - 2026-12-30
+
+### Changed
+
+- Integrated the upstream concurrency and delivery fixes. Kept the shared relay, fork registry, explicit installation and profile boundaries.
+
+## [3.2.5] - 2026-12-28
+
+### Fixed
+
+- Antigravity now checks the original receipt when two processes try to send the same request at once. A sender or reader that encounters an incomplete record briefly waits for it to finish. Only the process that reserved the request can send the message.
+- Both directions recheck the caller after waiting. A changed sender or payload, a missing record after a partial read, or a persistently damaged receipt blocks a new send. Errors omit partial file contents.
+
+### Verification
+
+- Isolated tests cover inbound Desktop and CLI deliveries, outbound Claude and Codex tasks, concurrent reservations, changes during a read, account and sender switches, and recovery without replay.
+
+## [3.2.4] - 2026-12-28
+
+### Fixed
+
+- A verified Claude Desktop session can receive a distinct follow-up while it works in a subdirectory of the original project. The bridge checks the exact message, local peer, session and project before accepting a nested transcript entry. Delivery and a final reply remain separate states, including after a transcript compaction or a supervised reload.
+- Fleet rechecks late Claude acknowledgements for a named destination and the original sender. A held delivery, an uncertain write or a changed recipient cannot unlock a follow-up through that check.
+- A resumed Claude queue can recognize a verified transcript acknowledgement. A hold keeps blocking the queue past the normal reply timeout, and a late hold or refusal stops the next write if it arrives during verification.
+
+### Verification
+
+- Added isolated tests for nested workspaces, reversed replies, background work, late acknowledgements, changed identities, duplicate submissions and holds. The macOS npm output tests now invoke the installed PowerShell launcher with its runtime environment.
+
+## [3.2.3] - 2026-12-28
+
+### Fixed
+
+- Claude can send a distinct follow-up to an active Codex Desktop task while earlier replies are pending. Receipt reads no longer occupy the writer slot. A turn change during a verified reply read triggers one fresh observation and discards the raced result.
+- Codex and Antigravity can send another message to the same verified Claude Desktop session after delivery is confirmed. Replies stay bound to their individual message IDs. Pending approval, an uncertain write and stale identities still block further delivery. The bridge recognizes canonical workspace aliases on macOS.
+- Antigravity prefers an idle match and can choose a single compatible running conversation in the exact checkout. The sidecar serializes writes. Owned CLI sessions process follow-ups in order. Both queues are bounded and stop queued sends after an uncertain result.
+- A named running Fleet session accepts distinct follow-ups from the same verified sender once prior delivery is confirmed. Receipts identify replies that belong to a turn already in progress.
+- If SQLite is busy before a Codex reservation starts, the bridge can recover a matching committed receipt. It never repeats a write during recovery or treats a missing receipt as permission to send.
+
+### Verification
+
+- Added isolated tests for overlapping sends and reads, replies arriving in reverse order, changed accounts and directories, duplicate IDs, delayed or lost acknowledgements, queue limits and approval waits. Fleet coverage includes all nine sender and recipient pairs.
+
+## [3.2.2] - 2026-12-28
+
+### Fixed
+
+- On Windows, preparing the first runtime for a large installation could delay the MCP handshake until the client timed out. Both supervisors can now open up to four dependency files at once during initial verification. The installer and cached startup path retain their existing behavior.
+- A failed verification keeps the preparation lock until all outstanding opens finish and their handles close. No partial runtime is published.
+
+### Verification
+
+- Added tests for concurrent supervisors sharing one runtime, out-of-order reads, failures with pending opens, and file changes during verification. These run against temporary installations.
 ## [3.2.1-csb.1] - 2026-12-28
 
 ### Changed

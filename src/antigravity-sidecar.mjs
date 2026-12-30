@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { antigravityBridgeDirectory, serveAntigravityDesktop } from "./antigravity-ipc.mjs";
-import { AntigravityDeliveries, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
+import { AntigravityDeliveries, MAX_QUEUED_TURNS, deliveryReplyPreview } from "./antigravity-deliveries.mjs";
 import { antigravityDesktopDeliveryIdentity, createAntigravityDesktopConversation, isDeliverableAntigravityStatus, listAntigravityConversations, observeAntigravityDelivery, readAntigravityTranscript, runAgentApi, sanitizeAntigravityMetadata, validateAntigravityModel, validateAntigravityTitle } from "./antigravity-desktop.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { isMainModule } from "./install-paths.mjs";
@@ -128,7 +128,6 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
   const assertParent = await createParentGuard();
   const instanceId = randomUUID();
   const deliveries = new AntigravityDeliveries(path.join(directory, "desktop-deliveries"));
-  const sending = new Set();
   let sidecar;
   let timer;
   let closing;
@@ -153,16 +152,26 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       throw error;
     }
   };
+  const prepareTurn = async (beginTurn, conversationId) => {
+    const recheck = await beginTurn(conversationId);
+    const verify = async () => {
+      await checkParent();
+      if (closed) throw Object.assign(new Error("The Antigravity sidecar is closing"), { code: "ANTIGRAVITY_SIDECAR_CLOSED", deliveryState: "not_sent" });
+      recheck();
+    };
+    await verify();
+    return verify;
+  };
   sidecar = await serve(async (request) => {
     await checkParent();
     if (!request || typeof request !== "object") throw new Error("Invalid sidecar request");
     if (request.instanceId !== undefined && request.instanceId !== instanceId) throw Object.assign(new Error("The selected Antigravity sidecar changed"), { deliveryState: "not_sent" });
     if (request.operation === "fleet-status") return { instanceId };
-    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 2, midTurnDelivery: true, createsConversations: true, modelSelectionSupported: true };
+    if (request.operation === "status") return { available: true, version: SIDECAR_VERSION, transport: "native-agentapi", permissionPolicy: "native-unchanged", humanDispatchVersion: 2, midTurnDelivery: true, maxQueuedTurns: MAX_QUEUED_TURNS, createsConversations: true, modelSelectionSupported: true };
     if (["human-inspect", "human-send", "human-receipt"].includes(request.operation)) {
       const operation = request.operation.slice("human-".length);
       const target = humanDeliveryInput(request, operation);
-      if (operation === "receipt") return humanReceipt(deliveries.read(target.requestId), target);
+      if (operation === "receipt") return humanReceipt(await deliveries.readStable(target.requestId, checkParent), target);
       const inspect = async () => {
         await checkParent();
         const records = (await list({ surface: "desktop", conversationId: target.conversationId })).filter((record) => record.conversationId === target.conversationId);
@@ -174,15 +183,11 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         return publicConversation({ ...record, ...metadata, available: true });
       };
       if (operation === "inspect") return inspect();
-      return deliveries.dispatch({ ...target, surface: "desktop", sender: HUMAN_SENDER }, async () => {
-        await checkParent();
-        if (sending.has(target.conversationId)) throw Object.assign(new Error("Another delivery is pending for this conversation"), { deliveryState: "not_sent" });
-        sending.add(target.conversationId);
-        try {
-          await inspect();
-          return await runNative({ command: "send", conversationId: target.conversationId, expectedCwd: target.cwd, prompt: target.prompt, env });
-        } finally { sending.delete(target.conversationId); }
-      });
+      return deliveries.dispatch({ ...target, surface: "desktop", sender: HUMAN_SENDER }, async ({ beginTurn }) => {
+        const verify = await prepareTurn(beginTurn, target.conversationId);
+        await inspect();
+        return runNative({ command: "send", conversationId: target.conversationId, expectedCwd: target.cwd, prompt: target.prompt, env, beforeDispatch: verify });
+      }, {}, { recheckReceipt: checkParent });
     }
     if (request.operation === "list") {
       const records = await list({ surface: "desktop" });
@@ -201,7 +206,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
       await checkParent();
       return { ...record, ...native, ...(transcript.available ? { lastStepIndex: transcript.lastStepIndex, messages: transcript.messages, ...(transcript.truncated ? { truncated: true } : {}) } : { transcriptUnavailable: transcript.code, messages: [] }) };
     }
-    if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery);
+    if (request.operation === "receipt") return deliveries.refresh(request.requestId, observeDelivery, checkParent);
     if (request.operation === "list-receipts") {
       return deliveries.list({
         limit: request.limit ?? 50,
@@ -260,7 +265,7 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
             return deliveries.captureObservation(request.requestId, observation);
           },
         });
-      }, { operation: "create" });
+      }, { operation: "create" }, { recheckReceipt: checkParent });
     }
     if (request.operation !== "send" || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30000 || request.prompt.includes("\0")
       || typeof request.cwd !== "string" || !path.isAbsolute(request.cwd) || !request.sender || !["codex", "claude", "antigravity"].includes(request.sender.provider)
@@ -277,18 +282,16 @@ export async function startAntigravitySidecar({ directory = antigravityBridgeDir
         prompt: request.prompt,
         title,
       }),
-    }, async () => {
-      await checkParent();
-      if (sending.has(request.conversationId)) throw Object.assign(new Error("Another delivery is pending for this conversation"), { deliveryState: "not_sent" });
-      sending.add(request.conversationId);
-      try { return await runNative({ command: "send", conversationId: request.conversationId, expectedCwd: request.cwd, prompt: request.prompt, ...(title !== undefined ? { title } : {}), env,
-        beforeDispatch: (observation) => {
+    }, async ({ beginTurn }) => {
+      const verify = await prepareTurn(beginTurn, request.conversationId);
+      return runNative({ command: "send", conversationId: request.conversationId, expectedCwd: request.cwd, prompt: request.prompt, ...(title !== undefined ? { title } : {}), env,
+        beforeDispatch: async (observation) => {
+          await verify();
           if (request.expectedProjectId !== undefined && observation?.projectId !== request.expectedProjectId) throw Object.assign(new Error("The selected Antigravity project changed"), { deliveryState: "not_sent" });
           assertSidecarProjectScope(request);
           return deliveries.captureObservation(request.requestId, observation);
-        } }); }
-      finally { sending.delete(request.conversationId); }
-    });
+        } });
+    }, {}, { recheckReceipt: checkParent });
   }, { directory });
   try { await checkParent(); } catch (error) { if (error?.parentOutcome !== "failed") { await close(); throw error; } }
   const schedule = () => {

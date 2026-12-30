@@ -198,7 +198,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     });
   }
 
-  async function resolveAutoDestination(target, cwd, identity, extra) {
+  async function resolveAutoDestination(target, cwd, identity, extra, taskId) {
     const rows = await targets.list({ target, sender: identity, beforeSend: recheck(identity, extra) });
     if (rows?.partial === true) {
       throw preflightFailure("ANTIGRAVITY_RECIPIENT_UNVERIFIED", `The ${target} task list is incomplete, so a single destination cannot be proven: ${rows.unavailable.map((item) => `${item.source} (${item.code}): ${item.reason}`).join("; ")}. Pass an exact conversationId.`);
@@ -206,18 +206,21 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     const listRows = Array.isArray(rows) ? rows : Array.isArray(rows?.items) ? rows.items : [];
     const scoped = listRows.filter((row) => {
       if (row?.target && row.target !== target) return false;
+      if (taskId !== undefined && row?.taskId !== taskId) return false;
       if (!row?.cwd) return false;
       try { exactScope(cwd, row.cwd); return true; }
       catch { return false; }
     });
-    const candidates = scoped.filter((row) => row.ready === true && row.compatible !== false && row.state !== "dormant" && row.status !== "dormant");
+    const eligible = scoped.filter((row) => row.compatible !== false && !["waiting", "dormant"].includes(row.status));
+    const idle = eligible.filter((row) => row.ready === true && (row.state === "idle" || row.state === undefined));
+    const candidates = idle.length ? idle : eligible.filter((row) => row.state === "running" && row.compatible === true);
     if (!candidates.length) {
       throw preflightFailure("ANTIGRAVITY_RECIPIENT_MISSING", scoped.length
-        ? `No ready compatible ${target} task is available in this project (${scoped.length} busy/dormant/incompatible).`
+        ? `No compatible idle or running ${target} task is available in this project.`
         : `No ${target} task exists in this project.`);
     }
     if (candidates.length > 1) {
-      throw preflightFailure("ANTIGRAVITY_RECIPIENT_AMBIGUOUS", `Multiple ready ${target} tasks match this project (${candidates.map((item) => item.conversationId ?? item.threadId ?? item.sessionId).join(", ")}); pass an exact conversationId.`);
+      throw preflightFailure("ANTIGRAVITY_RECIPIENT_AMBIGUOUS", `Multiple ${idle.length ? "idle" : "running"} ${target} tasks match this project (${candidates.map((item) => item.conversationId ?? item.threadId ?? item.sessionId).join(", ")}). Pass an exact conversationId.`);
     }
     const chosen = candidates[0];
     return { conversationId: chosen.conversationId ?? chosen.threadId ?? chosen.sessionId, taskId: chosen.taskId };
@@ -233,7 +236,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       if (verifySender && !senderVerified) await check();
       return value;
     };
-    const record = deliveries.read(requestId);
+    const record = await deliveries.readStable(requestId, check);
     if (!record || record.sender?.provider !== "antigravity" || record.sender.id !== identity.id) throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
     const senderOwnedLocalState = (record.status === "failed" && record.diagnostic?.deliveryState === "not_sent")
       || (record.status === "pending" && deliveries.active.has(requestId));
@@ -258,7 +261,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
             status: "reply_received",
             reply: nativeReceipt.reply,
             response: nativeReceipt.reply,
-            result: { ...record.result, status: "reply_received", completed: true, response: nativeReceipt.reply, reply: nativeReceipt.reply },
+            result: { ...record.result, status: "reply_received", completed: true, response: nativeReceipt.reply, reply: nativeReceipt.reply, ...(nativeReceipt.replyAbsorbed ? { replyAbsorbed: true } : {}) },
           }));
           return ensureVerified({ ...updated, nativeReceipt });
         }
@@ -426,7 +429,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     });
   });
 
-  register("list_agent_tasks", "List existing native tasks in this Antigravity conversation's project before selecting a destination. Omit target to list both Codex and Claude tasks. Dormant Claude tasks remain unavailable until their native session is already connected.", listTargetSchema, true, async (args, extra) => {
+  register("list_agent_tasks", "List existing native tasks in this Antigravity conversation's project before selecting a destination. Omit target to list both Codex and Claude tasks. Ready means compatible and idle. Compatible running tasks can receive work. Waiting and dormant tasks cannot.", listTargetSchema, true, async (args, extra) => {
     const identity = await sender(extra);
     return targets.list({ target: "all", ...args, sender: identity, beforeSend: recheck(identity, extra) });
   });
@@ -457,11 +460,11 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await beforeSend();
       const created = await targets.create({ target, requestId: args.requestId, cwd, prompt, name: args.name, prepareProject: args.prepareProject, sender: identity, beforeSend });
       return { ...created, completed: false };
-    }, { component: "agent-bridge", operation: "create_agent_task" });
+    }, { component: "agent-bridge", operation: "create_agent_task" }, { recheckReceipt: recheck(identity, extra, accountInfo) });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 
-  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task with authorized work. Omit conversationId only when a single ready compatible task exists for that target. Pass waitSec to wait for acceptance and reply in one call; otherwise preserve requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: requestIdSchema, cwd: z.string().min(1), prompt: outboundPromptSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
+  register("send_to_agent_task", "Continue an existing Codex or connected Claude Desktop task, including a running one. Without conversationId, choose a single compatible idle task or, if none is idle, a single compatible running task in the exact checkout. A reply marked replyAbsorbed or same_turn_final may cover earlier work. Pass waitSec to wait for a reply or keep requestId and poll read_agent_delivery.", { ...targetSchema, conversationId: z.string().uuid().optional(), taskId: z.string().min(1).max(256).optional(), requestId: requestIdSchema, cwd: z.string().min(1), prompt: outboundPromptSchema, waitSec: waitSecSchema }, false, async (args, extra) => {
     const identity = await sender(extra);
     const cwd = args.conversationId ? projectScope(identity.cwd, args.cwd) : exactScope(identity.cwd, args.cwd);
     if (args.prompt.includes("\0")) throw preflightFailure("ANTIGRAVITY_PROMPT_INVALID", "Prompt must not contain NUL");
@@ -469,7 +472,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
     if (args.conversationId) {
       resolved = { conversationId: args.conversationId, taskId: args.taskId };
     } else {
-      const existing = deliveries.read(args.requestId);
+      const existing = await deliveries.readStable(args.requestId, recheck(identity, extra));
       if (existing) {
         if (existing.sender?.provider !== "antigravity" || existing.sender.id !== identity.id) {
           throw preflightFailure("ANTIGRAVITY_RECEIPT_OWNER_MISMATCH", "Delivery does not belong to this Antigravity conversation");
@@ -477,7 +480,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
         exactScope(cwd, existing.cwd);
         resolved = { conversationId: existing.conversationId, taskId: args.taskId ?? existing.taskId ?? existing.result?.taskId };
       } else {
-        resolved = await resolveAutoDestination(args.target, identity.cwd, identity, extra);
+        resolved = await resolveAutoDestination(args.target, identity.cwd, identity, extra, args.taskId);
       }
     }
     const accountInfo = args.target === "codex" ? codexBinding() : null;
@@ -498,7 +501,7 @@ export function createAntigravityOutboundBridge({ resolveSender = resolveAntigra
       await beforeSend();
       const sent = await targets.send({ target: args.target, automatic: !args.conversationId, conversationId: resolved.conversationId, taskId: resolved.taskId, requestId: args.requestId, cwd, prompt, sender: identity, ...(args.target === "codex" ? { threadId: resolved.conversationId } : { sessionId: resolved.conversationId }), beforeSend });
       return { ...sent, completed: false };
-    }, { component: "agent-bridge", operation: "send_to_agent_task" });
+    }, { component: "agent-bridge", operation: "send_to_agent_task" }, { recheckReceipt: recheck(identity, extra, accountInfo) });
     return waitForOutbound(dispatched, args.requestId, identity, args.waitSec, extra);
   });
 

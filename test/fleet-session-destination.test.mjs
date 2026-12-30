@@ -31,9 +31,11 @@ function fixture(t, overrides = {}) {
   const taskId = randomUUID(), executor = randomUUID(), instanceId = randomUUID(), turn = randomUUID();
   let sidecarReceipt, peerMessage;
   const account = () => ({ status: "verified", fingerprint: digest(controls.account) });
-  const status = () => controls.busy ? "active" : "idle";
-  const thread = () => ({ id: taskId, cwd: controls.nativeCwd, kind: "codex", hostId: "local", projectId: "project", title: "Existing task", status: { type: status() } });
-  const agRow = () => ({ conversationId: taskId, projectId: "project", cwd: controls.nativeCwd, surface: "desktop", status: controls.busy ? "busy" : "CASCADE_RUN_STATUS_IDLE", title: "Existing task" });
+  const status = () => controls.activity ?? (controls.busy ? "active" : "idle");
+  const thread = () => ({ id: taskId, cwd: controls.nativeCwd, kind: "codex", hostId: "local", projectId: "project", title: "Existing task",
+    status: { type: status(), activeFlags: controls.waiting ? [controls.waiting] : [] } });
+  const agRow = () => ({ conversationId: taskId, projectId: "project", cwd: controls.nativeCwd, surface: "desktop",
+    status: controls.waiting ?? controls.activity ?? (controls.busy ? "busy" : "CASCADE_RUN_STATUS_IDLE"), title: "Existing task" });
   function wrote(text) {
     assert.equal(controls.prepared.length, 1);
     controls.writes.push(text);
@@ -46,22 +48,34 @@ function fixture(t, overrides = {}) {
       let result;
       if (op === "list_projects") result = { projects: [{ projectId: "project", hostId: "local", projectKind: "local", path: controls.savedCwd || controls.nativeCwd }] };
       if (op === "list_threads") result = { pinnedThreads: [], threads: [thread()] };
-      if (op === "read_thread") result = { thread: thread(), turns: [] };
+      if (op === "read_thread") {
+        const row = thread();
+        if (controls.readFlag) row.status.activeFlags.push(controls.readFlag);
+        result = { thread: row, turns: controls.turnId ? [{ id: controls.turnId, status: controls.turnStatus }] : [] };
+      }
       if (op === "send_message_to_thread") { wrote(args.prompt); result = { threadId: taskId, status: "accepted" }; }
       return { result, executorThreadId: executor };
     } },
     watermark: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "available" }; },
-    observe: ({ expectedCwd }) => { assert.equal(expectedCwd, controls.nativeCwd); return { status: "completed", threadId: taskId, turnId: turn, text: controls.codexText ?? "native response", replySha256: digest(controls.substitute ? "another" : (controls.codexText ?? "native response").replace(/\r\n?/g, "\n").normalize("NFC")) }; },
+    observe: ({ expectedCwd, previousTurnId }) => {
+      assert.equal(expectedCwd, controls.nativeCwd);
+      const text = controls.codexText ?? "native response";
+      return { status: "completed", threadId: taskId, turnId: previousTurnId ?? turn, text, ...(previousTurnId ? { responseScope: "same_turn_final" } : {}),
+        replySha256: digest(controls.substitute ? "another" : text.replace(/\r\n?/g, "\n").normalize("NFC")) };
+    },
     claudeAccount: account,
     claudeProfiles: () => [],
-    claudeSessions: () => [{ sessionId: taskId, entrypoint: "claude-desktop", alive: true, pid: 11, processStart: "native-process", socket: "native-socket", cwd: controls.nativeCwd, activity: status() }],
+    claudeSessions: () => [{ sessionId: taskId, entrypoint: "claude-desktop", alive: true, pid: 11, processStart: "native-process", socket: controls.socket ?? "native-socket", cwd: controls.nativeCwd, activity: controls.waiting ?? status() }],
     claudeContext: () => ({ status: "matched", accountFingerprint: account().fingerprint, taskId: "local_" + taskId, cwd: controls.nativeCwd, title: "Existing task", permissionClass: "bypass" }),
     assertProcess() {}, inbound: directory => { assert.equal(directory, controls.nativeCwd); return { value: controls.inbound ?? "accept" }; },
     peer: () => ({
       start() {}, stop() {},
       async sendAndWait(socket, text, options) {
+        assert.equal(options.transcriptSession.sessionId, taskId);
+        assert.equal(options.allowConcurrentReplies, true);
+        assert.equal(options.accountContext.claude, account().fingerprint);
         const msgId = randomUUID();
-        await options.onPrepared(msgId);
+        await options.onPrepared(msgId, controls.deliveryProof);
         try { await options.beforeSend(); } catch (error) { error.sent = false; throw error; }
         wrote(text);
         peerMessage = msgId;
@@ -69,7 +83,12 @@ function fixture(t, overrides = {}) {
       },
     }),
     now: () => Date.now() + (controls.elapsed ?? 0),
-    claudeReply: (id, directory, msgId) => { assert.equal(directory, controls.nativeCwd); if (controls.silent) return controls.arrived ? null : { status: "missing" }; if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" }; return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response" } }; },
+    claudeReply: (id, directory, msgId) => {
+      assert.equal(directory, controls.nativeCwd);
+      if (controls.silent) return controls.arrived ? null : { status: "missing" };
+      if (controls.apiError) return { status: "interrupted", reasonCode: "CLAUDE_RECIPIENT_API_ERROR", inReplyTo: msgId, reason: "Claude stopped with an API error" };
+      return { status: "reply_received", reply: { inReplyTo: controls.substitute ? randomUUID() : peerMessage, text: "native response", absorbed: controls.absorbed } };
+    },
     antigravity: async request => {
       if (request.operation === "fleet-status") return { instanceId: controls.rotate ? randomUUID() : instanceId };
       assert.equal(request.instanceId, instanceId);
@@ -77,10 +96,10 @@ function fixture(t, overrides = {}) {
       if (request.operation === "read") return agRow();
       if (request.operation === "send") {
         assert.equal(request.expectedProjectId, "project");
-        if (controls.busy) throw Object.assign(new Error("Conversation is busy"), { deliveryState: "not_sent" });
+        if (controls.waiting) throw Object.assign(new Error("Conversation is awaiting input"), { deliveryState: "not_sent" });
         wrote(request.prompt);
         assert.equal(request.cwd, controls.nativeCwd);
-        sidecarReceipt = { requestId: request.requestId, conversationId: taskId, cwd: controls.nativeCwd, sender: request.sender, status: "pending" };
+        sidecarReceipt = { requestId: request.requestId, conversationId: taskId, cwd: controls.nativeCwd, sender: request.sender, status: controls.sidecarStatus ?? "accepted" };
         return sidecarReceipt;
       }
       if (controls.sidecarFailure) return { ...sidecarReceipt, ...controls.sidecarFailure };
@@ -156,12 +175,156 @@ async function claudeReceiver(t, overrides) {
     args.onPrepared(receipt);
     input.onPrepared(receipt);
   } }) };
-  const request = action => handleFleetSessionRequest({
+  const request = (action, changes = {}) => handleFleetSessionRequest({
     version: 1, nonce: randomUUID(), cwd, repository: "origin/repo", action, agent: "claude",
-    sender, target, requestId, prompt, includeFreeBytes: false,
+    sender, target, requestId, prompt, includeFreeBytes: false, ...changes,
   }, { authorize: () => cwd, identify: () => "origin/repo", adapters, receipts: () => Object.assign(Object.create(store), { close() {} }), env: {} });
-  return { cwd, request, input, controls };
+  return { cwd, request, input, controls, adapters };
 }
+
+test("a late verified Claude transcript unlocks only a distinct follow-up from the original Fleet sender", async t => {
+  const deliveryProof = digest("verified peer message");
+  let answer;
+  const { request, controls, input, adapters } = await claudeReceiver(t, {
+    claudeReply(id, cwd, msgId, options) {
+      assert.equal(id, input.target.id);
+      assert.equal(cwd, input.cwd);
+      assert.equal(msgId, controls.prepared[0].msgId);
+      assert.deepEqual(options, { reportMissing: true, deliveryProof, targetSocket: "native-socket" });
+      return answer;
+    },
+  });
+  Object.assign(controls, { busy: true, deliveryProof });
+  const other = { ...input.sender, id: randomUUID() };
+  const inspect = sender => request("inspect", { sender, sessionId: input.target.id });
+  const initial = await request("send");
+  assert.equal(initial.status, "running");
+  assert.equal((await inspect(input.sender)).targets.length, 0);
+  await assert.rejects(request("read", { sender: other }), { code: "FLEET_SESSION_OWNER" });
+  const msgId = controls.prepared[0].msgId;
+  const verified = { status: "delivered", source: "transcript", inReplyTo: msgId };
+  for (answer of [{ ...verified, source: "peer" }, { ...verified, inReplyTo: randomUUID() }]) {
+    assert.deepEqual(await request("read"), initial);
+    assert.equal((await inspect(input.sender)).targets.length, 0);
+  }
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const read = adapters.readSessionReply;
+  adapters.readSessionReply = async args => {
+    const stale = await read(args);
+    started.resolve();
+    await gate.promise;
+    return stale;
+  };
+  const stale = request("read");
+  try {
+    await Promise.race([started.promise, stale]);
+    adapters.readSessionReply = read;
+    answer = verified;
+    const refreshed = await request("read");
+    assert.deepEqual(refreshed, initial);
+    assert.doesNotMatch(JSON.stringify(refreshed), new RegExp(deliveryProof + "|native-socket|adapterReceipt|confirmed"));
+  } finally { gate.resolve(); await stale; }
+  assert.equal((await inspect(input.sender)).targets.length, 1);
+  assert.equal((await inspect(other)).targets.length, 0);
+  assert.equal((await request("inspect")).targets.length, 0);
+  await assert.rejects(request("send", { sender: other, requestId: randomUUID(), prompt: "different" }), { code: "FLEET_SESSION_BUSY" });
+  await assert.rejects(request("send", { requestId: randomUUID() }), { code: "FLEET_SESSION_BUSY" });
+  assert.equal(controls.writes.length, 1);
+  controls.prepared.length = 0;
+  assert.equal((await request("send", { requestId: randomUUID(), prompt: "distinct follow-up" })).status, "running");
+  assert.equal(controls.writes.length, 2);
+});
+
+for (const scenario of ["held", "unconfirmed write", "legacy", "invalid proof"]) {
+  test("late Claude transcript confirmation stays disabled for " + scenario, async t => {
+    const { request, controls, input } = await claudeReceiver(t, {
+      claudeReply(id, cwd, msgId, options) {
+        assert.deepEqual(options, { reportMissing: true });
+        return { status: "delivered", source: "transcript", inReplyTo: msgId };
+      },
+    });
+    controls.busy = true;
+    if (scenario !== "legacy") controls.deliveryProof = scenario === "invalid proof" ? "invalid" : digest("message");
+    if (scenario === "held") controls.delivery = { status: "held" };
+    if (scenario === "unconfirmed write") controls.failAfterWrite = true;
+    assert.equal((await request("send")).status, controls.failAfterWrite ? "uncertain" : "running");
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await request("read")).status, "running");
+      assert.equal((await request("inspect", { sessionId: input.target.id })).targets.length, 0);
+    }
+    assert.equal(controls.writes.length, 1);
+  });
+}
+
+for (const inspectFirst of [false, true]) {
+  test("a late Claude acknowledgement is checked automatically before " + (inspectFirst ? "named inspection" : "a direct Fleet follow-up"), async t => {
+    let arrived = false;
+    let observed = 0;
+    let originalId;
+    const { request, controls, input } = await claudeReceiver(t, {
+      claudeReply(id, cwd, msgId, options) {
+        if (msgId !== (originalId ?? controls.prepared[0].msgId)) return null;
+        assert.equal(options.deliveryProof, controls.deliveryProof);
+        observed++;
+        return arrived ? { status: "delivered", source: "transcript", inReplyTo: msgId } : null;
+      },
+    });
+    Object.assign(controls, { busy: true, deliveryProof: digest("late") });
+    assert.equal((await request("send")).status, "running");
+    originalId = controls.prepared[0].msgId;
+    controls.prepared.length = 0;
+    const before = observed;
+    const other = { ...input.sender, id: randomUUID() };
+    const inspect = sender => request("inspect", { sender, sessionId: input.target.id });
+    arrived = true;
+    assert.equal((await inspect(other)).targets.length, 0);
+    assert.equal((await request("inspect")).targets.length, 0);
+    assert.equal(observed, before);
+    if (inspectFirst) assert.equal((await inspect(input.sender)).targets.length, 1);
+    const next = { requestId: randomUUID(), prompt: "update while busy" };
+    assert.equal((await request("send", next)).status, "running");
+    assert.equal((await request("send", next)).status, "running");
+    assert.equal(controls.writes.length, 2);
+    assert.equal(observed, before + 1);
+    assert.equal((await request("read")).status, "running");
+    assert.equal(observed, before + 2);
+  });
+}
+
+test("a late Claude proof respects waiting flags, process socket continuity and idle reply expiry", async t => {
+  let changed = false;
+  let replied = false;
+  const { request, controls, input } = await claudeReceiver(t, {
+    claudeReply(id, cwd, msgId) {
+      if (changed) controls.socket = "replaced";
+      return replied ? { status: "reply_received", reply: { inReplyTo: msgId, text: "final answer" } }
+        : { status: "delivered", source: "transcript", inReplyTo: msgId };
+    },
+  });
+  Object.assign(controls, { busy: true, deliveryProof: digest("message") });
+  await request("send");
+  controls.waiting = "waitingOnApproval";
+  assert.equal((await request("read")).status, "running");
+  const visible = async () => (await request("inspect", { sessionId: input.target.id })).targets.length;
+  assert.equal(await visible(), 0);
+  controls.waiting = null;
+  changed = true;
+  await assert.rejects(request("read"), /socket changed/);
+  changed = false;
+  await assert.rejects(request("read"), /socket changed/);
+  assert.equal(await visible(), 0);
+  controls.socket = "native-socket";
+  controls.busy = false;
+  t.mock.timers.tick(1800001);
+  assert.equal((await request("read")).status, "uncertain");
+  replied = true;
+  const completed = await request("read");
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.output, "final answer");
+  assert.doesNotMatch(JSON.stringify(completed), /deliveryProof|targetSocket|native-socket/);
+  assert.equal(controls.writes.length, 1);
+});
 
 test("a delivered but unanswered message cannot occupy an idle Claude slot forever or cause a second write", async t => {
   const { request, controls } = await claudeReceiver(t);
@@ -285,10 +448,10 @@ for (const destination of providers) {
     const { api, controls, inputFor } = fixture(t);
     const input = await inputFor("claude", destination);
     const prepared = input.onPrepared;
-    await assert.rejects(api.dispatchSession({ ...input, onPrepared: binding => { prepared(binding); controls.busy = true; } }), error => error.nativeWriteStarted === false);
+    await assert.rejects(api.dispatchSession({ ...input, onPrepared: binding => { prepared(binding); controls.waiting = "waitingOnUserInput"; } }), error => error.nativeWriteStarted === false);
     assert.equal(controls.prepared.length, 1);
     assert.equal(controls.writes.length, 0);
-    Object.assign(controls, { busy: false, prepared: [], failAfterWrite: true });
+    Object.assign(controls, { waiting: null, prepared: [], failAfterWrite: true });
     await assert.rejects(api.dispatchSession({ ...input, requestId: randomUUID(), onPrepared: binding => controls.prepared.push(binding) }), error => error.nativeWriteStarted === undefined);
     assert.equal(controls.writes.length, 1);
     Object.assign(controls, { prepared: [], failAfterWrite: false });
@@ -627,13 +790,100 @@ for (const source of providers) {
   }
 }
 
+for (const source of providers) {
+  for (const destination of providers) {
+    test(source + " can follow up on a running " + destination + " session without confusing its reply", async t => {
+      const { api, controls, inputFor } = fixture(t);
+      Object.assign(controls, { busy: true, turnId: randomUUID(), absorbed: true, delivery: { status: "delivered" } });
+      const input = await inputFor(source, destination);
+      assert.equal(input.target.status, "running");
+      const sent = await api.dispatchSession(input);
+      assert.equal(sent.status, "running");
+      assert.equal(sent.confirmed, true);
+      assert.equal(controls.writes.length, 1);
+      assert.ok(controls.writes[0].includes(input.requestId));
+      if (destination === "codex") assert.equal(sent.adapterReceipt.previousTurnId, controls.turnId);
+      const read = { ...input, receipt: sent.adapterReceipt };
+      const scope = destination === "codex" ? { responseScope: "same_turn_final" } : destination === "claude" ? { replyAbsorbed: true } : {};
+      assert.deepEqual(await api.readSessionReply(read), { status: "completed", output: "native response", ...scope });
+      controls.substitute = true;
+      const wrong = await api.readSessionReply(read);
+      assert.notEqual(wrong.status, "completed");
+      assert.equal(wrong.output, undefined);
+      assert.equal(controls.writes.length, 1);
+    });
+  }
+}
+
+test("a new Codex turn after preparation prevents delivery against the stale watermark", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  Object.assign(controls, { busy: true, turnId: randomUUID() });
+  const input = await inputFor("antigravity", "codex");
+  await assert.rejects(api.dispatchSession({ ...input, onPrepared: () => { controls.turnId = randomUUID(); } }),
+    { nativeWriteStarted: false, deliveryState: "not_sent" });
+  assert.deepEqual(controls.writes, []);
+});
+
+test("the native activity variants agree on running sessions and waiting flags", async t => {
+  const { api, controls, inputFor, cwd } = fixture(t);
+  for (const activity of ["busy", "running", "working", "in_progress"]) {
+    controls.activity = activity;
+    for (const provider of ["claude", "codex"]) assert.equal((await inputFor("antigravity", provider)).target.status, "running");
+  }
+  controls.activity = "CASCADE_RUN_STATUS_RUNNING";
+  assert.equal((await inputFor("claude", "antigravity")).target.status, "running");
+  const waiting = await listFleetSessions(cwd, {
+    codex: async () => ({ rows: [{ id: randomUUID(), cwd, kind: "codex", hostId: "local", status: { type: "active", activeFlags: ["waiting_for_approval"] } }] }),
+    claude: async () => ({ rows: [{ id: randomUUID(), cwd, activity: "waitingOnUserInput" }] }),
+    antigravity: async () => [],
+  });
+  assert.deepEqual(waiting.sessions.map(row => row.status), ["waiting", "waiting"]);
+});
+
+test("the final native read and Claude inbound check can veto a running handoff even when the listing still says active", async t => {
+  for (const [provider, change] of [["codex", { readFlag: "waiting-for-approval" }], ["codex", { turnStatus: "waitingOnUserInput" }], ["claude", { inbound: "hold" }]]) {
+    const { api, controls, inputFor } = fixture(t);
+    Object.assign(controls, { busy: true, turnId: randomUUID() });
+    const input = await inputFor("antigravity", provider);
+    await assert.rejects(api.dispatchSession({ ...input, onPrepared: binding => { input.onPrepared(binding); Object.assign(controls, change); } }),
+      { nativeWriteStarted: false, deliveryState: "not_sent" });
+    assert.equal(controls.prepared.length, 1);
+    assert.deepEqual(controls.writes, []);
+  }
+});
+
+test("only positive native acknowledgements confirm a running delivery for follow-ups", async t => {
+  const { api, controls, inputFor } = fixture(t);
+  Object.assign(controls, { busy: true, delivery: { status: "held" }, sidecarStatus: "pending" });
+  for (const provider of ["claude", "antigravity"]) {
+    controls.prepared.length = 0;
+    const sent = await api.dispatchSession(await inputFor("codex", provider));
+    assert.notEqual(sent.confirmed, true);
+  }
+  assert.equal(controls.writes.length, 2);
+});
+
 for (const provider of providers) {
-  test(provider + " refuses a busy or replaced native recipient", async t => {
+  test(provider + " accepts an idle session that starts working during preparation", async t => {
+    const { api, controls, inputFor } = fixture(t);
+    const input = await inputFor("claude", provider);
+    const sent = await api.dispatchSession({ ...input, onPrepared: binding => { input.onPrepared(binding); controls.busy = true; } });
+    assert.equal(sent.status, "running");
+    assert.equal(controls.writes.length, 1);
+  });
+
+  test(provider + " refuses an unverified, waiting or replaced native recipient", async t => {
     const { api, controls, inputFor } = fixture(t);
     const input = await inputFor("claude", provider);
     controls.busy = true;
-    await assert.rejects(api.dispatchSession(input), /busy/);
-    controls.busy = false;
+    for (const status of ["waitingOnUserInput", "waitingOnApproval"]) {
+      controls.waiting = status;
+      await assert.rejects(api.dispatchSession(input), /waiting/);
+    }
+    Object.assign(controls, { waiting: null, activity: "unknown" });
+    await assert.rejects(api.dispatchSession(input));
+    assert.deepEqual(controls.prepared, []);
+    controls.activity = null;
     controls.account = "changed";
     controls.rotate = true;
     await assert.rejects(api.dispatchSession(input));

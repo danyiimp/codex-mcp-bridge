@@ -334,9 +334,11 @@ export function assertClaudeSessionProcess(session) {
  * -mnt-dev-disk, losing the underscore), so the file is located by scanning
  * rather than by reconstructing the slug.
  */
+const projectSlug = cwd => String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-");
+
 function findTranscriptFile(sessionId, cwd) {
   if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || /[^a-zA-Z0-9_-]/.test(sessionId)) return null;
-  const slug = String(cwd ?? "").replace(/[^a-zA-Z0-9]/g, "-");
+  const slug = projectSlug(cwd);
   const inProject = (dir, project) => storagePath(path.join(project, `${sessionId}.jsonl`), dir);
   const guess = inProject(projectsDir(), slug);
   let found;
@@ -543,25 +545,78 @@ function isTerminalDelivery(receipt) {
 
 const UNVERSIONED_TRANSCRIPT = Symbol("unversioned transcript");
 
+function matchesDesktopDirectory(session, expectedCwd) {
+  try {
+    if (IS_WINDOWS && path.parse(session.cwd).root.toLowerCase() !== path.parse(expectedCwd).root.toLowerCase()) return false;
+    assertClaudeSessionCwd(session, expectedCwd);
+    return true;
+  } catch { return false; }
+}
+
+function verifiedDesktopRecipient(targetSocket, session, accountContext) {
+  return session?.entrypoint === "claude-desktop" && uuid(session.sessionId)
+    && typeof session.cwd === "string" && path.isAbsolute(session.cwd)
+    && typeof targetSocket === "string" && targetSocket && session.socket === targetSocket
+    && session.desktop?.status === "matched" && typeof session.desktop.taskId === "string"
+    && session.desktop.taskId.startsWith("local_") && uuid(session.desktop.taskId.slice(6))
+    && matchesDesktopDirectory(session, session.desktop.cwd)
+    && /^[a-f0-9]{64}$/i.test(accountContext?.claude ?? "")
+    && (accountContext?.codex === undefined || /^[a-f0-9]{64}$/i.test(accountContext.codex))
+    && session.desktop.accountFingerprint === accountContext.claude;
+}
+
+export function peerDeliveryProof(msgId, senderSocket, text, sessionId, targetSocket) {
+  const fields = [msgId, senderSocket, text, sessionId, targetSocket];
+  if (fields.some(value => typeof value !== "string" || !value)) return undefined;
+  return crypto.createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+}
+
+function isSubdirectory(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function verifiedPeerRecord(records, file, sessionId, cwd, msgId, proof, targetSocket) {
+  const root = records?.root;
+  if (!root || !proof || records.ambiguous || records.legacySource || !uuid(msgId) || !uuid(sessionId) || !uuid(root.uuid)
+      || root.entrypoint !== "claude-desktop" || root.sessionId !== sessionId) return false;
+  const origin = records.absorbed ? root.attachment.origin : root.origin;
+  if (origin?.kind !== "peer" || origin.verifiedLocal !== true || origin.msg_id !== msgId
+      || peerDeliveryProof(msgId, decodePeerAddress(origin.from), origin.body, sessionId, targetSocket) !== proof) return false;
+  if (matchesDesktopDirectory(root, cwd)) return true;
+  if (records.absorbed ? root.attachment.commandMode !== "prompt"
+    : root.type !== "user" || root.isMeta !== true || root.promptSource !== "system" || root.turnOrigin !== "peer") return false;
+  try {
+    if (!path.isAbsolute(root.cwd) || !path.isAbsolute(cwd)) return false;
+    const project = fs.realpathSync.native(cwd);
+    if (!isSubdirectory(cwd, root.cwd) && !isSubdirectory(project, root.cwd)) return false;
+    const actual = fs.realpathSync.native(root.cwd);
+    if (!isSubdirectory(project, actual) || !fs.statSync(actual).isDirectory()) return false;
+    const folder = path.relative(fs.realpathSync.native(projectsDir()), path.dirname(containedTranscript(file)));
+    const normalize = value => IS_WINDOWS ? value.toLowerCase() : value;
+    if (![cwd, project].some(directory => normalize(projectSlug(directory)) === normalize(folder))) return false;
+    for (const entry of records.entries) {
+      if (entry === root) return false;
+      if (entry.isMeta || !["user", "assistant"].includes(entry.message?.role)) continue;
+      return entry.entrypoint === "claude-desktop" && entry.sessionId === sessionId && matchesDesktopDirectory(entry, project);
+    }
+  } catch { return false; }
+  return false;
+}
+
 function verifiedTranscriptAnchor(id, sent, receipt, expected = "peer") {
   const session = sent?.transcriptSession;
   const valid = Boolean(sent) && uuid(id) && !sent.reply && !sent.failed && !isTerminalDelivery(receipt)
     && Number.isFinite(sent.sentAt) && (!receipt || receipt.status === "delivered" && receipt.fromSocket === sent.targetSocket)
-    && session?.entrypoint === "claude-desktop" && uuid(session.sessionId)
-    && typeof session.cwd === "string" && path.isAbsolute(session.cwd)
-    && typeof sent.targetSocket === "string" && sent.targetSocket && session.socket === sent.targetSocket
-    && session.desktop?.status === "matched" && typeof session.desktop.taskId === "string"
-    && session.desktop.taskId.startsWith("local_") && uuid(session.desktop.taskId.slice(6))
-    && session.desktop.cwd === session.cwd
-    && /^[a-f0-9]{64}$/i.test(sent.accountContext?.claude ?? "")
-    && (sent.accountContext?.codex === undefined || /^[a-f0-9]{64}$/i.test(sent.accountContext.codex))
-    && session.desktop.accountFingerprint === sent.accountContext.claude;
+    && verifiedDesktopRecipient(sent.targetSocket, session, sent.accountContext);
   if (!valid) return null;
   try {
     const file = findTranscriptFile(session.sessionId, session.cwd);
     const records = file && readTranscriptRecords(file, id, expected);
     const root = records?.root;
-    if (records?.ambiguous || root?.entrypoint !== "claude-desktop" || root.sessionId !== session.sessionId || root.cwd !== session.cwd) return null;
+    if (records?.ambiguous || root?.entrypoint !== "claude-desktop" || root.sessionId !== session.sessionId) return null;
+    if (!matchesDesktopDirectory(root, session.desktop.cwd)
+        && !verifiedPeerRecord(records, file, session.sessionId, session.cwd, id, sent.deliveryProof, sent.targetSocket)) return null;
     if (records.legacySource && sent.replyThreadId && records.legacySource !== "Codex task " + sent.replyThreadId) return null;
     return records.anchor;
   } catch { return null; }
@@ -761,11 +816,12 @@ export function readTranscriptOutcome(sessionId, cwd, msgId, options) {
   return transcriptOutcome(sessionId, cwd, msgId, options);
 }
 
-function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissing = false } = {}, anchor) {
+function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissing = false, deliveryProof, targetSocket } = {}, anchor) {
   const missing = reportMissing ? { status: "missing" } : null;
   let records;
+  let file;
   try {
-    const file = findTranscriptFile(sessionId, cwd);
+    file = findTranscriptFile(sessionId, cwd);
     if (!file) return missing;
     records = readTranscriptRecords(file, msgId, anchor);
   } catch (error) {
@@ -776,6 +832,8 @@ function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissin
   if (!records) return reportMissing ? { status: "unreadable" } : null;
   const { root, absorbed, entries, entriesById, transcriptIds, ambiguous } = records;
   if (!root) return missing;
+  const accepted = verifiedPeerRecord(records, file, sessionId, cwd, msgId, deliveryProof, targetSocket);
+  if (deliveryProof && !accepted && root.cwd && !matchesDesktopDirectory(root, cwd)) return null;
   const orderedEntries = ambiguous ? entries : [];
   if (!ambiguous) {
     // Claude can persist a reply before its parent attachment; visit late
@@ -832,7 +890,7 @@ function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissin
     let parentUuid = entry.parentUuid;
     const preservedTail = entry.compactMetadata?.preservedSegment?.tailUuid;
     if (!ambiguous && !interruptions.length && descendants.has(preservedTail) && openLeaves.has(preservedTail)) {
-      const summaryId = compactContinuation(entry, root, entriesById, transcriptIds, sessionId, cwd);
+      const summaryId = compactContinuation(entry, root, entriesById, transcriptIds, sessionId, accepted ? root.cwd : cwd);
       if (summaryId) {
         parentUuid = preservedTail;
         compactSummaries.add(summaryId);
@@ -980,6 +1038,7 @@ function transcriptOutcome(sessionId, cwd, msgId, { strict = false, reportMissin
       backgroundTaskIds: [...new Set(interruptions.flatMap((entry) => entry.backgroundTaskIds))],
     };
   }
+  if (accepted) return { status: "delivered", source: "transcript", inReplyTo: msgId };
   return reportMissing && ambiguous ? { status: "unreadable" } : null;
 }
 
@@ -1018,6 +1077,7 @@ export class PeerEndpoint {
     this.listeners = new Set();
     this.messageSequence = 0;
     this.requestQueues = new Map();
+    this.replyWaits = new Set();
     this.unconfirmedReplies = new Map();
     this.started = false;
     this.peerToken = null;
@@ -1326,12 +1386,17 @@ export class PeerEndpoint {
         if (!file) continue;
         const stat = fs.statSync(containedTranscript(file), { bigint: true });
         stamp = `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
-      } catch { continue; }
+      } catch { delete pending.transcriptConfirmed; delete pending.transcriptStamp; continue; }
       if (stamp === pending.transcriptStamp) continue;
+      delete pending.transcriptConfirmed;
       let outcome;
-      try { outcome = transcriptOutcome(sessionId, cwd, msgId, { strict: true }, pending.transcriptAnchor); }
+      try {
+        outcome = transcriptOutcome(sessionId, cwd, msgId, { strict: true,
+          deliveryProof: this.sentMessages.get(msgId)?.deliveryProof, targetSocket: pending.targetSocket }, pending.transcriptAnchor);
+      }
       catch { continue; }
       pending.transcriptStamp = stamp;
+      if (outcome?.status === "delivered") pending.transcriptConfirmed = true;
       if (outcome?.reply) this.#receiveMessage({ ...outcome.reply, fromSocket: pending.targetSocket });
       else if (outcome?.status === "interrupted") {
         this.deliveryReceipts.set(msgId, { ...outcome, fromSocket: pending.targetSocket, observedAt: Date.now() });
@@ -1468,33 +1533,61 @@ export class PeerEndpoint {
     return frame.msg_id;
   }
 
-  async sendAndWait(targetSocket, text, { timeoutMs = 120000, priority = "next", msgId: requestedId, transcriptSession, beforeSend, onPrepared, onSent, onDeliveryStatus, permissionMode = this.permissionMode, replyThreadId, senderReview, senderApprovalPolicy, recipient, accountContext, scopeBindings } = {}) {
+  #checkPending(targetSocket, msgId, concurrent, transcriptSession, accountContext) {
+    const outstanding = this.unconfirmedReplies.get(targetSocket) ?? 0;
+    const earlier = outstanding - (this.pendingMessages.get(msgId)?.targetSocket === targetSocket ? 1 : 0);
+    if (earlier <= 0) return;
+    let confirmed = 0;
+    let blockedId;
+    for (const [id, pending] of this.pendingMessages) {
+      if (id === msgId || pending.targetSocket !== targetSocket) continue;
+      const sent = this.sentMessages.get(id);
+      const source = sent?.transcriptSession;
+      const receipt = this.deliveryReceipts.get(id);
+      if (!concurrent || !sent?.allowConcurrentReplies || sent.targetSocket !== targetSocket ||
+          !verifiedDesktopRecipient(targetSocket, source, sent.accountContext) ||
+          source.sessionId !== transcriptSession.sessionId || source.desktop.taskId !== transcriptSession.desktop.taskId ||
+          !matchesDesktopDirectory(source.desktop, transcriptSession.desktop.cwd) || sent.accountContext.claude !== accountContext.claude ||
+          sent.accountContext.codex !== accountContext.codex ||
+          !(receipt ? receipt.status === "delivered" && receipt.fromSocket === targetSocket :
+            verifiedTranscriptAnchor(id, sent, receipt, pending.transcriptAnchor))) {
+        blockedId = id;
+        break;
+      }
+      confirmed++;
+    }
+    if (confirmed !== earlier) {
+      throw Object.assign(new Error(
+        `${earlier} earlier message(s) to ${targetSocket} still await a reply; this message was not sent. ` +
+        (concurrent ? "Inspect the original receipt and wait for confirmed delivery or a reply. " : "Inspect read_claude_delivery and wait for Claude's outstanding replies. ") +
+        "Changing waitSec or starting another bridge must not be used to bypass a pending message."
+      ), { code: "PEER_REPLY_PENDING", sent: false, msgId: blockedId });
+    }
+  }
+
+  async sendAndWait(targetSocket, text, { timeoutMs = 120000, priority = "next", msgId: requestedId, transcriptSession, beforeSend, onPrepared, onSent, onDeliveryStatus, permissionMode = this.permissionMode, replyThreadId, senderReview, senderApprovalPolicy, recipient, accountContext, scopeBindings, allowConcurrentReplies = false } = {}) {
+    const concurrent = allowConcurrentReplies === true && verifiedDesktopRecipient(targetSocket, transcriptSession, accountContext);
     const previous = this.requestQueues.get(targetSocket) ?? Promise.resolve();
-    const pending = previous.catch(() => {}).then(async () => {
+    const write = previous.catch(() => {}).then(async () => {
       await beforeSend?.();
       this.#refreshTranscriptReplies();
       let msgId = requestedId === undefined ? crypto.randomUUID() : requestedId;
       this.#assertNewMessageId(msgId);
+      const check = () => this.#checkPending(targetSocket, msgId, concurrent, transcriptSession, accountContext);
+      check();
       const unconfirmed = this.unconfirmedReplies.get(targetSocket) ?? 0;
-      if (unconfirmed > 0) {
-        const error = new Error(
-          `${unconfirmed} earlier message(s) to ${targetSocket} still await a reply; this message was not sent. `
-          + "Inspect read_claude_delivery and wait for Claude's outstanding replies. Changing waitSec or starting another bridge must not be used to bypass a pending message.",
-        );
-        error.code = "PEER_REPLY_PENDING";
-        error.sent = false;
-        error.msgId = [...this.pendingMessages].find(([, entry]) => entry.targetSocket === targetSocket)?.[0];
-        throw error;
-      }
       const since = Date.now();
       const afterSequence = this.messageSequence;
       this.unconfirmedReplies.set(targetSocket, unconfirmed + 1);
       this.pendingMessages.set(msgId, { targetSocket, transcriptSession, onDeliveryStatus });
       this.sentMessages.set(msgId, { targetSocket, transcriptSession, sentAt: since, replyThreadId, permissionMode, senderApprovalPolicy, ...(senderReview ? { senderReview: { ...senderReview } } : {}), ...(recipient ? { recipient: { ...recipient } } : {}), ...(accountContext ? { accountContext: Object.freeze({ ...accountContext }) } : {}), ...(scopeBindings ? { scopeBindings: Object.freeze(structuredClone(scopeBindings)) } : {}) });
+      const deliveryProof = concurrent ? peerDeliveryProof(msgId, this.socketPath, text, transcriptSession.sessionId, targetSocket) : undefined;
+      if (concurrent) Object.assign(this.sentMessages.get(msgId), { allowConcurrentReplies: true, deliveryProof });
       this.#startTranscriptPolling();
       try {
-        await onPrepared?.(msgId);
-        const sentId = await this.send(targetSocket, text, { priority, msgId, permissionMode, beforeSend });
+        await onPrepared?.(msgId, deliveryProof);
+        const sentId = await this.send(targetSocket, text, { priority, msgId, permissionMode,
+          beforeSend: concurrent ? async () => { await beforeSend?.(); check(); } : beforeSend });
         if (sentId !== msgId) {
           const pendingMessage = this.pendingMessages.get(msgId);
           const earlyReply = this.sentMessages.get(msgId)?.reply;
@@ -1513,22 +1606,31 @@ export class PeerEndpoint {
           this.#removePendingReply(targetSocket, msgId);
           if (sent) sent.failed = true;
         }
-        err.msgId = msgId;
+        if (err.code !== "PEER_REPLY_PENDING") err.msgId = msgId;
         throw err;
       }
       this.#notifyDelivery(onSent, msgId);
+      return { msgId, since, afterSequence };
+    });
+    const pending = write.then(async ({ msgId, since, afterSequence }) => {
       const reply = timeoutMs > 0
         ? await this.waitForReply(targetSocket, { timeoutMs, since, afterSequence, msgId })
         : null;
       const delivery = this.deliveryReceipts.get(msgId);
       if (delivery?.fromSocket === targetSocket) return { msgId, reply, delivery };
+      if (!delivery && !reply && this.pendingMessages.get(msgId)?.transcriptConfirmed) {
+        return { msgId, reply, delivery: { status: "delivered", source: "transcript", fromSocket: targetSocket } };
+      }
       return { msgId, reply };
     });
-    this.requestQueues.set(targetSocket, pending);
+    const barrier = concurrent ? write : pending;
+    this.requestQueues.set(targetSocket, barrier);
+    if (concurrent) this.replyWaits.add(pending);
     try {
       return await pending;
     } finally {
-      if (this.requestQueues.get(targetSocket) === pending) this.requestQueues.delete(targetSocket);
+      this.replyWaits.delete(pending);
+      if (this.requestQueues.get(targetSocket) === barrier) this.requestQueues.delete(targetSocket);
     }
   }
 
@@ -1551,7 +1653,8 @@ export class PeerEndpoint {
       && (!expectsTranscript || (record.source === "transcript" && record.inReplyTo === msgId))
       && (!record.inReplyTo || !msgId || record.inReplyTo === msgId)
       && (afterSequence === null ? record.receivedAt >= since : record.sequence > afterSequence);
-    const existing = this.inbox.find(matches);
+    const received = msgId && this.sentMessages.get(msgId)?.reply;
+    const existing = received && matches(received) ? received : this.inbox.find(matches);
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve) => {
       const finish = (reply) => {
@@ -1591,7 +1694,7 @@ export class PeerEndpoint {
     const session = sent.transcriptSession;
     return {
       msgId,
-      status: sent.reply ? "reply_received" : sent.failed ? "send_failed" : delivery?.status ?? "sent_unconfirmed",
+      status: sent.reply ? "reply_received" : sent.failed ? "send_failed" : delivery?.status ?? (this.pendingMessages.get(msgId)?.transcriptConfirmed ? "delivered" : "sent_unconfirmed"),
       reason: delivery?.reason ?? sent.error ?? null,
       ...(sent.errorCode || delivery?.reasonCode ? { reasonCode: sent.errorCode ?? delivery.reasonCode } : {}),
       sentAt: sent.sentAt,
@@ -1622,7 +1725,7 @@ export class PeerEndpoint {
   reloadReason() {
     this.#refreshTranscriptReplies();
     if (this.connections.size) return "Peer socket connections are still open";
-    if (this.requestQueues.size) return "Claude messages are still being sent";
+    if (this.requestQueues.size || this.replyWaits.size) return "Claude messages are still being sent";
     const counts = new Map();
     for (const [id, pending] of this.pendingMessages) {
       const sent = this.sentMessages.get(id);
