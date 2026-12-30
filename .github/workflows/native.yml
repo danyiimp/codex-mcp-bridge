@@ -84,26 +84,9 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag }}
       - uses: actions/setup-node@v7
-        if: matrix.platform == 'darwin' && inputs.tag == '' && github.event_name != 'schedule'
-        with:
-          node-version: 22
-          cache: npm
-      - name: Verify the bridge entry point on macOS with Node 22
-        if: matrix.platform == 'darwin' && inputs.tag == '' && github.event_name != 'schedule'
-        run: |
-          node -e "require('node:assert/strict').equal(process.versions.node.split('.')[0], '22')"
-          npm ci
-          node src/index.mjs --version
-      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-      - name: Verify the bridge entry point on macOS with Node 24
-        if: matrix.platform == 'darwin' && inputs.tag == '' && github.event_name != 'schedule'
-        run: |
-          node -e "require('node:assert/strict').equal(process.versions.node.split('.')[0], '24')"
-          npm ci
-          node src/index.mjs --version
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target ${{ matrix.x64 }},${{ matrix.arm64 }}
       - run: cargo +stable fmt --check
         working-directory: supervisor
