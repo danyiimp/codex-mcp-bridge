@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 
@@ -29,13 +29,9 @@ after(() => {
 
 let configCounter = 0;
 
-/**
- * The installer walks the package tree to hash its release snapshot, which is
- * genuinely multi-second work: 7.2-8.3s measured locally and ~8.3s per call on
- * CI. This ceiling is about seven times that worst case - it exists to fail a
- * wedged install fast instead of at the job wall, not to police a slow one.
- */
 const INSTALL_TIMEOUT_MS = 60000;
+const FIRST_INSTALL_TIMEOUT_MS = 300000;
+const runtimeCache = path.join(sandbox, "bridge-runtimes");
 
 /**
  * A deliberately bare environment. Inheriting the real one would let a
@@ -43,7 +39,7 @@ const INSTALL_TIMEOUT_MS = 60000;
  * installer writes, and the test would pass or fail according to whose
  * machine it ran on.
  */
-function installOutput({ config, env = {}, args = [], cwd }) {
+function installOutput({ config, env = {}, args = [], cwd, timeout = INSTALL_TIMEOUT_MS }) {
   return execFileSync(process.execPath, [installer, ...args], {
     env: {
       PATH: process.env.PATH ?? "",
@@ -53,12 +49,14 @@ function installOutput({ config, env = {}, args = [], cwd }) {
       CLAUDE_DESKTOP_CONFIG: config,
       CODEX_HOME: sandbox,
       CODEX_EXE: codexStub,
+      CODEX_BRIDGE_SUPERVISOR: "node",
+      ...(fs.existsSync(runtimeCache) ? { CODEX_BRIDGE_RUNTIME_CACHE: runtimeCache } : {}),
       ...env,
     },
     encoding: "utf8",
     cwd,
     stdio: "pipe",
-    timeout: INSTALL_TIMEOUT_MS,
+    timeout,
   });
 }
 
@@ -73,12 +71,33 @@ function configWith(entry) {
   return file;
 }
 
+before(() => {
+  installOutput({ config: configWith(null), timeout: FIRST_INSTALL_TIMEOUT_MS });
+  assert.equal(fs.readdirSync(runtimeCache).filter((name) => /^[a-f0-9]{64}$/.test(name)).length, 1);
+});
+
 it("rejects a linked Desktop config without changing its target", { skip: process.platform === "win32" }, () => {
   const target = configWith({ preserved: true });
   const config = configWith(null);
   fs.symlinkSync(target, config);
   assert.throws(() => install({ config }), /unsafe|regular file/i);
   assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { preserved: true });
+});
+
+it("refuses a relative Desktop config that leaves the selected directory", () => {
+  const cwd = path.join(sandbox, "selected");
+  fs.mkdirSync(cwd);
+  const outside = path.join(sandbox, "other-config");
+  assert.throws(() => installOutput({ config: path.join("..", "other-config", "settings.json"), cwd, args: ["--setup"] }), /storage path/);
+  assert.equal(fs.existsSync(outside), false);
+});
+
+it("rejects reserved Desktop server names without editing the existing registration", () => {
+  const script = path.join(root, "src", "index.mjs");
+  const original = { mcpServers: { ["__proto__"]: { command: process.execPath, args: [script] } } };
+  const config = configWith(original);
+  assert.throws(() => installOutput({ config, args: ["--setup"] }), /server name/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")), original);
 });
 
 it("keeps relative configuration overrides and their exact backups in the selected directory", () => {

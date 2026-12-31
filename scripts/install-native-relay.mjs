@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CodexAppServerClient } from "../src/app-server-client.mjs";
-import { accountRelaySocketPath, bootstrapRelayThread, desktopTaskSocketPath, readRelayConfig, relayConfigPath, relaySocketPath, writeRelayConfig } from "../src/native-relay.mjs";
+import { accountRelaySocketPath, bootstrapRelayThread, codexAccountName, desktopTaskSocketPath, readRelayConfig, relayConfigPath, relaySocketPath, writeRelayConfig } from "../src/native-relay.mjs";
 import {
   IS_MACOS,
   IS_WINDOWS,
@@ -17,7 +17,7 @@ import {
   spawnEnv,
 } from "../src/platform.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
-import { applyStdioMcpRegistration, readCodexMcpServer, stdioMcpRegistration } from "../src/codex-mcp-registration.mjs";
+import { applyStdioMcpRegistration, codexSupervisorCommand, readCodexMcpServer, stdioMcpRegistration } from "../src/codex-mcp-registration.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { codexAccessPaths, enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
 import { stableInstallPath } from "../src/install-paths.mjs";
@@ -25,10 +25,9 @@ import { removeRelayFile } from "../src/native-relay-files.mjs";
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "3.2.5-csb.1";
 const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const entry = path.join(root, "src", "mcp-supervisor.mjs");
-const entryArgs = ["native-relay-companion.mjs"];
 const serverName = process.env.CODEX_NATIVE_RELAY_NAME ?? "codex-native-relay";
 const remove = process.argv.includes("--remove");
 if (!remove && (process.argv.includes("--full-access") || !process.argv.includes("--setup") && fullAccessEnabled())) enableCodexFullAccess();
@@ -80,8 +79,10 @@ const existingServer = readCodexMcpServer(run, serverName);
  */
 const runtime = resolveCodexDesktopNodeBin();
 
-const registration = stdioMcpRegistration({ name: serverName, existing: existingServer, node: runtime.path, entry, entryArgs, envOverrides: {
+const launcher = codexSupervisorCommand({ name: serverName, existing: existingServer, root, entry: "native-relay-companion.mjs", node: runtime.path, setup: process.argv.includes("--setup") });
+const registration = stdioMcpRegistration({ name: serverName, existing: existingServer, launcher, envOverrides: {
   ...(process.env.CLAUDE_DESKTOP_USER_DATA !== undefined ? { CLAUDE_DESKTOP_USER_DATA: process.env.CLAUDE_DESKTOP_USER_DATA } : {}),
+  ...(codexAccountName() ? { CODEX_HOME: process.env.CODEX_HOME } : {}),
 } });
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...registration.environment }) });
 const ensureEnvVars = IS_MACOS || IS_WINDOWS ? ["CODEX_APP_TOOLS_PIPE_PATH"] : [];
@@ -106,7 +107,7 @@ if (!process.argv.includes("--setup")) console.log(run(["mcp", "get", serverName
 if (applied.notice) console.log(`NOTE: ${applied.notice}`);
 else if (ensureEnvVars.length) console.log(`env_vars includes ${ensureEnvVars.join(", ")}; the temporary pipe path itself is never saved.`);
 
-const existing = readRelayConfig()?.relayThreadId;
+const existing = readRelayConfig(process.env, { strict: true })?.relayThreadId;
 if (existing) {
   console.log(`\nrelay thread already bootstrapped: ${existing} (${relayConfigPath()})`);
 } else if (skipBootstrap) {
@@ -130,7 +131,7 @@ if (existing) {
 
 console.log(`\nrelay socket: ${relaySocketPath()}`);
 if (process.argv.includes("--desktop-tasks")) {
-  writeRelayConfig({ ...readRelayConfig(), desktopTasks: true });
+  writeRelayConfig({ ...readRelayConfig(process.env, { strict: true }), desktopTasks: true });
   console.log("Desktop task creation enabled: exact saved local projects, immediate visibility, Codex Desktop permissions.");
 }
 console.log("Native relay configuration saved. Running MCP processes were not restarted; native_relay_status reports whether a Desktop-owned relay is loaded and current. Existing compatible supervisors reload installed source when idle, but saved configuration does not prove the running process has loaded new settings. This installer does not start Codex Desktop or open conversations.");

@@ -3,19 +3,52 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { it } from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { readProcessStart, buildFrame } from "../src/peer-protocol.mjs";
+import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ListRootsRequestSchema, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createReleaseSnapshot, prepareReleaseSnapshot, sourceRevision } from "../src/release-snapshot.mjs";
-import { clientToolListState, supervisorInterval } from "../src/mcp-supervisor.mjs";
+import { clientToolListState, readMcpFrames, supervisorInterval } from "../src/mcp-supervisor.mjs";
 import { createProcessReaper, processAlive, waitForExit } from "./helpers/process-reaper.mjs";
+import { copyTestInstallation } from "./helpers/runtime-installation.mjs";
+import { rustRequested, rustSupervisorCommand } from "./helpers/supervisor-command.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+it("checks coalesced MCP messages one at a time across a fragmented Unicode boundary", () => {
+  const first = Buffer.from('{"text":"🌐"}\n');
+  const second = Buffer.from('{"id":2}\n');
+  for (const split of [0, 1, first.length - 4, first.length - 1, first.length]) {
+    const input = new PassThrough();
+    const messages = [];
+    const errors = [];
+    readMcpFrames(input, msg => messages.push(msg), error => errors.push(error), first.length);
+    input.write(first.subarray(0, split));
+    input.end(Buffer.concat([first.subarray(split), second, second]));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(messages, [{ text: "🌐" }, { id: 2 }, { id: 2 }]);
+  }
+});
+
+it("stops after the first invalid MCP frame without dropping valid predecessors", () => {
+  for (const bad of ['{"id":12}\n', 'broken\n', 'x'.repeat(10)]) {
+    const input = new PassThrough();
+    const messages = [];
+    const errors = [];
+    readMcpFrames(input, msg => messages.push(msg), error => errors.push(error), 9);
+    input.write('{"id":1}\n' + bad.slice(0, 4));
+    input.write(bad.slice(4) + '{"id":3}\n');
+    input.end('{"id":4}\n');
+    assert.deepEqual(messages, [{ id: 1 }]);
+    assert.equal(errors.length, 1);
+    if (!bad.startsWith("broken")) assert.match(errors[0].message, /buffer limit/);
+  }
+});
 const workerSource = `
 import fs from 'node:fs';
 import readline from 'node:readline';
@@ -58,7 +91,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZE_DELAY) await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_INITIALIZE_DELAY)));
     if (msg.method === 'initialize' && process.env.TEST_INITIALIZED_MARKER) fs.writeFileSync(process.env.TEST_INITIALIZED_MARKER, 'answered');
     if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:process.env.TEST_NO_LIST_CHANGED ? {} : {listChanged:true}},serverInfo:{name:'fixture',version:VERSION}};
-    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'}}]};
+    else if (msg.method === 'tools/list') result = {tools:[{name:STATUS,description:VERSION === 'CHANGED_CATALOG' ? 'Changed tools' : 'Read test worker',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}]};
     else if (msg.method === 'ping') result = {};
     else result = await control.run(async () => {
       const name = msg.params.name;
@@ -68,6 +101,7 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
         catch(error) { return {content:[{type:'text',text:error.message}],isError:true,structuredContent:{code:error.code}}; }
       }
 
+      if (msg.params.arguments?.exit) process.exit(9);
       if (name === 'hold') pending = true;
       if (name === 'release') pending = false;
       if (name === 'waitForCancel') {
@@ -87,6 +121,11 @@ readline.createInterface({input: process.stdin}).on('line', async line => {
       if (name === 'reverse') roots = await new Promise(resolve => {
         const id = ++reverseId; reverse.set(id, resolve); reply({jsonrpc:'2.0',id,method:'roots/list'});
       });
+      if (name === 'cancelReverse') {
+        const id = ++reverseId;
+        reply({ jsonrpc:'2.0', id, method:'roots/list' });
+        reply({ jsonrpc:'2.0', method:'notifications/cancelled', params:{requestId:id,reason:'Cancelled by worker'} });
+      }
       return {content:[{type:'text',text:VERSION}],structuredContent:{version:VERSION,desktopMode,records,pending,roots,meta:msg.params._meta}};
     });
     if (result !== undefined) reply({jsonrpc:'2.0',id:msg.id,result});
@@ -108,6 +147,11 @@ function installation(t, entry = "index.mjs") {
   return { root, entry, launcher, ledger: path.join(root, "ledger.txt"), cleanup() { fs.rmSync(root, { recursive: true, force: true }); }, update(version) { fs.writeFileSync(path.join(root, "src", entry), workerSource.replace("const VERSION = 'A'", `const VERSION = '${version}'`)); } };
 }
 
+function supervisorCommand(fixture, env) {
+  if (!rustRequested) return { command: fixture.node ?? process.execPath, args: [fixture.launcher] };
+  return rustSupervisorCommand({ ...fixture, root: fixture.runtimeRoot ?? fixture.root, earlyHandshake: env.CODEX_BRIDGE_EARLY_HANDSHAKE !== "0" });
+}
+
 async function connect(t, fixture, extraEnv = {}) {
   const client = new Client({ name: "reload-test", version: "1" }, { capabilities: { roots: { listChanged: true } } });
   client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: [{ uri: "file:///test-project" }] }));
@@ -120,7 +164,7 @@ async function connect(t, fixture, extraEnv = {}) {
   };
   for (const name of ["CODEX_BRIDGE_DESKTOP_TASKS", "CCS_HOME", "CCS_DIR", "AGENT_RELAY_TOKEN", "AGENT_RELAY_WORKER_ID", "AGENT_RELAY_ENDPOINT", "AGENT_RELAY_REQUEST_ID"]) delete env[name];
   Object.assign(env, extraEnv);
-  const transport = new StdioClientTransport({ command: fixture.node ?? process.execPath, args: [fixture.launcher], env, stderr: "pipe" });
+  const transport = new StdioClientTransport({ ...supervisorCommand(fixture, env), env, stderr: "pipe" });
   let stderr = "";
   transport.stderr.on("data", data => { stderr += data; if(process.env.TEST_RELOAD_DEBUG) process.stderr.write(data); });
   const reaper = createProcessReaper();
@@ -135,22 +179,88 @@ async function connect(t, fixture, extraEnv = {}) {
   const statusTool = fixture.entry === "antigravity-bridge.mjs" ? "antigravity_bridge_status" : fixture.entry === "antigravity-outbound-bridge.mjs" ? "agent_bridge_status" : "codex_bridge_status";
   const call = async (name = statusTool, args = {}, meta) => {
     const result = await client.callTool({name, arguments: args, ...(meta ? {_meta:meta} : {})});
+    if (rustRequested && name.endsWith("_status") && !result.isError) {
+      const reload = result.structuredContent?.autoReload;
+      assert.equal(reload?.engine, "rust");
+      assert.equal(reload.supervisorPid, transport.pid);
+      assert.notEqual(reload.workerPid, transport.pid);
+    }
     reaper.track(result.structuredContent?.autoReload?.supervisorPid, result.structuredContent?.autoReload?.workerPid);
     return result;
   };
   return { client, call, reaper, stderr: () => stderr };
 }
 
-async function eventually(read, predicate, errorDetails = () => "") {
-  const deadline = Date.now() + 12000;
+function isOfflineFixtureStatus(statusName, diagnostic) {
+  if (diagnostic?.operation !== statusName || diagnostic?.deliveryState !== "not_applicable") return false;
+  return statusName === "antigravity_bridge_status" && diagnostic.code === "ANTIGRAVITY_SIDECAR_UNAVAILABLE" ||
+    statusName === "agent_bridge_status" && diagnostic.code === "ANTIGRAVITY_SENDER_UNVERIFIED";
+}
+
+async function eventually(read, predicate, errorDetails = () => "", { preparingWorker, statusName } = {}) {
+  const started = Date.now();
+  let deadline = started + 12000;
   let value;
   do {
     value = await read();
     if (predicate(value)) return value;
+    const reload = value?.structuredContent?.autoReload;
+    if (preparingWorker && reload?.workerPid === preparingWorker &&
+        (!value.isError || isOfflineFixtureStatus(statusName, value.structuredContent.diagnostic)) &&
+        reload.pending && reload.reason === "Preparing the updated runtime") {
+      deadline = Math.min(started + 60000, Date.now() + 12000);
+    }
     await new Promise(resolve => setTimeout(resolve, 80));
   } while (Date.now() < deadline);
   assert.fail(`Reload did not settle: ${JSON.stringify(value)} ${errorDetails()}`);
 }
+
+it("allows only responsive preparation on the original worker to extend a real upgrade check", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const status = { pending: true, reason: "Preparing the updated runtime", workerPid: 123, reloads: 0 };
+  const ready = value => value.structuredContent.autoReload.reloads === 1;
+  const options = { preparingWorker: status.workerPid };
+  const read = ({ isError, ...overrides }, step, readyOn) => {
+    let calls = 0;
+    return async () => {
+      now += step;
+      return { isError, structuredContent: { autoReload: { ...status, ...overrides, reloads: ++calls === readyOn ? 1 : 0 } } };
+    };
+  };
+  await eventually(read({}, 7000, 3), ready, undefined, options);
+  for (const overrides of [{ workerPid: 321 }, { reason: "Waiting for original reply" }, { pending: false }, { isError: true }]) {
+    await assert.rejects(eventually(read(overrides, 7000, 3), ready, undefined, options), /Reload did not settle/);
+  }
+  await assert.rejects(eventually(read({}, 7000, 3), ready), /Reload did not settle/);
+  await assert.rejects(eventually(read({}, 10000, 7), ready, undefined, options), /Reload did not settle/);
+});
+
+it("tracks runtime preparation through only the expected offline Antigravity status errors", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const ready = value => value.structuredContent.autoReload.reloads === 1;
+  for (const [operation, code] of [
+    ["antigravity_bridge_status", "ANTIGRAVITY_SIDECAR_UNAVAILABLE"],
+    ["agent_bridge_status", "ANTIGRAVITY_SENDER_UNVERIFIED"],
+  ]) {
+    const options = { preparingWorker: 123, statusName: operation };
+    const read = (overrides = {}, workerPid = 123) => {
+      let calls = 0;
+      return async () => {
+        now += 7000;
+        const diagnostic = { operation, code, deliveryState: "not_applicable", ...overrides };
+        const autoReload = { pending: true, reason: "Preparing the updated runtime", workerPid, reloads: ++calls === 3 ? 1 : 0 };
+        return { isError: true, structuredContent: { diagnostic, autoReload } };
+      };
+    };
+    await eventually(read(), ready, undefined, options);
+    for (const invalid of [read({ code: "RELOAD_FAILED" }), read({ operation: "another_tool" }), read({ deliveryState: "unknown" }), read({}, 321)]) {
+      await assert.rejects(eventually(invalid, ready, undefined, options), /Reload did not settle/);
+    }
+    await assert.rejects(eventually(read(), ready, undefined, { preparingWorker: 123 }), /Reload did not settle/);
+  }
+});
 
 it("bounds supervisor intervals without changing valid configuration", () => {
   for (const fallback of [1000, 1500, 60000]) {
@@ -195,6 +305,129 @@ for (const entry of ["index.mjs", "claude-bridge.mjs", "native-relay-companion.m
   });
 }
 
+it("translates worker cancellations to the client request ID and unblocks a pending upgrade", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  let aborted = false;
+  api.client.setRequestHandler(ListRootsRequestSchema, (_, { signal }) => new Promise(resolve => {
+    const cancel = () => { aborted = true; resolve({ roots: [] }); };
+    if (signal.aborted) cancel();
+    else signal.addEventListener("abort", cancel, { once: true });
+  }));
+  await api.call("cancelReverse");
+  assert.equal(aborted, true);
+  fixture.update("B");
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+});
+
+it("reads the whole installation only when a marker file changes or the long interval ends", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RELOAD_INSPECT_MS: "600000" });
+  assert.equal((await api.call()).structuredContent.version, "A");
+  await new Promise(resolve => setTimeout(resolve, 500));
+  fixture.update("B");
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal((await api.call()).structuredContent.version, "A");
+  fs.writeFileSync(path.join(fixture.root, "package.json"), '{"type":"module","version":"2"}');
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+});
+
+function holdPreparation(fixture) {
+  const id = createHash("sha256").update(fs.realpathSync.native(fixture.root)).digest("hex");
+  const lock = path.join(fixture.root, "cache", `.digests-${id}.json.lock`);
+  const owner = JSON.stringify({ pid: process.pid, token: randomUUID() });
+  fs.writeFileSync(lock, owner, { flag: "wx" });
+  const release = () => {
+    if (fs.existsSync(lock) && fs.readFileSync(lock, "utf8") === owner) fs.unlinkSync(lock);
+  };
+  const timeout = setTimeout(release, 12000);
+  return {
+    check: () => assert.equal(fs.readFileSync(lock, "utf8"), owner),
+    release() { clearTimeout(timeout); release(); },
+  };
+}
+
+async function duringPreparation(fixture, api, run) {
+  const held = holdPreparation(fixture);
+  try {
+    fixture.update("B");
+    const waiting = await eventually(api.call, ({ structuredContent: status }) =>
+      status.version === "B" || status.autoReload.reason === "Preparing the updated runtime", api.stderr);
+    assert.equal(waiting.structuredContent.version, "A");
+    await run(waiting.structuredContent.autoReload);
+    held.check();
+  } finally { held.release(); }
+}
+
+it("serves the old worker during runtime preparation and transfers writes once without reconnecting", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  const before = (await api.call()).structuredContent;
+  await duringPreparation(fixture, api, async reload => {
+    assert.equal(reload.workerPid, before.autoReload.workerPid);
+    await api.client.ping();
+    const written = await api.call("add", { value: "during-update" });
+    assert.equal(written.structuredContent.version, "A");
+  });
+  const ready = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.deepEqual(ready.structuredContent.records, ["during-update"]);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "during-update\n");
+  assert.equal(ready.structuredContent.autoReload.supervisorPid, before.autoReload.supervisorPid);
+  assert.notEqual(ready.structuredContent.autoReload.workerPid, before.autoReload.workerPid);
+  assert.equal(ready.structuredContent.autoReload.reloads, 1);
+});
+
+it("retains a reverse request accepted during runtime preparation until its client answers", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture);
+  const answer = Promise.withResolvers();
+  let pending;
+  let received = false;
+  api.client.setRequestHandler(ListRootsRequestSchema, () => {
+    received = true;
+    return answer.promise;
+  });
+  try {
+    await duringPreparation(fixture, api, async () => {
+      pending = api.call("reverse");
+      await eventually(api.call, () => received, api.stderr);
+    });
+    const retained = await eventually(api.call, value =>
+      value.structuredContent.autoReload.reason?.includes("request is still running"), api.stderr);
+    assert.equal(retained.structuredContent.version, "A");
+    assert.equal(retained.structuredContent.autoReload.reloads, 0);
+  } finally {
+    answer.resolve({ roots: [{ uri: "file:///during-update" }] });
+  }
+  const response = await pending;
+  assert.equal(response.structuredContent.version, "A");
+  assert.equal(response.structuredContent.roots.roots[0].uri, "file:///during-update");
+  const ready = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(ready.structuredContent.autoReload.reloads, 1);
+});
+
+it("recovers without replay if the active worker exits during runtime preparation", async t => {
+  const fixture = installation(t, "antigravity-bridge.mjs");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  const before = (await api.call()).structuredContent.autoReload;
+  await duringPreparation(fixture, api, async () => {
+    await assert.rejects(api.call("crash", { value: "uncertain" }), error => {
+      assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+      assert.equal(error.data.diagnostic.deliveryState, "unknown");
+      return true;
+    });
+    await eventually(api.stderr, output => /update deferred/i.test(output), api.stderr);
+  });
+  const result = await eventually(() => api.call().catch(() => null),
+    value => value?.structuredContent?.autoReload?.recoveries === 1, api.stderr);
+  const { version, autoReload } = result.structuredContent;
+  assert.equal(version, "B");
+  assert.equal(autoReload.supervisorPid, before.supervisorPid);
+  assert.notEqual(autoReload.workerPid, before.workerPid);
+  assert.equal(autoReload.reloads, 0);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "uncertain\n");
+});
+
 it("reports what changed in the tool list a client already holds", () => {
   const status = { name: "status", description: "old" };
   const removed = { name: "start_session" };
@@ -205,6 +438,23 @@ it("reports what changed in the tool list a client already holds", () => {
   assert.deepEqual(clientToolListState([status, removed], [{ ...status, description: "new" }, added], false),
     { state: "stale", added: ["new_tool"], removed: ["start_session"], changed: ["status"] });
   assert.equal(clientToolListState([removed], [], true).state, "refreshed");
+});
+
+it("retains the working runtime when a live catalog change cannot be advertised", async t => {
+  const fixture = installation(t);
+  const api = await connect(t, fixture, { TEST_NO_LIST_CHANGED: "1" });
+  await api.client.listTools();
+  const before = (await api.call()).structuredContent;
+  fixture.update("CHANGED_CATALOG");
+  const after = await eventually(api.call, value => {
+    const data = value.structuredContent;
+    return data.version !== "A" || data.autoReload.state === "deferred" && /explicit client reconnect/.test(data.autoReload.reason);
+  }, api.stderr);
+  assert.equal(after.structuredContent.version, "A");
+  assert.equal(after.structuredContent.autoReload.workerPid, before.autoReload.workerPid);
+  assert.equal(after.structuredContent.autoReload.reloads, 0);
+  fixture.update("B");
+  await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
 });
 
 it("warns that an open conversation can hold an old tool list after a reload", async t => {
@@ -311,6 +561,63 @@ it("releases a cancelled tool request even when the MCP worker sends no final re
   assert.equal(ledger(), "started\ncancelled\n");
 });
 
+it("drains every accepted call when the client closes its output before the replies", { timeout: 60000 }, async t => {
+  const fixture = installation(t, "claude-bridge.mjs");
+  fs.writeFileSync(path.join(fixture.root, "src", fixture.entry), `
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { createReloadControl, exitWhenClientCloses } from './reload-control.mjs';
+const record = text => fs.appendFileSync(process.env.TEST_LEDGER, text + '\\n');
+const control = createReloadControl({entry: 'claude-bridge.mjs'});
+control.listen();
+exitWhenClientCloses({busy: () => control.working ? 'calls are still active' : null, exit: code => { record('exit ' + code); process.exit(code); }});
+readline.createInterface({input: process.stdin}).on('line', async line => {
+  const msg = JSON.parse(line);
+  if (!msg.method || !Object.hasOwn(msg, 'id')) return;
+  let result = {};
+  if (msg.method === 'initialize') result = {protocolVersion:msg.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'A'}};
+  else if (msg.method === 'tools/call') result = await control.run(async () => {
+    const {delay} = msg.params.arguments;
+    record('started ' + delay);
+    await new Promise(resolve => setTimeout(resolve, delay));
+    record('done ' + delay);
+    return {content:[]};
+  });
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result}) + '\\n');
+});
+`);
+  const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), CODEX_BRIDGE_EARLY_HANDSHAKE: "0", TEST_LEDGER: fixture.ledger,
+    HOME: fixture.root, USERPROFILE: fixture.root, APPDATA: path.join(fixture.root, "Roaming"), LOCALAPPDATA: path.join(fixture.root, "Local"),
+    CLAUDE_CONFIG_DIR: path.join(fixture.root, ".claude"), CODEX_HOME: path.join(fixture.root, ".codex") };
+  const { command, args } = supervisorCommand(fixture, env);
+  const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const closed = new Promise(resolve => child.once("exit", resolve));
+  t.after(async () => { child.kill(); await closed; fixture.cleanup(); });
+  child.stdin.on("error", () => {});
+  let stderr = "";
+  child.stderr.on("data", data => { stderr += data; });
+  let stdout = "";
+  child.stdout.on("data", data => { stdout += data; });
+  const until = async (ready, detail) => {
+    const deadline = Date.now() + 20000;
+    while (!ready()) {
+      if (Date.now() > deadline) assert.fail(`${detail}\n${stderr}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  const ledger = () => fs.existsSync(fixture.ledger) ? fs.readFileSync(fixture.ledger, "utf8").trim().split("\n") : [];
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+  await until(() => stdout.includes("serverInfo"), "the worker did not initialize");
+  for (const [id, delay] of [[2, 1000], [3, 2500]]) send({ id, method: "tools/call", params: { name: "wait", arguments: { delay } } });
+  await until(() => ledger().length === 2, "the calls did not start");
+  child.stdout.destroy();
+  child.stderr.destroy();
+  child.stdin.end();
+  assert.equal(await closed, 0);
+  assert.deepEqual(ledger(), ["started 1000", "started 2500", "done 1000", "done 2500", "exit 0"]);
+});
+
 it("retains pending deliveries and waits until their original result is confirmed", async t => {
   const fixture = installation(t);
   const api = await connect(t, fixture);
@@ -325,12 +632,14 @@ it("retains pending deliveries and waits until their original result is confirme
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "pending-message\n");
 });
 
-it("exits promptly once its MCP client closes stdin", async t => {
+for (const updating of [false, true]) it(`exits once its MCP client closes stdin ${updating ? "during blocked preparation" : "while idle"}`, async t => {
   const fixture = installation(t);
   const env = { ...process.env, CODEX_BRIDGE_RUNTIME_CACHE: path.join(fixture.root, "cache"), TEST_ENTRY: fixture.entry,
-    TEST_LEDGER: fixture.ledger, CODEX_HOME: path.join(fixture.root, ".codex") };
+    TEST_LEDGER: fixture.ledger, CODEX_HOME: path.join(fixture.root, ".codex"),
+    CODEX_BRIDGE_RELOAD_POLL_MS: "100", CODEX_BRIDGE_RELOAD_SETTLE_MS: "100" };
   delete env.CODEX_BRIDGE_DESKTOP_TASKS;
-  const supervisor = spawn(process.execPath, [fixture.launcher], { env, windowsHide: true });
+  const { command, args } = supervisorCommand(fixture, env);
+  const supervisor = spawn(command, args, { env, windowsHide: true });
   const closed = new Promise(resolve => supervisor.once("close", resolve));
   t.after(async () => {
     if (supervisor.exitCode === null && supervisor.signalCode === null) supervisor.kill();
@@ -344,11 +653,24 @@ it("exits promptly once its MCP client closes stdin", async t => {
   const deadline = Date.now() + 12000;
   while (!output.includes('"id":1') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
   assert.match(output, /"id":1/);
-  const started = performance.now();
-  supervisor.stdin.end();
-  assert.equal(await closed, 0);
-  const elapsed = Math.round(performance.now() - started);
-  assert.ok(elapsed < 4000, `The supervisor exited ${elapsed} ms after its client closed stdin`);
+  const held = updating ? holdPreparation(fixture) : null;
+  try {
+    if (updating) {
+      fixture.update("B");
+      let id = 1;
+      await eventually(() => {
+        supervisor.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call",
+          params: { name: "codex_bridge_status", arguments: {} } }) + "\n");
+        return output;
+      }, text => text.includes("Preparing the updated runtime"));
+    }
+    const started = performance.now();
+    supervisor.stdin.end();
+    assert.equal(await closed, 0);
+    const elapsed = Math.round(performance.now() - started);
+    held?.check();
+    assert.ok(elapsed < 4000, `The supervisor exited ${elapsed} ms after its client closed stdin`);
+  } finally { held?.release(); }
 });
 
 for (const entry of ["index.mjs", "claude-bridge.mjs"]) {
@@ -413,6 +735,18 @@ it("does not interrupt active calls and does not replay writes after a worker cr
   await assert.rejects(api.call("crash", {value:"uncertain"}), /not retried|may be unknown/);
   await assert.rejects(api.call("add", {value:"must-not-send"}), /unknown/);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "once\nuncertain\n");
+});
+
+it("asks for a repeat when the worker exits during a call that only reads", async t => {
+  const api = await connect(t, installation(t), { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  await api.client.listTools();
+  await assert.rejects(api.call("codex_bridge_status", { exit: true }), (error) => {
+    assert.match(error.message, /only reads and sent nothing\. Call it again/);
+    assert.doesNotMatch(error.message, /may already have been dispatched/);
+    assert.equal(error.data.diagnostic.code, "MCP_WORKER_EXITED");
+    assert.equal(error.data.diagnostic.deliveryState, "not_applicable");
+    return true;
+  });
 });
 
 it("recovers a crashed native relay on its original MCP connection without replaying writes", async t => {
@@ -514,19 +848,29 @@ it("copies dependencies instead of sharing mutable installed files", t => {
 });
 
 function countDependencyReads(action) {
-  const original = fs.readFileSync;
-  const originalOpen = fs.openSync;
+  const { readFileSync, openSync, readSync, closeSync } = fs;
+  const descriptors = new Set();
+  const dependency = file => typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`);
   let count = 0;
   fs.readFileSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return original.call(fs, file, ...args);
+    if (dependency(file) || descriptors.delete(file)) count++;
+    return readFileSync.call(fs, file, ...args);
   };
   fs.openSync = (file, ...args) => {
-    if (typeof file === "string" && file.includes(`${path.sep}node_modules${path.sep}`)) count++;
-    return originalOpen.call(fs, file, ...args);
+    const fd = openSync.call(fs, file, ...args);
+    if (dependency(file)) descriptors.add(fd);
+    return fd;
+  };
+  fs.readSync = (fd, ...args) => {
+    if (descriptors.delete(fd)) count++;
+    return readSync.call(fs, fd, ...args);
+  };
+  fs.closeSync = fd => {
+    descriptors.delete(fd);
+    return closeSync.call(fs, fd);
   };
   try { return { result: action(), count }; }
-  finally { fs.readFileSync = original; fs.openSync = originalOpen; }
+  finally { Object.assign(fs, { readFileSync, openSync, readSync, closeSync }); }
 }
 
 it("reuses validated dependency digests without rereading unchanged content", t => {
@@ -602,12 +946,16 @@ it("rehashes dependencies when persisted digest metadata is malformed or unsafe"
   }
 });
 
-it("publishes complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
+it("publishes one runtime and complete digest metadata during concurrent snapshot preparation", { timeout: 15000 }, async t => {
   const fixture = installation(t);
   t.after(() => fixture.cleanup());
-  fs.writeFileSync(path.join(fixture.root, "node_modules", "dependency.js"), "original");
+  for (let i = 0; i < 64; i++) fs.writeFileSync(path.join(fixture.root, "node_modules", `dependency-${i}.js`), "original");
   const cache = path.join(fixture.root, "cache");
-  const script = `import { createReleaseSnapshot } from ${JSON.stringify(new URL("../src/release-snapshot.mjs", import.meta.url).href)}; process.stdout.write(JSON.stringify(createReleaseSnapshot(process.argv[1], {cache:process.argv[2]})));`;
+  const script = `import fs from "node:fs"; import path from "node:path";
+    import { createReleaseSnapshot } from ${JSON.stringify(new URL("../src/release-snapshot.mjs", import.meta.url).href)};
+    ${countDependencyReads.toString()}
+    const { result, count } = countDependencyReads(() => createReleaseSnapshot(process.argv[1], {cache:process.argv[2]}));
+    process.stdout.write(JSON.stringify({ ...result, count }));`;
   const results = await Promise.allSettled(Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
     execFile(process.execPath, ["--input-type=module", "-e", script, fixture.root, cache], { timeout: 10000, windowsHide: true }, (error, stdout) => {
       if (error) reject(error);
@@ -616,9 +964,11 @@ it("publishes complete digest metadata during concurrent snapshot preparation", 
   })));
   for (const result of results) assert.equal(result.status, "fulfilled", result.reason?.message);
   assert.equal(new Set(results.map(result => result.value.key)).size, 1);
+  assert.equal(results.filter(result => result.value.copy !== "reused").length, 1);
+  assert.deepEqual(results.filter(result => result.value.copy === "reused").map(result => result.value.count), [0, 0]);
   const repeated = countDependencyReads(() => createReleaseSnapshot(fixture.root, { cache }));
   assert.equal(repeated.count, 0);
-  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.startsWith(".preparing-")), false);
+  assert.equal(fs.readdirSync(cache).some(name => name.endsWith(".tmp") || name.endsWith(".lock") || name.startsWith(".preparing-")), false);
 });
 
 it("resumes the original worker if candidate state restoration fails", async t => {
@@ -653,20 +1003,13 @@ const REAL_ENTRIES = [["cross-session-bridge.mjs", "bridge_status"], ["index.mjs
 
 async function realWorker(t, entry, { prepare, env = {} } = {}) {
   const fixture = installation(t, entry);
-  // Node 24.13.0 on Windows can abort in cpSync with a Unicode checkout path.
-  // Await the async copy before preparing or starting the same real fixture.
-  await fs.promises.cp(path.join(repository, "src"), path.join(fixture.root, "src"), {recursive:true});
-  fs.copyFileSync(path.join(repository,"package.json"),path.join(fixture.root,"package.json"));
-  await fs.promises.cp(path.join(repository,"node_modules"),path.join(fixture.root,"node_modules"),{recursive:true});
+  await copyTestInstallation(repository, fixture.root);
   await prepare?.(fixture);
   const prefix = process.platform === "win32" ? `\\\\.\\pipe\\LOCAL\\codex-native-relay-supervisor-${randomUUID()}` : path.join("/tmp",`supervisor-${randomUUID()}.sock`);
   const sockets = new Set();
   const native = net.createServer(socket => { sockets.add(socket); socket.on("close",()=>sockets.delete(socket)); });
   await new Promise(resolve=>native.listen(prefix,resolve));
   t.after(async()=>{for(const socket of sockets) socket.destroy(); await new Promise(resolve=>native.close(resolve));});
-  // The installer prepares the immutable release before registering a client.
-  // Prewarming keeps this real-worker fixture faithful to that lifecycle while
-  // retaining the unchanged MCP initialization and reload deadlines.
   createReleaseSnapshot(fixture.root,{cache:path.join(fixture.root,"cache")});
   if (entry === 'cross-session-bridge.mjs') {
     const relay = net.createServer(socket => {
@@ -706,7 +1049,8 @@ for (const [entry, statusName] of REAL_ENTRIES) {
       assert.equal(refused.isError, true);
     }
     fs.appendFileSync(path.join(fixture.root,"src",entry),"\n");
-    const after=await eventually(()=>api.call(statusName),value=>value.structuredContent?.autoReload?.reloads === 1,api.stderr);
+    const after = await eventually(() => api.call(statusName), value => value.structuredContent?.autoReload?.reloads === 1,
+      api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName });
     assert.equal(after.structuredContent.autoReload.supervisorPid,before.structuredContent.autoReload.supervisorPid);
     assert.notEqual(after.structuredContent.autoReload.workerPid,before.structuredContent.autoReload.workerPid);
     if (entry.startsWith("antigravity")) assert.equal(after.structuredContent.autoReload.routingConfiguration, null);
@@ -736,7 +1080,11 @@ for (const threadSource of ['user', 'agent_created_thread']) it(`retains a real 
       buffer += data;
       if (!buffer.includes('\n')) return;
       const request = JSON.parse(buffer.split('\n')[0]);
-      if (request.targetThreadId) relayMessages.push(request);
+      if (request.targetThreadId) {
+        relayMessages.push(request);
+        socket.end(JSON.stringify({ ok: true, v: request.v, targetThreadId: request.targetThreadId, result: { success: true, threadId: request.targetThreadId } }) + '\n');
+        return;
+      }
       const result = request.operation === 'read_thread'
         ? { thread: { id: threadId, title: 'fixture-task', kind: 'codex', hostId: 'local' } }
         : { pinnedThreads: [], threads: [] };
@@ -857,7 +1205,8 @@ it("retains open Antigravity CLI pipes across updates and reads crashed deliveri
   assert.equal(deferred.structuredContent.autoReload.workerPid, before.structuredContent.autoReload.workerPid);
   assert.equal(JSON.parse(deferred.content[0].text).cli.activeSessions, 1);
   await api.call("close_antigravity_cli_session", { conversationId }, metadata);
-  await eventually(api.call, value => value.structuredContent.autoReload.reloads === 1, api.stderr);
+  await eventually(api.call, value => value.structuredContent.autoReload.reloads === 1,
+    api.stderr, { preparingWorker: before.structuredContent.autoReload.workerPid, statusName: "antigravity_bridge_status" });
   assert.equal(JSON.parse((await read(request.requestId)).content[0].text).result.response, "fixture reply");
   await api.call("start_antigravity_cli_session", request, metadata);
   assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "sent\n");
@@ -910,7 +1259,9 @@ it("runs when started through a symlinked installation directory", { skip: proce
   try {
     const alias = path.join(parent, "opt");
     fs.symlinkSync(repository, alias);
-    const output = await new Promise((resolve, reject) => execFile(process.execPath, [path.join(alias, "src", "mcp-supervisor.mjs"), "index.mjs", "--version"], (error, stdout) => error ? reject(error) : resolve(stdout)));
+    const script = path.join(alias, "src", "mcp-supervisor.mjs");
+    const { command, args } = rustRequested ? rustSupervisorCommand({ script, entry: "index.mjs" }) : { command: process.execPath, args: [script, "index.mjs"] };
+    const output = await new Promise((resolve, reject) => execFile(command, [...args, "--version"], (error, stdout) => error ? reject(error) : resolve(stdout)));
     assert.equal(output, `${JSON.parse(fs.readFileSync(path.join(repository, "package.json"), "utf8")).version}\n`);
   } finally { fs.rmSync(parent, { recursive: true, force: true }); }
 });
@@ -923,6 +1274,7 @@ it("follows a Homebrew keg switch and survives removal of the old keg", { skip: 
   fs.cpSync(fixture.root, keg("1"), { recursive: true });
   fs.mkdirSync(path.join(brew, "opt"));
   fs.symlinkSync(path.join("..", "Cellar", "codex-mcp-bridge", "1"), path.join(brew, "opt", "codex-mcp-bridge"));
+  fixture.runtimeRoot = keg("1");
   fs.writeFileSync(fixture.launcher, `import {runSupervisor} from ${JSON.stringify(new URL("../src/mcp-supervisor.mjs", import.meta.url).href)}; await runSupervisor("index.mjs", {root:${JSON.stringify(keg("1"))}});`);
   t.after(() => fs.rmSync(brew, { recursive: true, force: true }));
   const api = await connect(t, fixture);
@@ -968,6 +1320,7 @@ it("a supervisor started from an older installation moves its worker to the reco
   const identity = version => JSON.stringify({ type: "module", name: "@danyiimp/codex-mcp-bridge", version });
   fs.writeFileSync(path.join(fixture.root, "package.json"), identity("2.2.0"));
   fs.writeFileSync(path.join(fixture.root, "src", "mcp-supervisor.mjs"), "");
+  fixture.followInstall = true;
   fs.writeFileSync(fixture.launcher, fs.readFileSync(fixture.launcher, "utf8").replace("{root:", "{followInstall:true,root:"));
   const newer = path.join(fixture.root, "newer install");
   fs.cpSync(path.join(fixture.root, "src"), path.join(newer, "src"), { recursive: true });
@@ -984,6 +1337,45 @@ it("a supervisor started from an older installation moves its worker to the reco
   fs.writeFileSync(path.join(fixture.root, "package.json"), identity("2.4.0"));
   fixture.update("C");
   await eventually(api.call, value => value.structuredContent.version === "C", api.stderr);
+});
+
+for (const partial of [false, true]) it(`reloads and recovers a managed worker after the original package is ${partial ? "partially " : ""}removed`, async t => {
+  const fixture = installation(t, "antigravity-bridge.mjs");
+  const install = (version, label) => {
+    const root = path.join(fixture.root, label, "node_modules", "@danyiimp", "codex-mcp-bridge");
+    fs.mkdirSync(path.join(root, "src"), { recursive: true });
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module", name: "@danyiimp/codex-mcp-bridge", version }));
+    fs.copyFileSync(path.join(repository, "src", "reload-control.mjs"), path.join(root, "src", "reload-control.mjs"));
+    fs.writeFileSync(path.join(root, "src", fixture.entry), workerSource.replace("const VERSION = 'A'", `const VERSION = '${label}'`));
+    fs.writeFileSync(path.join(root, "src", "mcp-supervisor.mjs"), "");
+    fs.writeFileSync(path.join(root, "src", "supervisor-prepare.mjs"), `import ${JSON.stringify(new URL("../src/supervisor-prepare.mjs", import.meta.url).href)};`);
+    return root;
+  };
+  fixture.runtimeRoot = install("2.2.0", "A");
+  fixture.script = path.join(fixture.runtimeRoot, "src", "mcp-supervisor.mjs");
+  if (!rustRequested) {
+    for (const file of fs.readdirSync(path.join(repository, "src"))) {
+      if (file.endsWith(".mjs") && file !== fixture.entry) fs.copyFileSync(path.join(repository, "src", file), path.join(fixture.runtimeRoot, "src", file));
+    }
+    fs.writeFileSync(fixture.launcher, `import { runSupervisor } from ${JSON.stringify(pathToFileURL(fixture.script).href)}; await runSupervisor(${JSON.stringify(fixture.entry)});`);
+  }
+  const newer = install("2.3.0", "B");
+  const api = await connect(t, fixture, { CODEX_BRIDGE_RECOVERY_DELAY_MS: "200" });
+  const before = await api.call();
+  assert.equal(before.structuredContent.version, "A");
+  const marker = path.join(fixture.root, ".codex", "bridge-current-install.json");
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  if (partial) fs.unlinkSync(path.join(fixture.runtimeRoot, "src", rustRequested ? "supervisor-prepare.mjs" : "file-lock.mjs"));
+  else fs.rmSync(fixture.runtimeRoot, { recursive: true, force: true });
+  fs.writeFileSync(marker, JSON.stringify({ schemaVersion: 1, packageRoot: newer, version: "2.3.0" }));
+  const moved = await eventually(api.call, value => value.structuredContent.version === "B", api.stderr);
+  assert.equal(moved.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.equal(moved.structuredContent.autoReload.reloads, 1);
+  await assert.rejects(api.call("crash", { value: "uncertain" }), /not retried/);
+  const recovered = await eventually(() => api.call().catch(() => null), value => value?.structuredContent?.autoReload?.recoveries === 1, api.stderr);
+  assert.equal(recovered.structuredContent.version, "B");
+  assert.equal(recovered.structuredContent.autoReload.supervisorPid, before.structuredContent.autoReload.supervisorPid);
+  assert.equal(fs.readFileSync(fixture.ledger, "utf8"), "uncertain\n");
 });
 
 async function primeHandshake(t, fixture, extraEnv = {}) {

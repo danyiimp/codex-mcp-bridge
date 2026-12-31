@@ -1,8 +1,24 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { isCompressedRollout, rolloutBasePath, asRolloutChange, readRolloutFirstRecord } from "./rollout-reader.mjs";
+import { homeDir } from "./platform.mjs";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+
+export function resolveCodexSessions(configuredHome, env = process.env) {
+  const sessions = path.join(configuredHome, "sessions");
+  if (!fs.lstatSync(sessions).isSymbolicLink()) return sessions;
+  const defaultHome = path.join(homeDir(env), ".codex");
+  const shared = path.join(defaultHome, "sessions");
+  for (const directory of [defaultHome, shared]) {
+    const status = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (!status?.isDirectory() || status.isSymbolicLink()) throw new Error("The Codex sessions path is not a regular directory");
+  }
+  const canonical = fs.realpathSync.native(shared);
+  if (path.relative(canonical, fs.realpathSync.native(sessions))) throw new Error("The Codex sessions link does not point to the default Codex sessions directory");
+  return canonical;
+}
 
 // Continuations retain session_meta.id but append a second UUID to the filename.
 // Filename/mtime ordering is not evidence of which turn is currently active.
@@ -89,7 +105,7 @@ export function assertRolloutSetStable(sessions, threadId, snapshots) {
   if (files.length !== snapshots.length || files.some((file, i) => file !== snapshots[i].file)) throw new Error("The rollout segment set changed while reading");
   for (const { file, version } of snapshots) {
     let current;
-    try { current = fs.lstatSync(file, { bigint: true }); }
+    try { current = lstatWithDeviceSync(file, { bigint: true }); }
     catch (error) { throw asRolloutChange(error, "A rollout segment changed while reading"); }
     if (!current.isFile() || current.isSymbolicLink() || Object.entries(version).some(([key, value]) => typeof value !== "string" || String(current[key]) !== value)) throw new Error("A rollout segment changed while reading");
   }

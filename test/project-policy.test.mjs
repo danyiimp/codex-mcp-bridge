@@ -12,6 +12,7 @@ import { createHardenedRootPolicy } from "../src/hardened-root-policy.mjs";
 import { BridgeSecurityPolicy } from "../src/security-policy.mjs";
 import { bridgeReadiness } from "../src/bridge-readiness.mjs";
 import { captureProjectScope } from "../src/project-scope.mjs";
+import { RELAY_DOWN_GUIDANCE } from "../src/thread-delivery.mjs";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-project-scope-"));
@@ -245,6 +246,18 @@ test("readiness diagnoses unknown callers and out-of-scope targets before sendin
   assert.deepEqual(bad.issues.map((issue) => issue.code), ["SENDER_UNVERIFIED", "TARGET_NOT_AUTHORIZED"]);
 });
 
+test("readiness states the relay guidance once whether or not the diagnostic already carries it", (t) => {
+  const f = fixture(t); f.edit("allow-parent", f.parent);
+  const sender = { status: "verified", cwd: f.parent };
+  for (const reason of [`Codex Desktop operation list_projects failed. ${RELAY_DOWN_GUIDANCE} Inspect the existing task before retrying a send.`, "Relay handshake failed", undefined]) {
+    const { ready, issues: [issue] } = bridgeReadiness({ sender, scope: f.scope, nativeAvailable: false, nativeDiagnostic: { code: "RELAY_DOWN", reason } });
+    assert.equal(ready, false);
+    assert.equal(issue.detail, reason);
+    assert.ok(issue.action);
+    assert.equal(`${issue.detail ?? ""} ${issue.action}`.split(RELAY_DOWN_GUIDANCE).length - 1, 1);
+  }
+});
+
 test("repository-bound project grants reject missing, broken and replaced Git metadata", (t) => {
   for (const change of ["missing", "broken", "replaced"]) {
     const f = fixture(t); const { main } = repo(f, change);
@@ -328,4 +341,12 @@ test("revocation retains saved denials when the common Git directory is corrupt"
   assert.match(f.scope.status().warnings.join(" "), /discovery failed/);
   fs.renameSync(path.join(worktree, ".git"), path.join(f.root, "saved-worktree-pointer"));
   assert.equal(f.scope.allows(worktree), false);
+});
+
+test("a policy saved with a byte order mark is accepted", (t) => {
+  const f = fixture(t); const { main } = repo(f);
+  f.edit("allow-project", main);
+  fs.writeFileSync(f.file, `\uFEFF${fs.readFileSync(f.file, "utf8")}`);
+  assert.equal(readProjectPolicy(f.file).policy.grants.length, 1);
+  assert.equal(f.scope.allows(main), true);
 });

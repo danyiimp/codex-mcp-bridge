@@ -111,6 +111,21 @@ test("rejects concurrent sends without adding a second native message", async (t
   await result;
 });
 
+test("a prompt refused by a busy or exited session is reported as not sent", async (t) => {
+  const { session, child } = fixture(t);
+  await session.start();
+  const first = session.send("first");
+  await new Promise(setImmediate);
+  await assert.rejects(session.send("second"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(session.read().deliveryState, "unknown");
+  child.result();
+  await first;
+  child.emit("close", 0, null);
+  await assert.rejects(session.send("third"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(session.read().deliveryState, "completed");
+  assert.equal(child.writes.length, 1);
+});
+
 test("handles split UTF-8 frames without losing characters", async (t) => {
   const { session, child } = fixture(t);
   await session.start();
@@ -134,14 +149,30 @@ test("returns native permission failures without retrying or enabling bypass", a
 
 test("unknown delivery on timeout cannot be resent and a late result remains readable", async (t) => {
   const { session, child } = fixture(t, { session: { turnTimeoutMs: 10 } });
-  await assert.rejects(session.send("hello"), { code: "TURN_TIMEOUT", deliveryState: "unknown" });
+  const replies = [];
+  await assert.rejects(session.send("hello", { onLateResult: (result) => replies.push(result) }), { code: "TURN_TIMEOUT", deliveryState: "unknown" });
   assert.equal(session.read().status, "unknown");
   await assert.rejects(session.send("retry"), { code: "SESSION_UNAVAILABLE" });
   child.result({ response: "late answer" });
   assert.equal(session.read().result.response, "late answer");
   assert.equal(session.read().deliveryState, "completed");
   assert.equal(session.read().status, "unknown");
+  assert.deepEqual(replies, [{ conversation_id: ID, status: "SUCCESS", response: "late answer" }]);
+  await assert.rejects(session.send("retry after reply"), { code: "SESSION_UNAVAILABLE" });
   assert.equal(child.writes.length, 1);
+});
+
+test("late result handlers cannot outlive a session or accept unrelated results", async (t) => {
+  for (const end of ["exit", "wrong-session", "malformed"]) {
+    const { session, child } = fixture(t, { session: { turnTimeoutMs: 10 } });
+    const replies = [];
+    await assert.rejects(session.send("hello", { onLateResult: (result) => replies.push(result) }), { code: "TURN_TIMEOUT" });
+    if (end === "exit") child.emit("close", 0, null);
+    if (end === "wrong-session") child.result({ conversation_id: OTHER_ID });
+    if (end === "malformed") child.result({ response: 1 });
+    child.result({ response: "stale" });
+    assert.deepEqual(replies, []);
+  }
 });
 
 test("rejects mismatched result identities with unknown delivery", async (t) => {
@@ -234,6 +265,28 @@ test("close ends stdin first and kills only when graceful close expires", async 
   const stubborn = fixture(t, { exitOnEnd: false, exitOnKill: false });
   await stubborn.session.start();
   assert.equal((await stubborn.session.close()).status, "closing");
+});
+
+test("a close that timed out can be retried until the process exits", async (t) => {
+  const { session, child } = fixture(t, { exitOnEnd: false, exitOnKill: false });
+  await session.start();
+  const pending = session.close();
+  assert.equal(session.close(), pending);
+  assert.equal((await pending).status, "closing");
+  assert.equal((await session.close()).status, "closing");
+  child.emit("close", null, "SIGTERM");
+  assert.equal(session.read().status, "closed");
+  assert.equal((await session.close()).status, "closed");
+});
+
+test("a prompt sent while the session is closing is refused as not sent", async (t) => {
+  const { session, child } = fixture(t, { exitOnEnd: false });
+  await session.start();
+  const closing = session.close();
+  await assert.rejects(session.send("too late"), { code: "SESSION_UNAVAILABLE", deliveryState: "not-sent" });
+  assert.equal(child.writes.length, 0);
+  assert.equal((await closing).status, "closed");
+  assert.equal(session.read().error, null);
 });
 
 test("rejects relative binaries, relative workspaces, invalid resume IDs and empty prompts", async (t) => {

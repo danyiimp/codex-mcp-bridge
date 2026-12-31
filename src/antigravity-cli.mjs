@@ -3,8 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { homeDir } from "./platform.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MODEL_SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
 
 function failure(message, code, deliveryState = "not-sent") {
   return Object.assign(new Error(message), { code, deliveryState });
@@ -27,7 +30,7 @@ export function resolveAntigravityCliBinary({ binary, env = process.env, platfor
   const selected = binary ?? env.ANTIGRAVITY_CLI_BIN;
   const windows = platform === "win32";
   const name = windows ? "agy.exe" : "agy";
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const candidates = selected !== undefined ? [selected] : [
     ...(windows ? [path.join(env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "agy", "bin", name)] : [path.join(home, ".local", "bin", name)]),
     ...(env.PATH ?? env.Path ?? "").split(path.delimiter).filter((item) => path.isAbsolute(item)).map((item) => path.join(item, name)),
@@ -54,6 +57,10 @@ export class AntigravityCliSession {
     this.onStderr = options.onStderr;
     this.requestedConversationId = options.conversationId ?? null;
     if (this.requestedConversationId !== null && !UUID.test(this.requestedConversationId)) throw new Error("Invalid Antigravity conversation ID");
+    this.model = options.model ?? null;
+    if (this.model !== null && (typeof this.model !== "string" || !MODEL_SLUG.test(this.model))) throw new Error("Invalid Antigravity CLI model");
+    this.effort = options.effort ?? null;
+    if (this.effort !== null && !EFFORTS.has(this.effort)) throw new Error("Invalid Antigravity CLI effort");
     this.startupTimeoutMs = positive(options.startupTimeoutMs, 30000, "startupTimeoutMs");
     this.turnTimeoutMs = positive(options.turnTimeoutMs, 600000, "turnTimeoutMs");
     this.closeTimeoutMs = positive(options.closeTimeoutMs, 3000, "closeTimeoutMs");
@@ -64,6 +71,7 @@ export class AntigravityCliSession {
     this.permissionMode = null;
     this.child = null;
     this.pending = null;
+    this.lateResultHandler = null;
     this.awaitingResult = false;
     this.lastResult = null;
     this.lastError = null;
@@ -72,6 +80,22 @@ export class AntigravityCliSession {
     this.buffer = "";
     this.decoder = new StringDecoder("utf8");
     this.exited = false;
+    this.messages = [];
+  }
+
+  recordMessage(entry) {
+    this.messages.push(entry);
+    if (this.messages.length > 100) this.messages.shift();
+  }
+
+  readTranscript(limit = 10) {
+    const count = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 100) : 10;
+    return {
+      conversationId: this.conversationId,
+      cwd: this.cwd,
+      status: this.status,
+      messages: structuredClone(this.messages.slice(-count)),
+    };
   }
 
   read() {
@@ -79,6 +103,8 @@ export class AntigravityCliSession {
       conversationId: this.conversationId,
       cwd: this.cwd,
       permissionMode: this.permissionMode,
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.effort ? { effort: this.effort } : {}),
       pid: this.child?.pid ?? null,
       status: this.status,
       deliveryState: this.deliveryState,
@@ -98,6 +124,8 @@ export class AntigravityCliSession {
     this.startTimer = setTimeout(() => this.fail(failure("Antigravity CLI did not emit a valid init event before the deadline", "STARTUP_TIMEOUT")), this.startupTimeoutMs);
     const args = ["--input-format", "stream-json", "--output-format", "stream-json"];
     if (this.requestedConversationId) args.push("--conversation", this.requestedConversationId);
+    if (this.model) args.push("--model", this.model);
+    if (this.effort) args.push("--effort", this.effort);
     try {
       this.child = this.spawn(this.binary, args, { cwd: this.cwd, env: this.env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       this.child.on("error", () => this.fail(failure("Antigravity CLI process failed", "PROCESS_ERROR", this.pending ? "unknown" : this.deliveryState)));
@@ -112,6 +140,7 @@ export class AntigravityCliSession {
       this.child.stdout.on("data", (chunk) => this.consume(chunk));
       this.child.on("close", (code, signal) => {
         this.exited = true;
+        this.lateResultHandler = null;
         this.exitCode = code;
         this.exitSignal = signal;
         if (this.status === "starting" || this.pending) this.fail(failure("Antigravity CLI exited before completing the operation", "PROCESS_EXIT", this.pending ? "unknown" : this.deliveryState));
@@ -125,7 +154,7 @@ export class AntigravityCliSession {
   }
 
   consume(chunk) {
-    if (["failed", "closed"].includes(this.status)) return;
+    if (this.exited || ["failed", "closed"].includes(this.status)) return;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     this.turnBytes += bytes.length;
     if (this.turnBytes > this.maxTurnBytes) return this.fail(failure("Antigravity CLI output exceeds its per-turn limit", "OUTPUT_LIMIT", this.pending ? "unknown" : this.deliveryState));
@@ -171,6 +200,7 @@ export class AntigravityCliSession {
         || typeof result.response !== "string" || result.error !== undefined && typeof result.error !== "string") throw new Error("Invalid Antigravity event");
     this.onEvent?.(structuredClone(event));
     this.lastResult = { conversation_id: result.conversation_id, status: result.status, response: result.response, ...(result.error === undefined ? {} : { error: result.error }) };
+    this.recordMessage({ role: "assistant", content: result.response, status: result.status, ...(result.error === undefined ? {} : { error: result.error }), timestamp: new Date().toISOString() });
     this.awaitingResult = false;
     this.deliveryState = "completed";
     if (this.pending) {
@@ -179,15 +209,19 @@ export class AntigravityCliSession {
       clearTimeout(pending.timer);
       this.status = "idle";
       pending.resolve(structuredClone(this.lastResult));
+    } else if (this.lateResultHandler) {
+      const handler = this.lateResultHandler;
+      this.lateResultHandler = null;
+      handler(structuredClone(this.lastResult));
     }
   }
 
-  async send(prompt) {
+  async send(prompt, { onLateResult } = {}) {
     if (typeof prompt !== "string" || !prompt.trim()) throw failure("Antigravity prompt must be non-empty text", "INVALID_PROMPT");
     const frame = `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`;
     if (Buffer.byteLength(frame) > this.maxFrameBytes) throw failure("Antigravity prompt exceeds its frame limit", "PROMPT_LIMIT");
     await this.start();
-    if (this.status !== "idle" || this.pending) throw failure("Antigravity CLI session is busy, closed, or has an uncertain delivery; inspect its receipt instead of resending", "SESSION_UNAVAILABLE", this.deliveryState);
+    if (this.status !== "idle" || this.pending || this.closePromise) throw failure("Antigravity CLI session is busy, closing, closed, or has an uncertain earlier delivery; this prompt was not sent. Inspect the earlier receipt instead of resending that delivery", "SESSION_UNAVAILABLE");
     if (directory(this.cwd) !== this.cwd) throw failure("Antigravity CLI working directory changed", "CWD_CHANGED");
     this.status = "running";
     this.awaitingResult = true;
@@ -200,6 +234,7 @@ export class AntigravityCliSession {
         if (!pending) return;
         this.pending = null;
         this.status = "unknown";
+        this.lateResultHandler = onLateResult;
         this.lastError = failure("Antigravity CLI turn exceeded the observation deadline; it may still be running. Do not resend.", "TURN_TIMEOUT", "unknown");
         pending.reject(this.lastError);
       }, this.turnTimeoutMs);
@@ -208,6 +243,7 @@ export class AntigravityCliSession {
         this.child.stdin.write(frame, (error) => {
           if (error) this.fail(failure("Antigravity CLI input write failed; delivery may have started", "STDIN_ERROR", "unknown"));
         });
+        this.recordMessage({ role: "user", content: prompt, timestamp: new Date().toISOString() });
       } catch {
         this.fail(failure("Antigravity CLI input write failed; delivery may have started", "STDIN_ERROR", "unknown"));
       }
@@ -215,6 +251,7 @@ export class AntigravityCliSession {
   }
 
   fail(error) {
+    this.lateResultHandler = null;
     this.lastError = error;
     this.deliveryState = error.deliveryState;
     this.status = error.deliveryState === "unknown" ? "unknown" : "failed";
@@ -233,7 +270,7 @@ export class AntigravityCliSession {
 
   close() {
     if (this.closePromise) return this.closePromise;
-    this.closePromise = this.finishClose();
+    this.closePromise = this.finishClose().finally(() => { if (!this.exited) this.closePromise = null; });
     return this.closePromise;
   }
 

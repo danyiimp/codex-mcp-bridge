@@ -114,6 +114,39 @@ test("an unconfirmed send survives restart and only reads its original machine a
   assert.equal(resumed.snapshot().jobs[0].status, "completed");
 });
 
+test("queued explicit destinations require confirmation when the machine changes or a legacy pin is missing", async () => {
+  for (const legacy of [false, true]) {
+    const { queue, config, sends } = fixture();
+    const { id } = queue.submit({ ...input, target: "worker" });
+    if (legacy) {
+      const old = config.load();
+      delete old.jobs[0].targetBinding;
+      config.save(old);
+    }
+    const target = legacy ? hosts[1] : { ...hosts[1], sshHost: "other-machine" };
+    const reloaded = createFleetQueue({ ...config, hosts: [hosts[0], target] });
+    await reloaded.tick();
+    assert.equal(sends.length, 0);
+    assert.equal(reloaded.snapshot().jobs[0].needsTargetConfirmation, true);
+    reloaded.retarget(id, "worker");
+    await reloaded.tick();
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].host, "worker");
+  }
+});
+
+test("pruning a confirmed set retains later completions even after a queue refresh", async () => {
+  const { queue } = fixture();
+  const first = queue.submit(input);
+  const second = queue.submit(input);
+  queue.cancel(first.id);
+  const selected = [first.id];
+  queue.cancel(second.id);
+  assert.deepEqual(queue.prune(selected), { removed: 1 });
+  assert.deepEqual(queue.snapshot().jobs.map(job => job.id), [second.id]);
+  assert.throws(() => queue.prune(["no-such-id"]), { statusCode: 400 });
+});
+
 test("a changed host binding and a mismatched receipt both block advancement", async () => {
   const { config, queue, client, reads, sends } = fixture();
   queue.submit(input);
@@ -193,4 +226,26 @@ test("remove and prune delete only terminal jobs while protecting queued and act
   assert.throws(() => queue.remove(active.id), { statusCode: 409 });
   assert.deepEqual(queue.prune(), { removed: 2 });
   assert.deepEqual(queue.snapshot().jobs.map(job => job.id), [active.id]);
+});
+
+test("a receipt the worker keeps reporting as missing ends the job instead of polling forever", async () => {
+  const { queue, client, shift, reads } = fixture();
+  const { id } = queue.submit(input);
+  await queue.tick();
+  client.read = async (host, job) => {
+    reads.push(job.id);
+    throw Object.assign(new Error("Unknown background job"), { code: "WORKER_RECEIPT_NOT_FOUND" });
+  };
+  await queue.tick();
+  assert.equal(queue.snapshot().jobs.find(job => job.id === id).status, "uncertain");
+  shift(1000);
+  await queue.tick();
+  const before = reads.length;
+  shift(120000);
+  await queue.tick();
+  assert.equal(reads.length, before + 1);
+  shift(120000);
+  await queue.tick();
+  assert.equal(reads.length, before + 1);
+  assert.equal(queue.snapshot().jobs.find(job => job.id === id).status, "uncertain");
 });

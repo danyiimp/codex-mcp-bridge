@@ -260,6 +260,35 @@ test("a reused PID cannot strand a stale lock or cause an unrelated process to b
   replacement.release();
 });
 
+test("a lock whose PID now belongs to an unreadable process is reclaimed only when that process started later", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-system-pid-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  const earliest = Date.now() - 5000;
+  acquireRelayServiceLock(root, { pid: 101, identity: () => "old-start" });
+  const identity = (pid) => pid === 102 ? "new-start" : null;
+  assert.throws(() => acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: () => false }), { code: "SERVICE_PROCESS_IDENTITY_UNAVAILABLE" });
+  assert.equal(JSON.parse(fs.readFileSync(file)).pid, 101);
+  const lock = acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity, createdAfter: (pid, time) => {
+    assert.equal(pid, 101);
+    assert.ok(time > earliest && time < Date.now() + 5000);
+    return true;
+  } });
+  assert.equal(lock.acquired, true);
+  lock.release();
+});
+
+test("Windows reports when a live process started for a lock it cannot identify", { skip: process.platform !== "win32" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-start-time-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  const identity = (pid) => pid === 102 ? "new-start" : null;
+  acquireRelayServiceLock(root, { pid: process.pid, identity: () => "old-start" });
+  assert.throws(() => acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity }), { code: "SERVICE_PROCESS_IDENTITY_UNAVAILABLE" });
+  fs.utimesSync(file, new Date(0), new Date(1000));
+  assert.equal(acquireRelayServiceLock(root, { pid: 102, isAlive: () => true, identity }).acquired, true);
+});
+
 test("lock creation rejects relative roots and directory replacement before writing", (t) => {
   assert.throws(() => acquireRelayServiceLock("relative-relay", { identity: () => "start" }), { code: "SERVICE_STORAGE_UNSAFE" });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-root-"));
@@ -379,6 +408,207 @@ test("a same-path version update drains the current daemon and records a new run
   assert.ok(f.calls.every(({ child }) => child.stoppedWith === undefined));
 });
 
+test("source changes wait for the updater to publish its runtime without blocking activation", { timeout: 5000 }, async () => {
+  let reads = 0;
+  const drained = [];
+  const f = fixture({ settings: {
+    watchIntervalMs: 5,
+    updateActive: () => true,
+    changed: () => true,
+    readRuntime: () => ({ packageRoot: process.cwd(), nodeExecutable: process.execPath, packageVersion: ++reads < 4 ? "1.0.0" : "1.0.1" }),
+    callRelay: async method => {
+      drained.push([method, reads]);
+      f.calls[0].child.emit("close", 75);
+    },
+  }, onSpawn() {} });
+  assert.equal((await f.run()).status, "reload");
+  assert.deepEqual(drained, [["drain", 4]]);
+  assert.equal(f.calls[0].child.stoppedWith, undefined);
+});
+
+function replacingPackage(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-replacement-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.join(directory, "package");
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  const entry = name => path.join(root, "src", `background-relay-${name}.mjs`);
+  const metadata = path.join(directory, "service-runtime.json");
+  const publish = (version, overrides = {}) => fs.writeFileSync(metadata, JSON.stringify({ schemaVersion: 1,
+    owner: RELAY_SERVICE_OWNER, nodeExecutable: process.execPath, packageRoot: root, packageVersion: version, ...overrides }));
+  for (const name of ["service", "daemon"]) fs.writeFileSync(entry(name), "export {};");
+  publish("1.0.0");
+  const settings = { root, readConfig: () => ({ enabled: true, paths: { root: directory } }) };
+  return { settings, entry, publish };
+}
+
+test("expected replacement gaps leave the running relay and its diagnostics alone", { timeout: 5000 }, async t => {
+  const { settings, entry, publish } = replacingPackage(t);
+  let reads = 0;
+  let drains = 0;
+  const f = fixture({
+    settings: { ...settings,
+      updateActive: () => true,
+      watchIntervalMs: 5,
+      readRuntime: (...args) => {
+        if (++reads === 4) {
+          fs.writeFileSync(entry("daemon"), "export {};");
+          publish("1.0.1");
+        }
+        return readRelayServiceRuntime(...args);
+      },
+      callRelay: async () => {
+        drains++;
+        f.calls[0].child.emit("close", 75);
+      },
+    },
+    onSpawn() { fs.unlinkSync(entry("daemon")); },
+  });
+  assert.equal((await f.run()).status, "stopped");
+  assert.equal(drains, 1);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].child.stoppedWith, undefined);
+  assert.equal(f.writes.filter(w => w.file.endsWith("last-service-error.json")).length, 0);
+  assert.equal(f.releases(), 1);
+});
+
+for (const code of [75, 1]) {
+  test(`service keeps its lock across missing package entries after exit ${code}`, async t => {
+    const { settings, entry, publish } = replacingPackage(t);
+    let pauses = 0;
+    const f = fixture({
+      settings: { ...settings, sleep: async (ms, signal) => {
+        assert.equal(f.releases(), 0);
+        assert.equal(signal, f.controller.signal);
+        assert.ok(ms > 0);
+        assert.ok(++pauses < 8);
+        if (pauses === 2) {
+          fs.writeFileSync(entry("daemon"), "export {};");
+          publish("1.0.1");
+        }
+      } },
+      onSpawn(child, count) {
+        if (count === 1) {
+          fs.unlinkSync(entry("daemon"));
+          child.emit("close", code);
+        } else f.controller.abort();
+      },
+    });
+    assert.equal((await f.run()).status, "stopped");
+    assert.equal(f.calls.length, 2);
+    const running = f.writes.filter(w => w.value.status === "running");
+    assert.notEqual(running[0].value.runtimeId, running[1].value.runtimeId);
+    assert.equal(f.calls[0].child.stoppedWith, undefined);
+    assert.equal(f.releases(), 1);
+  });
+}
+
+test("the updater can finish an incomplete replacement before the service imports a changed file", async t => {
+  const { settings, entry, publish } = replacingPackage(t);
+  let pauses = 0;
+  const f = fixture({
+    settings: { ...settings, updateActive: () => true, changed: () => true, sleep: async () => {
+      assert.equal(f.releases(), 0);
+      assert.ok(++pauses <= 2);
+      if (pauses === 1) fs.writeFileSync(entry("service"), "export ");
+      else {
+        fs.writeFileSync(entry("service"), "export {};");
+        publish("1.0.1");
+      }
+    } },
+    onSpawn(child) {
+      fs.unlinkSync(entry("service"));
+      child.emit("close", 75);
+    },
+  });
+  assert.equal((await f.run()).status, "reload");
+  assert.equal(pauses, 2);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.releases(), 1);
+});
+
+test("an identical reinstall can recover without waiting for a new runtime ID", async t => {
+  const { settings, entry } = replacingPackage(t);
+  fs.writeFileSync(path.join(settings.root, "package.json"), JSON.stringify({ version: "1.0.0" }));
+  let pauses = 0;
+  const f = fixture({
+    settings: { ...settings, updateActive: () => true, sleep: async () => {
+      assert.equal(f.releases(), 0);
+      assert.ok(++pauses <= 2);
+      fs.writeFileSync(entry("daemon"), "export {};");
+    } },
+    onSpawn(child, count) {
+      if (count === 1) {
+        fs.unlinkSync(entry("daemon"));
+        child.emit("close", 75);
+      } else f.controller.abort();
+    },
+  });
+  assert.equal((await f.run()).status, "stopped");
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.releases(), 1);
+});
+
+test("an entry disappearing between validation and hashing is recoverable", async t => {
+  const { settings, entry } = replacingPackage(t);
+  let reads = 0;
+  const f = fixture({
+    settings: { ...settings, updateActive: () => false, changed: () => {
+      if (!reads++) fs.unlinkSync(entry("service"));
+      return fs.readFileSync(entry("service"), "utf8").length > 0;
+    }, sleep: async () => {
+      assert.equal(f.releases(), 0);
+      fs.writeFileSync(entry("service"), "export {};");
+    } },
+    onSpawn(child) { child.emit("close", 75); },
+  });
+  assert.equal((await f.run()).status, "reload");
+  assert.equal(reads, 2);
+  assert.equal(f.releases(), 1);
+});
+
+test("an interrupted package replacement releases the service lock without another spawn", async t => {
+  const { settings, entry } = replacingPackage(t);
+  const f = fixture({ settings, onSpawn(child) {
+    fs.unlinkSync(entry("service"));
+    child.emit("close", 75);
+  } });
+  assert.equal((await f.run()).status, "stopped");
+  assert.equal(f.delays.length, 1);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.releases(), 1);
+});
+
+test("recovery waits only for package files and rejects invalid replacement metadata immediately", async t => {
+  for (const overrides of [{ owner: "foreign" }, { nodeExecutable: path.resolve("missing-node") },
+    { environment: { OPENAI_API_KEY: SECRET } }]) {
+    const { settings, publish } = replacingPackage(t);
+    const f = fixture({ settings, onSpawn(child) {
+      publish("1.0.1", overrides);
+      child.emit("close", 75);
+    } });
+    await assert.rejects(f.run(), { code: "SERVICE_RUNTIME_INVALID" });
+    assert.equal(f.delays.length, 0);
+    assert.equal(f.releases(), 1);
+  }
+});
+
+test("a permanently missing package does not keep the service lock indefinitely", async t => {
+  const { settings, entry } = replacingPackage(t);
+  let elapsed = 0;
+  const f = fixture({ settings: { ...settings, now: () => elapsed, sleep: async ms => {
+    assert.ok(ms > 0);
+    elapsed += 60000;
+    assert.ok(elapsed <= 660000);
+  } }, onSpawn(child) {
+    fs.unlinkSync(entry("daemon"));
+    child.emit("close", 75);
+  } });
+  await assert.rejects(f.run(), { code: "SERVICE_RUNTIME_INVALID" });
+  assert.ok(elapsed > 0);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.releases(), 1);
+});
+
 test("the daemon never inherits a Claude data pin from the long-running service", async () => {
   const stale = path.resolve("old-claude-root");
   const f = fixture({ settings: { env: { HOME: "user-home", CLAUDE_DESKTOP_USER_DATA: stale } } });
@@ -402,4 +632,18 @@ test("a saved Claude data pin must be an absolute path", (t) => {
   fs.writeFileSync(path.join(directory, "service-runtime.json"), JSON.stringify({ schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
     packageRoot: process.cwd(), nodeExecutable: process.execPath, claudeDesktopUserData: "relative" }));
   assert.throws(() => readRelayServiceRuntime(directory), { code: "SERVICE_RUNTIME_INVALID" });
+});
+
+test("an old empty service lock is recovered and a new one is not", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-service-empty-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "service.lock");
+  fs.writeFileSync(file, "", { mode: 0o600 });
+  assert.throws(() => acquireRelayServiceLock(root, { identity: () => "fixture" }), { code: "SERVICE_STORAGE_UNSAFE" });
+  const old = new Date(Date.now() - 120000);
+  fs.utimesSync(file, old, old);
+  const lock = acquireRelayServiceLock(root, { identity: () => "fixture" });
+  assert.equal(lock.acquired, true);
+  lock.release();
+  assert.equal(fs.existsSync(file), false);
 });

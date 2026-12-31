@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
 import { protectPrivateRelayDirectory, assertPrivateRelayDirectory, assertPrivateRelayFile,
   beginPrivateRelayWrite, bindPrivateRelayWrite, finishPrivateRelayWrite, abortPrivateRelayWrite } from "./background-relay-storage.mjs";
+import { resolveAntigravityCliBinary } from "./antigravity-cli.mjs";
 
 export const BACKGROUND_AGENTS = Object.freeze(["codex", "claude", "antigravity"]);
 export const BACKGROUND_TOOLS = Object.freeze(["worker_status", "list_workers", "send_to_worker", "read_worker_delivery"]);
@@ -50,7 +52,7 @@ export function writeRelayJson(file, value) {
     fs.closeSync(descriptor);
     descriptor = undefined;
     if (readRegularConfigFile(file, { missing: true, maxBytes: 4 * 1024 * 1024, label: "Relay state" }) !== existing) throw relayFailure("WORKER_CONFIG_CHANGED", "Relay state changed concurrently");
-    fs.renameSync(temporary, file);
+    replaceFileSync(temporary, file);
     finishPrivateRelayWrite(ticket);
   } finally {
     abortPrivateRelayWrite(ticket);
@@ -84,14 +86,26 @@ export function readRelayConfiguration({ env = process.env, platform = process.p
   return { ...config, paths };
 }
 
+function validAntigravityExecutable(candidate, env, platform) {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return null;
+  try { return resolveAntigravityCliBinary({ binary: candidate, env, platform }); }
+  catch { return null; }
+}
+
 export function configureRelay({ env = process.env, platform = process.platform, providers = {}, projectPolicy } = {}) {
   const paths = relayPaths(env, platform);
   const previous = readRelayConfiguration({ env, platform, missing: true });
+  const antigravityEnvBin = validAntigravityExecutable(env.ANTIGRAVITY_CLI_BIN, env, platform);
   const config = { schemaVersion: 1, enabled: previous?.enabled ?? true, endpoint: paths.endpoint,
     token: previous?.token ?? randomBytes(32).toString("base64url"),
     projectPolicy: projectPolicy ?? previous?.projectPolicy ?? paths.defaultPolicy,
-    providers: Object.fromEntries(BACKGROUND_AGENTS.map(name => [name, { enabled: previous?.providers[name]?.enabled ?? true,
-      executable: providers[name]?.executable ?? previous?.providers[name]?.executable ?? null }])) };
+    providers: Object.fromEntries(BACKGROUND_AGENTS.map(name => {
+      const explicit = providers[name] && Object.hasOwn(providers[name], "executable");
+      const fallback = name === "antigravity"
+        ? antigravityEnvBin ?? validAntigravityExecutable(previous?.providers[name]?.executable, env, platform) ?? null
+        : previous?.providers[name]?.executable ?? null;
+      return [name, { enabled: previous?.providers[name]?.enabled ?? true, executable: explicit ? providers[name].executable : fallback }];
+    })) };
   if (!path.isAbsolute(config.projectPolicy)) throw relayFailure("WORKER_CONFIG_INVALID", "Project policy must use an absolute path");
   writeRelayJson(paths.config, config);
   return readRelayConfiguration({ env, platform });

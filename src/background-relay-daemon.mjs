@@ -1,5 +1,6 @@
 import fs from "node:fs";
-import { sourceRevision } from "./release-snapshot.mjs";
+import { monitorSourceRevision, prepareReleaseSnapshot, snapshotRoot } from "./release-snapshot.mjs";
+import { updateInProgress } from "./update-lock.mjs";
 import { fileURLToPath } from "node:url";
 import { isMainModule } from "./install-paths.mjs";
 import { readRelayConfiguration, relayFailure, writeRelayJson } from "./background-relay-config.mjs";
@@ -7,24 +8,42 @@ import { BackgroundRelay, backgroundAdapters, serveBackgroundRelay } from "./bac
 import { bridgeDiagnostic } from "./recipient-preflight.mjs";
 import path from "node:path";
 
-async function startDesktopRelay({ env, statusFile }) {
+async function startDesktopRelay({ env, statusFile, relayHosts }) {
   try {
-    const { startDesktopRelayHost } = await import("./desktop-relay-host.mjs");
-    return startDesktopRelayHost({ env,
-      log: message => process.stderr.write(`[desktop-relay-host] ${message}\n`),
-      onState: status => { try { writeRelayJson(statusFile, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } });
+    const { desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost } = relayHosts ?? await import("./desktop-relay-host.mjs");
+    const { codexAccountName } = await import("./native-relay.mjs");
+    const hosts = new Map();
+    const refresh = () => {
+      for (const [index, hostEnv] of desktopRelayEnvironments(env).entries()) {
+        const account = index ? codexAccountName(hostEnv) : null;
+        if (hosts.has(account) || !relayHostEnabled(hostEnv)) continue;
+        const file = account ? statusFile.replace(/\.json$/, `-${account}.json`) : statusFile;
+        hosts.set(account, startDesktopRelayHost({ env: hostEnv,
+          log: message => process.stderr.write(`[desktop-relay-host${account ? ` ${account}` : ""}] ${message}\n`),
+          onState: status => { try { writeRelayJson(file, { schemaVersion: 1, ...status, at: new Date().toISOString() }); } catch {} } }));
+      }
+    };
+    refresh();
+    return { refresh, async stop() { await Promise.all([...hosts.values()].map(host => host.stop())); } };
   } catch (error) {
     process.stderr.write(`[desktop-relay-host] unavailable: ${error.message}\n`);
     return null;
   }
 }
 
-export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code) } = {}) {
+export function monitorRelaySource(root, updateActive = updateInProgress) {
+  const changed = monitorSourceRevision(root);
+  const required = ["package.json", "src/background-relay-service.mjs", "src/background-relay-daemon.mjs"]
+    .map(file => path.join(root, file));
+  return () => !updateActive() && required.every(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile()) && changed();
+}
+
+export async function runBackgroundDaemon({ env = process.env, exit = code => process.exit(code), relayHosts } = {}) {
   const config = readRelayConfiguration({ env });
   if (!config.enabled) throw relayFailure("WORKER_RELAY_DISABLED", "The independent background relay is disabled");
   const configuration = JSON.stringify(config);
   const root = fileURLToPath(new URL("..", import.meta.url));
-  const revision = sourceRevision(root);
+  const sourceChanged = monitorRelaySource(root);
   const relay = new BackgroundRelay({ config, env, adapters: await backgroundAdapters() });
   let transport;
   try { transport = await serveBackgroundRelay(relay); }
@@ -32,9 +51,19 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
     if (error.code === "EADDRINUSE") throw relayFailure("WORKER_RELAY_ALREADY_RUNNING", "A relay already owns this endpoint; another daemon was not started");
     throw error;
   }
+  if (env.AGENT_RELAY_RUNTIME_ID && Object.values(config.providers).some(provider => provider.enabled)) {
+    relay.workerRuntime = prepareReleaseSnapshot(root, { cache: snapshotRoot(env), lease: true }).catch(() => {
+      process.stderr.write("Worker runtime snapshot unavailable. Using the installed worker entry while present.\n");
+      return null;
+    });
+  }
+  const close = async () => {
+    try { await transport.close(); }
+    finally { (await relay.workerRuntime)?.lease.release(); }
+  };
   try { await relay.initialize(); }
-  catch (error) { await transport.close(); throw error; }
-  const desktopRelay = await startDesktopRelay({ env, statusFile: path.join(config.paths.root, "desktop-relay-host.json") });
+  catch (error) { await close(); throw error; }
+  const desktopRelay = await startDesktopRelay({ env, statusFile: path.join(config.paths.root, "desktop-relay-host.json"), relayHosts });
   let stopping = false;
   let requestedExit = null;
   const stop = async code => {
@@ -42,7 +71,7 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
     stopping = true;
     clearInterval(poll);
     clearInterval(health);
-    await transport.close();
+    await close();
     await desktopRelay?.stop().catch(error => process.stderr.write(`native relay host shutdown failed: ${error.message}\n`));
     exit(code);
   };
@@ -50,9 +79,9 @@ export async function runBackgroundDaemon({ env = process.env, exit = code => pr
   const poll = setInterval(() => {
     if (stopping) return;
     try {
-      if (requestedExit === null && (sourceRevision(root) !== revision || JSON.stringify(readRelayConfiguration({ env })) !== configuration)) requestStop(75);
-      if (!relay.accepting && requestedExit === null) requestedExit = 75;
-      if (requestedExit !== null && relay.active.size === 0) void stop(requestedExit);
+      if (requestedExit === null && (!relay.accepting || JSON.stringify(readRelayConfiguration({ env })) !== configuration || sourceChanged())) requestStop(75);
+      if (requestedExit === null) desktopRelay?.refresh();
+      if (requestedExit !== null && relay.idle) void stop(requestedExit);
     } catch (error) {
       const diagnostic = bridgeDiagnostic(error, { component: "background-relay", operation: "watch_update", readOnly: true });
       try { writeRelayJson(path.join(config.paths.root, "last-service-error.json"), diagnostic); } catch {}

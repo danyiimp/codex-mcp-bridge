@@ -1,3 +1,4 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { execFileSync, spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -8,12 +9,18 @@ import { callBackgroundRelay } from "./background-relay-client.mjs";
 import { privateRelayDirectory, readRelayConfiguration, relayPaths, writeRelayJson } from "./background-relay-config.mjs";
 import { isMainModule, stableNodeBin } from "./install-paths.mjs";
 import { directoryBinding, readRegularConfigFile } from "./project-policy.mjs";
+import { nativeCallSync } from "./native-helper.mjs";
+import { windowsPowerShell } from "./platform.mjs";
+import { updateInProgress } from "./update-lock.mjs";
 
 export const RELAY_SERVICE_OWNER = "@danyiimp/codex-mcp-bridge/background-relay-service/v1";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = fileURLToPath(import.meta.url);
 const sourceHash = () => createHash("sha256").update(fs.readFileSync(SOURCE)).digest("hex");
 const SOURCE_HASH = sourceHash();
+const MISSING_PACKAGE_ENTRY = Symbol("missing-package-entry");
+const PACKAGE_RESTORE_MS = 120000;
+const EMPTY_LOCK_MS = 60 * 1000;
 const DIAGNOSTIC_LIMIT = 64 * 1024;
 const MESSAGES = {
   SERVICE_CONFIG_INVALID: "The background relay configuration could not be loaded",
@@ -29,6 +36,18 @@ const MESSAGES = {
 
 function serviceFailure(code) {
   return Object.assign(new Error(MESSAGES[code]), { code });
+}
+
+function packageGap() {
+  return Object.assign(serviceFailure("SERVICE_RUNTIME_INVALID"), { [MISSING_PACKAGE_ENTRY]: true });
+}
+
+function installedVersionMatches(runtime) {
+  if (!runtime.packageVersion) return false;
+  try {
+    const manifest = readRegularConfigFile(path.join(runtime.packageRoot, "package.json"), { maxBytes: 512 * 1024 });
+    return JSON.parse(manifest).version === runtime.packageVersion;
+  } catch { return false; }
 }
 
 function daemonDiagnostic(line) {
@@ -52,6 +71,8 @@ function alive(pid) {
 
 function processIdentity(pid) {
   try {
+    const native = nativeCallSync(["process-start", String(pid)], { timeout: 30000 });
+    if (typeof native === "string") return native;
     const options = { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] };
     const output = process.platform === "win32"
       ? execFileSync(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -60,6 +81,16 @@ function processIdentity(pid) {
     const value = output.trim();
     return value && value.length < 128 && !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
   } catch { return null; }
+}
+
+function startedAfter(pid, time) {
+  if (process.platform !== "win32") return false;
+  try {
+    const output = execFileSync(windowsPowerShell(),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", `([DateTimeOffset](Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CreationDate).ToUnixTimeMilliseconds()`],
+      { windowsHide: true, shell: false, encoding: "utf8", timeout: 30000, maxBuffer: 4096, stdio: ["ignore", "pipe", "pipe"] }).trim();
+    return /^\d{12,14}$/.test(output) && Number(output) > time + 1000;
+  } catch { return false; }
 }
 
 export function relayServiceRuntimeId(runtime) {
@@ -81,18 +112,19 @@ export function readRelayServiceRuntime(directory, { root = ROOT, nodeExecutable
         || Object.entries(value.environment).some(([name, entry]) => !["HOME", "PATH", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"].includes(name)
           || typeof entry !== "string" || !entry || /[\u0000-\u001f\u007f]/.test(entry)))) throw serviceFailure("SERVICE_RUNTIME_INVALID");
   let filesAvailable = true;
-  for (const entry of [path.join(value.packageRoot, "src", "background-relay-service.mjs"), path.join(value.packageRoot, "src", "background-relay-daemon.mjs"), value.nodeExecutable]) {
+  for (const entry of [value.nodeExecutable, path.join(value.packageRoot, "src", "background-relay-service.mjs"), path.join(value.packageRoot, "src", "background-relay-daemon.mjs")]) {
     try {
       if (!fs.statSync(entry).isFile()) throw serviceFailure("SERVICE_RUNTIME_INVALID");
     } catch (error) {
-      if (!allowMissingFiles || error.code !== "ENOENT") throw serviceFailure("SERVICE_RUNTIME_INVALID");
+      if (error.code !== "ENOENT") throw serviceFailure("SERVICE_RUNTIME_INVALID");
+      if (!allowMissingFiles) throw entry === value.nodeExecutable ? serviceFailure("SERVICE_RUNTIME_INVALID") : packageGap();
       filesAvailable = false;
     }
   }
   return allowMissingFiles ? { ...value, filesAvailable } : value;
 }
 
-export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = alive, identity = processIdentity } = {}) {
+export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = alive, identity = processIdentity, createdAfter = startedAfter } = {}) {
   if (!Number.isSafeInteger(pid) || pid < 1) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
   if (typeof root !== "string" || !path.isAbsolute(root) || /[\u0000-\u001f\u007f]/.test(root)) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
   privateRelayDirectory(root);
@@ -104,7 +136,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
     if (current.path !== binding.path || current.identity !== binding.identity) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
   };
   const sameFile = (expected) => {
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     return current.isFile() && !current.isSymbolicLink() && current.nlink === 1n
       && ["dev", "ino", "birthtimeNs"].every((field) => current[field] === expected[field]);
   };
@@ -114,10 +146,11 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
   const value = JSON.stringify({ schemaVersion: 1, owner: RELAY_SERVICE_OWNER, pid, processStart, nonce });
   for (let attempt = 0; attempt < 2; attempt++) {
     let descriptor;
+    let created;
     try {
       assertDirectory();
       descriptor = fs.openSync(file, "wx", 0o600);
-      const created = fs.fstatSync(descriptor, { bigint: true });
+      created = fs.fstatSync(descriptor, { bigint: true });
       fs.writeFileSync(descriptor, value);
       fs.fsyncSync(descriptor);
       fs.closeSync(descriptor);
@@ -132,14 +165,19 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
       } };
     } catch (error) {
       if (descriptor !== undefined) { try { fs.closeSync(descriptor); } catch {} }
+      if (created) {
+        try { assertDirectory(); if (sameFile(created)) fs.unlinkSync(file); } catch {}
+        throw serviceFailure("SERVICE_STORAGE_UNSAFE");
+      }
       if (error.code !== "EEXIST") throw serviceFailure("SERVICE_STORAGE_UNSAFE");
       let raw;
       let existing;
       let before;
       try {
         assertDirectory();
-        before = fs.lstatSync(file, { bigint: true });
+        before = lstatWithDeviceSync(file, { bigint: true });
         raw = readRegularConfigFile(file, { maxBytes: 4096 });
+        if (raw === "" && sameFile(before) && Date.now() - Number(before.mtimeMs) > EMPTY_LOCK_MS) { fs.unlinkSync(file); continue; }
         existing = JSON.parse(raw);
       } catch { throw serviceFailure("SERVICE_STORAGE_UNSAFE"); }
       if (existing?.owner !== RELAY_SERVICE_OWNER || existing.schemaVersion !== 1
@@ -147,7 +185,7 @@ export function acquireRelayServiceLock(root, { pid = process.pid, isAlive = ali
           || typeof existing.processStart !== "string" || !existing.processStart) throw serviceFailure("SERVICE_STORAGE_UNSAFE");
       if (isAlive(existing.pid)) {
         const currentIdentity = identity(existing.pid);
-        if (!currentIdentity) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
+        if (!currentIdentity && !createdAfter(existing.pid, Number(before.mtimeMs))) throw serviceFailure("SERVICE_PROCESS_IDENTITY_UNAVAILABLE");
         if (currentIdentity === existing.processStart) return { acquired: false, release() {} };
       }
       assertDirectory();
@@ -176,7 +214,7 @@ function serviceEnvironment(env, root) {
 export async function runBackgroundRelayService({ env = process.env, platform = process.platform, root = ROOT,
   spawn = spawnProcess, signal, sleep = wait, now = Date.now, readConfig = readRelayConfiguration,
   writeState = writeRelayJson, acquireLock = acquireRelayServiceLock, changed = () => sourceHash() !== SOURCE_HASH,
-  readRuntime = readRelayServiceRuntime, callRelay = callBackgroundRelay, watchIntervalMs = 2000 } = {}) {
+  readRuntime = readRelayServiceRuntime, callRelay = callBackgroundRelay, updateActive = updateInProgress, watchIntervalMs = 2000 } = {}) {
   let config;
   try { config = readConfig({ env, platform }); }
   catch { throw serviceFailure("SERVICE_CONFIG_INVALID"); }
@@ -186,21 +224,61 @@ export async function runBackgroundRelayService({ env = process.env, platform = 
   const statusFile = path.join(config.paths.root, "service-status.json");
   const errorFile = path.join(config.paths.root, "last-service-error.json");
   let failures = 0;
-  const state = (status, extra = {}) => writeState(statusFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
+  let previousRuntimeId;
+  let idleExit = false;
+  let restoreDeadline;
+  const sourceChanged = () => {
+    try { return changed(); }
+    catch (error) {
+      if (error?.code === "ENOENT" && error.path === path.join(root, "src", "background-relay-service.mjs")) throw packageGap();
+      throw error;
+    }
+  };
+  const report = (file, value) => {
+    try { writeState(file, value); }
+    catch (error) { if (!error?.syscall) throw error; }
+  };
+  const state = (status, extra = {}) => report(statusFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
     pid: process.pid, status, updatedAt: new Date(now()).toISOString(), ...extra });
-  const record = (code, extra = {}) => writeState(errorFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
+  const record = (code, extra = {}) => report(errorFile, { schemaVersion: 1, owner: RELAY_SERVICE_OWNER,
     code, message: MESSAGES[code], at: new Date(now()).toISOString(), ...extra });
   try {
     while (!signal?.aborted) {
       try { config = readConfig({ env, platform }); }
       catch { record("SERVICE_CONFIG_INVALID"); state("failed"); throw serviceFailure("SERVICE_CONFIG_INVALID"); }
       if (!config.enabled) { state("disabled"); return { status: "disabled" }; }
-      const runtime = readRuntime(config.paths.root, { root, nodeExecutable: stableNodeBin(env) });
-      if (path.resolve(runtime.packageRoot) !== path.resolve(root)) {
-        state("reloading");
-        return { status: "reload", moduleFile: path.join(runtime.packageRoot, "src", "background-relay-service.mjs") };
+      let runtime;
+      let runtimeId;
+      try {
+        runtime = readRuntime(config.paths.root, { root, nodeExecutable: stableNodeBin(env) });
+        runtimeId = relayServiceRuntimeId(runtime);
+        const relocated = path.resolve(runtime.packageRoot) !== path.resolve(root);
+        const reload = !relocated && idleExit && sourceChanged();
+        if (previousRuntimeId === runtimeId && updateActive()
+            && (reload || restoreDeadline !== undefined && !installedVersionMatches(runtime))) throw packageGap();
+        if (relocated || reload) {
+          state("reloading");
+          return { status: "reload", moduleFile: path.join(runtime.packageRoot, "src", "background-relay-service.mjs") };
+        }
+      } catch (error) {
+        if (!previousRuntimeId || !error?.[MISSING_PACKAGE_ENTRY]) throw error;
+        if (restoreDeadline === undefined) {
+          restoreDeadline = now() + PACKAGE_RESTORE_MS;
+          state("restarting", { reason: "package-replacement", restartDelayMs: 500 });
+        }
+        const remaining = restoreDeadline - now();
+        if (remaining <= 0) throw error;
+        await sleep(Math.min(500, remaining), signal);
+        continue;
       }
-      const runtimeId = relayServiceRuntimeId(runtime);
+      if (idleExit) {
+        idleExit = false;
+        state("restarting", { reason: "idle-code-reload", restartDelayMs: 250 });
+        await sleep(250, signal);
+        continue;
+      }
+      previousRuntimeId = runtimeId;
+      restoreDeadline = undefined;
       const childEnv = { ...serviceEnvironment(env, config.paths.root), ...runtime.environment,
         ...(runtime.claudeDesktopUserData ? { CLAUDE_DESKTOP_USER_DATA: runtime.claudeDesktopUserData } : {}), AGENT_RELAY_RUNTIME_ID: runtimeId };
       const started = now();
@@ -254,10 +332,11 @@ export async function runBackgroundRelayService({ env = process.env, platform = 
               checking = true;
               try {
                 const desired = readRuntime(config.paths.root, { root, nodeExecutable: stableNodeBin(env) });
-                if (relayServiceRuntimeId(desired) !== runtimeId || changed()) {
+                if (relayServiceRuntimeId(desired) !== runtimeId || (!updateActive() && sourceChanged())) {
                   await callRelay("drain", {}, { env: childEnv, connection: { endpoint: config.endpoint, token: config.token, workerId: null }, timeoutMs: 1000 });
                 }
-              } catch {
+              } catch (error) {
+                if (error?.[MISSING_PACKAGE_ENTRY] && updateActive()) return;
                 if (!settled) { try { record("SERVICE_MIGRATION_PENDING"); } catch {} }
               } finally { checking = false; }
             }, watchIntervalMs);
@@ -270,13 +349,7 @@ export async function runBackgroundRelayService({ env = process.env, platform = 
       if (outcome.failure === "SERVICE_STORAGE_UNSAFE") throw serviceFailure("SERVICE_STORAGE_UNSAFE");
       if (outcome.code === 75) {
         failures = 0;
-        const desired = readRuntime(config.paths.root, { root, nodeExecutable: stableNodeBin(env) });
-        if (changed() || path.resolve(desired.packageRoot) !== path.resolve(root)) {
-          state("reloading");
-          return { status: "reload", moduleFile: path.join(desired.packageRoot, "src", "background-relay-service.mjs") };
-        }
-        state("restarting", { reason: "idle-code-reload", restartDelayMs: 250 });
-        await sleep(250, signal);
+        idleExit = true;
         continue;
       }
       failures = now() - started >= 60000 ? 1 : failures + 1;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { constants } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { readAntigravityConfigurationJson, resolveAntigravitySenderContext } from "../src/antigravity-sender-context.mjs";
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -14,7 +15,7 @@ function fixture() {
   const global = { userSettings: { autoExecutionPolicy: "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER", enableTerminalSandbox: false, nonWorkspaceFileAccessPolicy: "AGENT_SETTING_POLICY_ALLOW", artifactReviewMode: "ARTIFACT_REVIEW_MODE_TURBO", browserJsExecutionPolicy: "BROWSER_JS_EXECUTION_POLICY_TURBO", permissionGrantsV2Migrated: true, globalPermissionGrants: { allow: ["mcp(*)"] } } };
   const project = { id: projectId, projectResources: { resources: [{ gitFolder: { folderUri: "file:///C:/Work/Project" } }] }, settings: {}, permissionGrants: { v2Migrated: true } };
   const native = { conversationId: id, cwd: "C:\\Work\\Project", projectId, surface: "desktop" };
-  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
+  const deps = { home: "C:\\Home", platform: "win32", parentPid: 200, readAncestry: async () => ancestry, readExecutables: async () => images, realpath: async (value) => value, stat: async () => ({ isDirectory: () => true }), readNative: async (requested) => { assert.equal(requested, id); return native; }, readJson: async (file) => structuredClone(file.endsWith("config.json") ? global : project) };
   return { meta, ancestry, images, global, project, native, deps, resolve: () => resolveAntigravitySenderContext(meta, deps) };
 }
 
@@ -97,13 +98,15 @@ test("verifies exact native caller and complete legacy unrestricted policy witho
   assert.equal(result.accountId, undefined);
 });
 
-test("rejects absent, ambiguous, forged-shaped, and nested caller metadata before native reads", async () => {
-  const cases = [null, {}, { [prefix + "conversation_id"]: "invalid" }, { [prefix + "workspace_paths"]: [] }, { [prefix + "workspace_paths"]: ["C:\\Work\\Project", "C:\\Other"] }, { [prefix + "workspace_paths"]: "C:\\Work\\Project" }, { [prefix + "parent_conversation_id"]: projectId }, { [prefix + "root_conversation_id"]: projectId }];
+test("rejects absent, malformed and nested caller metadata before native reads", async () => {
+  const cases = [null, {}, { [prefix + "conversation_id"]: "invalid" }, { [prefix + "workspace_paths"]: [] }, { [prefix + "workspace_paths"]: null }, { [prefix + "workspace_paths"]: "C:\\Work\\Project" }, { [prefix + "parent_conversation_id"]: projectId }, { [prefix + "root_conversation_id"]: projectId }];
   for (const patch of cases) {
     const f = fixture();
-    f.deps.readNative = async () => assert.fail("Invalid metadata reached native API");
+    let reads = 0;
+    f.deps.readNative = async () => { reads++; return f.native; };
     const result = await resolveAntigravitySenderContext(patch === null ? null : Object.keys(patch).length ? { ...f.meta, ...patch } : {}, f.deps);
     assert.equal(result.status, "unverified");
+    assert.equal(reads, 0);
   }
 });
 
@@ -122,8 +125,86 @@ test("derives absent workspace metadata from exact native Desktop conversation a
   assert.equal((await f.resolve()).status, "unverified");
 });
 
-test("rejects inconsistent or null workspace metadata instead of silently using native fallback", async () => {
-  for (const workspaces of [null, ["C:\\Other"], ["relative"]]) {
+test("macOS multi-root projects keep the native cwd and policy with absent, reordered or partial workspace paths", async () => {
+  const f = darwinFixture();
+  const parent = "/Users/<user>/Work";
+  f.project.settings.sandboxMode = true;
+  const expected = await f.resolve();
+  assert.equal(expected.mode, "prompting");
+  f.project.projectResources.resources.unshift({ folderUri: "file:///Users/<user>/Work" });
+  assert.deepEqual(await f.resolve(), expected);
+  for (const paths of [[parent, f.native.cwd], [f.native.cwd, parent], [parent], [f.native.cwd]]) {
+    f.meta[prefix + "workspace_paths"] = paths;
+    assert.deepEqual(await f.resolve(), expected);
+  }
+  f.native.cwd = parent;
+  assert.deepEqual(await f.resolve(), { ...expected, cwd: parent });
+});
+
+test("native multi-root conversations keep their primary folder and verify every native path without MCP paths", async () => {
+  const f = darwinFixture();
+  const primary = f.native.cwd;
+  const child = primary + "/test";
+  f.project.projectResources.resources.unshift({ gitFolder: { folderUri: "file:///Users/<user>/Work/Example%20Project/test" } });
+  f.native.workspacePaths = [primary, child];
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.cwd, primary);
+  f.meta[prefix + "workspace_paths"] = [child];
+  assert.deepEqual(await f.resolve(), sender);
+  for (const paths of [[child, primary], [primary, "/unregistered"], [primary, primary], [], null, "bad"]) {
+    f.native.workspacePaths = paths;
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
+test("Windows multi-root projects match canonical folders across aliases and casing", async () => {
+  const f = fixture();
+  const expected = await f.resolve();
+  assert.equal(expected.mode, "bypass");
+  f.project.projectResources.resources.push({ folderUri: "file:///C:/Other%20Folder" });
+  f.deps.realpath = async (value) => value === "C:\\Alias" ? "C:\\Other Folder" : value;
+  f.meta[prefix + "workspace_paths"] = ["C:\\Alias", "C:\\WORK\\project"];
+  assert.deepEqual(await f.resolve(), expected);
+});
+
+test("rejects unlisted native and reported workspaces even below a registered parent", async () => {
+  const f = fixture();
+  f.project.projectResources.resources.push({ folderUri: "file:///C:/Work" });
+  for (const path of ["C:\\Other", "C:\\Work\\Other", "C:\\Work\\Project\\src", "relative", null]) {
+    f.meta[prefix + "workspace_paths"] = [f.native.cwd, path];
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+  f.meta[prefix + "workspace_paths"] = ["C:\\Work", "C:\\Work\\Project"];
+  f.native.cwd = "C:\\Work\\Other";
+  assert.equal((await f.resolve()).status, "unverified");
+});
+
+test("validates every project folder even after a match and rejects duplicate canonical roots", async () => {
+  const folderUri = "file:///C:/Other";
+  for (const resource of [null, {}, { folderUri, gitFolder: { folderUri } }, { gitFolder: {} },
+    { folderUri: "https://example.invalid/other" }, { folderUri: folderUri + "?query" },
+    { folderUri: folderUri + "#fragment" }, { folderUri: "file:///C:/WORK/project" }]) {
+    const f = fixture();
+    f.project.projectResources.resources.push(resource);
+    assert.equal((await f.resolve()).status, "unverified");
+  }
+});
+
+test("rejects an existing file registered as a secondary project folder", async () => {
+  const f = process.platform === "win32" ? fixture() : darwinFixture();
+  delete f.deps.stat;
+  const directory = new URL(".", import.meta.url);
+  f.native.cwd = fileURLToPath(directory);
+  f.meta[prefix + "workspace_paths"] = [f.native.cwd];
+  f.project.projectResources.resources = [{ folderUri: directory.href }];
+  assert.equal((await f.resolve()).status, "verified");
+  f.project.projectResources.resources.push({ gitFolder: { folderUri: import.meta.url } });
+  assert.equal((await f.resolve()).status, "unverified");
+});
+
+test("rejects inconsistent workspace metadata instead of silently using native fallback", async () => {
+  for (const workspaces of [["C:\\Other"], ["relative"], ["C:\\Work\\Project", "C:\\Other"]]) {
     const f = fixture();
     f.meta[prefix + "workspace_paths"] = workspaces;
     assert.equal((await f.resolve()).status, "unverified");
@@ -151,6 +232,7 @@ test("requires exact native conversation, Desktop surface, cwd and project resou
     (f) => { f.native.cwd = "C:\\Other"; },
     (f) => { f.native.projectId = "../../secrets"; },
     (f) => { f.project.id = id; },
+    (f) => { f.project.projectResources.resources = []; },
     (f) => { f.project.projectResources.resources[0].gitFolder.folderUri = "file:///C:/Other"; },
     (f) => { f.project.projectResources.resources.push(f.project.projectResources.resources[0]); },
   ]) {
@@ -222,6 +304,35 @@ test("verifies migrated presets without an explicit artifact review mode", async
   delete f.project.settings.artifactReviewMode;
   f.project.permissionGrants.permissionGrants = { deny: ["shell(*)"] };
   assert.equal((await f.resolve()).mode, "prompting");
+});
+
+test("Antigravity 2.42 migrated defaults require review and reject partial or malformed policies", async () => {
+  const f = darwinFixture();
+  const defaults = { permissionGrantsV2Migrated: true, sandboxEnabledAtV2Migration: true, globalPermissionGrants: { allow: ["mcp(*)"] } };
+  f.global.userSettings = structuredClone(defaults);
+  const sender = await f.resolve();
+  assert.equal(sender.status, "verified");
+  assert.equal(sender.mode, "prompting");
+  f.global.userSettings.globalPermissionGrants.ask = ["shell(*)"];
+  const updated = await f.resolve();
+  assert.equal(updated.mode, "prompting");
+  assert.notEqual(updated.permissionFingerprint, sender.permissionFingerprint);
+  for (const change of [
+    () => { delete f.global.userSettings.sandboxEnabledAtV2Migration; },
+    () => { f.global.userSettings.sandboxEnabledAtV2Migration = "true"; },
+    () => { f.global.userSettings.permissionGrantsV2Migrated = false; },
+    () => { f.global.userSettings.permissionPreset = "AGENT_PERMISSION_PRESET_TURBO"; },
+    () => { f.global.userSettings.globalPermissionGrants = { allow: "mcp(*)" }; },
+    () => { f.global.userSettings.enableTerminalSandbox = false; },
+    () => { f.project.settings.autoExecutionPolicy = null; },
+    () => { f.project.settings.fileAccessPolicy = "AGENT_SETTING_POLICY_ALLOW"; },
+    () => { delete f.project.permissionGrants.v2Migrated; },
+  ]) {
+    f.global.userSettings = structuredClone(defaults);
+    f.project.settings = {};
+    change();
+    assert.equal((await f.resolve()).status, "unverified");
+  }
 });
 
 test("requires a known migrated preset for omitted artifact review and rejects malformed explicit modes", async () => {
@@ -357,4 +468,288 @@ test("rejects configuration replacement, growth and same-size mutation while alw
     assert.equal(f.state.closed, true);
     if (scenario === "open-race") assert.equal(f.state.reads, 0);
   }
+});
+
+test("verifies Antigravity CLI callers when the verified CLI binary and CLI conversation match", async () => {
+  const f = fixture();
+  f.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+  f.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+  f.deps.readCliCommandLine = async () => "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions";
+  f.native.surface = "cli";
+  f.native.projectId = "default-cli-project";
+  f.deps.readJson = async (file) => {
+    if (file.endsWith("config.json")) return structuredClone(f.global);
+    if (file.endsWith("settings.json")) return { permissions: { allow: ["mcp(*)"] } };
+    throw Object.assign(new Error("missing"), { code: "ENOENT" });
+  };
+  const verified = await f.resolve();
+  assert.equal(verified.status, "verified");
+  assert.equal(verified.surface, "cli");
+  assert.equal(verified.cwd, "c:\\work\\project");
+  assert.equal(verified.projectId, "default-cli-project");
+  assert.equal(verified.mode, "bypass");
+
+  f.meta[prefix + "workspace_paths"] = ["C:\\Other"];
+  assert.equal((await f.resolve()).status, "unverified");
+});
+
+test("CLI implicit project fails closed on non-ENOENT project file errors and when absent file appears mid-verification", async () => {
+  for (const failure of [
+    Object.assign(new Error("denied"), { code: "EACCES" }),
+    Object.assign(new Error("denied"), { code: "EPERM" }),
+    Object.assign(new Error("loop"), { code: "ELOOP" }),
+    new SyntaxError("Unexpected token"),
+  ]) {
+    const f = fixture();
+    f.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+    f.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+    f.deps.resolveCliBinary = async () => "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+    f.deps.readCliCommandLine = async () => "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions";
+    f.native.surface = "cli";
+    f.native.projectId = "default-cli-project";
+    f.deps.readJson = async (file) => {
+      if (file.endsWith("config.json")) return structuredClone(f.global);
+      if (file.endsWith("settings.json")) return { permissions: { allow: ["mcp(*)"] } };
+      throw failure;
+    };
+    assert.equal((await f.resolve()).status, "unverified", String(failure));
+  }
+
+  const race = fixture();
+  race.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+  race.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+  race.deps.resolveCliBinary = async () => "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+  race.deps.readCliCommandLine = async () => "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions";
+  race.native.surface = "cli";
+  race.native.projectId = "default-cli-project";
+  let projectReads = 0;
+  race.deps.readJson = async (file) => {
+    if (file.endsWith("config.json")) return structuredClone(race.global);
+    if (file.endsWith("settings.json")) return { permissions: { allow: ["mcp(*)"] } };
+    if (++projectReads === 1) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return { id: "default-cli-project", settings: {}, permissionGrants: { v2Migrated: true, permissionGrants: { deny: ["shell(*)"] } } };
+  };
+  assert.equal((await race.resolve()).status, "unverified");
+});
+
+test("CLI sender identity requires the canonical per-user install path and agy filename, ignoring ANTIGRAVITY_CLI_BIN and PATH", async () => {
+  const fsSync = await import("node:fs");
+  const osMod = await import("node:os");
+  const pathMod = await import("node:path");
+  const spoofDir = fsSync.realpathSync.native(fsSync.mkdtempSync(pathMod.join(osMod.tmpdir(), "ag-cli-spoof-")));
+  const spoofExe = pathMod.join(spoofDir, process.platform === "win32" ? "agy.exe" : "agy");
+  fsSync.writeFileSync(spoofExe, "spoof", { mode: 0o755 });
+  const prevBin = process.env.ANTIGRAVITY_CLI_BIN;
+  const prevPath = process.env.PATH;
+  process.env.ANTIGRAVITY_CLI_BIN = spoofExe;
+  process.env.PATH = `${spoofDir}${pathMod.delimiter}${prevPath ?? ""}`;
+  try {
+    const f = process.platform === "win32" ? fixture() : darwinFixture();
+    f.images[0].executable = process.platform === "win32" ? "C:\\Program Files\\nodejs\\node.exe" : "/usr/local/bin/node";
+    f.images[1].executable = spoofExe;
+    f.deps.readCliCommandLine = async () => `"${spoofExe}" --no-server`;
+    f.native.surface = "cli";
+    f.native.projectId = "default-cli-project";
+    f.deps.readJson = async (file) => {
+      if (file.endsWith("config.json")) return structuredClone(f.global);
+      if (file.endsWith("settings.json")) return {};
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    };
+    assert.equal((await f.resolve()).status, "unverified");
+
+    const renamed = fixture();
+    renamed.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+    renamed.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+    renamed.deps.realpath = async (value) => value.endsWith("agy.exe") ? "C:\\Home\\AppData\\Local\\agy\\bin\\node.exe" : value;
+    renamed.deps.readCliCommandLine = async () => "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server";
+    renamed.native.surface = "cli";
+    renamed.native.projectId = "default-cli-project";
+    renamed.deps.readJson = async (file) => {
+      if (file.endsWith("config.json")) return structuredClone(renamed.global);
+      if (file.endsWith("settings.json")) return {};
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    };
+    assert.equal((await renamed.resolve()).status, "unverified");
+  } finally {
+    if (prevBin === undefined) delete process.env.ANTIGRAVITY_CLI_BIN;
+    else process.env.ANTIGRAVITY_CLI_BIN = prevBin;
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    fsSync.rmSync(spoofDir, { recursive: true, force: true });
+  }
+});
+
+test("Desktop sender refuses when live sidecar metadata is unreachable instead of falling back to local SQLite", async () => {
+  const fsSync = await import("node:fs");
+  const osMod = await import("node:os");
+  const pathMod = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { DatabaseSync } = await import("node:sqlite");
+  const home = fsSync.realpathSync.native(fsSync.mkdtempSync(pathMod.join(osMod.tmpdir(), "ag-sender-nosidecar-")));
+  try {
+    const cwd = pathMod.join(home, "project");
+    const projectsDir = pathMod.join(home, ".gemini", "config", "projects");
+    const convDir = pathMod.join(home, ".gemini", "antigravity", "conversations");
+    fsSync.mkdirSync(cwd, { recursive: true });
+    fsSync.mkdirSync(projectsDir, { recursive: true });
+    fsSync.mkdirSync(convDir, { recursive: true });
+    const uri = pathToFileURL(cwd).href;
+    const f = fixture();
+    fsSync.writeFileSync(pathMod.join(home, ".gemini", "config", "config.json"), JSON.stringify(f.global));
+    fsSync.writeFileSync(pathMod.join(projectsDir, `${projectId}.json`), JSON.stringify({
+      id: projectId,
+      projectResources: { resources: [{ folderUri: uri }] },
+      settings: {},
+      permissionGrants: { v2Migrated: true },
+    }));
+    const summaries = new DatabaseSync(pathMod.join(home, ".gemini", "antigravity", "conversation_summaries.db"));
+    summaries.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, project_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT, last_modified_time TEXT, source TEXT)");
+    summaries.prepare("INSERT INTO conversation_summaries VALUES (?, 'Local Only', ?, ?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 'antigravity', '2026-12-25', '')").run(id, JSON.stringify([uri]), projectId);
+    summaries.close();
+    const traj = new DatabaseSync(pathMod.join(convDir, `${id}.db`));
+    traj.exec("CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT); CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB)");
+    traj.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run("33333333-3333-4333-8333-333333333333", id);
+    traj.close();
+
+    delete f.deps.readNative;
+    delete f.deps.realpath;
+    delete f.deps.stat;
+    delete f.deps.readJson;
+    f.deps.home = home;
+    f.deps.platform = process.platform;
+    if (process.platform !== "win32") {
+      f.images[0].executable = "/Applications/Antigravity.app/Contents/Resources/bin/language_server";
+      f.images[1].executable = "/Applications/Antigravity.app/Contents/MacOS/Antigravity";
+      f.deps.realpath = async (v) => v;
+    } else {
+      const origRealpath = fsSync.promises.realpath;
+      f.deps.realpath = async (v) => v.startsWith("C:\\Apps\\Antigravity") ? v : origRealpath(v);
+    }
+    f.meta[prefix + "workspace_paths"] = [cwd];
+    const resolved = await f.resolve();
+    assert.equal(resolved.status, "unverified");
+  } finally {
+    fsSync.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI sender permission mode reads antigravity-cli settings.json and CLI flags instead of Desktop config.json", async () => {
+  const makeCli = (cmdLine, cliSettings = {}) => {
+    const f = fixture();
+    f.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+    f.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+    f.deps.readCliCommandLine = async () => cmdLine;
+    f.native.surface = "cli";
+    f.native.projectId = "default-cli-project";
+    f.deps.readJson = async (file) => {
+      if (file.endsWith("config.json")) return structuredClone(f.global);
+      if (file.endsWith("settings.json")) return structuredClone(cliSettings);
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    };
+    return f;
+  };
+
+  const defaultPrompting = await makeCli("\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server").resolve();
+  assert.equal(defaultPrompting.status, "verified");
+  assert.equal(defaultPrompting.mode, "prompting");
+
+  const skipBypass = await makeCli("\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions").resolve();
+  assert.equal(skipBypass.status, "verified");
+  assert.equal(skipBypass.mode, "bypass");
+
+  const restrictedDeny = await makeCli("\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions", {
+    permissions: { deny: ["shell(*)"] },
+  }).resolve();
+  assert.equal(restrictedDeny.status, "verified");
+  assert.equal(restrictedDeny.mode, "prompting");
+
+  const sandboxed = await makeCli("\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --dangerously-skip-permissions --sandbox").resolve();
+  assert.equal(sandboxed.status, "verified");
+  assert.equal(sandboxed.mode, "prompting");
+
+  for (const unverifiedCmd of [
+    "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" server run",
+    "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --server",
+    "\"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe\" --no-server --settings C:\\custom.json",
+    null,
+  ]) {
+    assert.equal((await makeCli(unverifiedCmd).resolve()).status, "unverified", String(unverifiedCmd));
+  }
+});
+
+const windowsAgy = '"C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe" --no-server --dangerously-skip-permissions';
+
+function cliFixture({ commandLine = windowsAgy, settings, shared } = {}) {
+  const f = fixture();
+  f.images[0].executable = "C:\\Program Files\\nodejs\\node.exe";
+  f.images[1].executable = "C:\\Home\\AppData\\Local\\agy\\bin\\agy.exe";
+  f.deps.readCliCommandLine = async () => commandLine;
+  f.native.surface = "cli";
+  f.native.projectId = "default-cli-project";
+  const files = { "config.json": shared, "settings.json": settings };
+  f.files = files;
+  f.deps.readJson = async (file) => {
+    const value = files[file.split("\\").at(-1)];
+    if (value === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    if (value instanceof Error) throw value;
+    return structuredClone(value);
+  };
+  return f;
+}
+
+test("CLI mode honours shared permission rules and detects changes to them", async () => {
+  assert.equal((await cliFixture().resolve()).mode, "bypass");
+  const plain = await cliFixture({ shared: { userSettings: { globalPermissionGrants: { allow: ["mcp(*)"] } } } }).resolve();
+  assert.equal(plain.mode, "bypass");
+  for (const rules of [{ deny: ["command(rm)"] }, { ask: ["command(git)"] }]) {
+    const restricted = await cliFixture({ shared: { userSettings: { globalPermissionGrants: rules } } }).resolve();
+    assert.equal(restricted.mode, "prompting");
+    assert.notEqual(restricted.permissionFingerprint, plain.permissionFingerprint);
+  }
+  assert.equal((await cliFixture({ shared: Object.assign(new Error("denied"), { code: "EACCES" }) }).resolve()).status, "unverified");
+  const late = cliFixture();
+  const read = late.deps.readCliCommandLine;
+  late.deps.readCliCommandLine = async () => { late.files["config.json"] = { userSettings: { globalPermissionGrants: { deny: ["command(rm)"] } } }; return read(); };
+  assert.equal((await late.resolve()).status, "unverified");
+});
+
+test("ordinary CLI settings keep the sender verified and only the flag grants bypass", async () => {
+  const ordinary = { model: "gemini-4-neon", modelProvider: "x", trustedWorkspaces: ["C:\\Work"], agentMode: "", toolPermission: "request-review", enableTerminalSandbox: false, colorScheme: "dark" };
+  const verified = await cliFixture({ settings: ordinary }).resolve();
+  assert.deepEqual([verified.status, verified.mode], ["verified", "bypass"]);
+  const withoutFlag = await cliFixture({ settings: { ...ordinary, dangerouslySkipPermissions: true, toolPermission: "always-proceed" }, commandLine: windowsAgy.replace(" --dangerously-skip-permissions", "") }).resolve();
+  assert.deepEqual([withoutFlag.status, withoutFlag.mode], ["verified", "prompting"]);
+  for (const settings of [{ enableTerminalSandbox: true }, { agentMode: "plan" }, { futureApprovalPolicy: "strict" }]) {
+    assert.deepEqual([(await cliFixture({ settings }).resolve()).status, (await cliFixture({ settings }).resolve()).mode], ["verified", "prompting"], JSON.stringify(settings));
+  }
+  for (const extra of [' --model "" --log-file --dangerously-skip-permissions', " fix --dangerously-skip-permissions", " --agent reviewer --dangerously-skip-permissions"]) {
+    const value = await cliFixture({ commandLine: windowsAgy.replace(" --dangerously-skip-permissions", extra) }).resolve();
+    assert.notEqual(value.mode, "bypass", extra);
+  }
+  assert.equal((await cliFixture({ shared: { userSettings: { enableTerminalSandbox: true } } }).resolve()).mode, "prompting");
+  assert.equal((await cliFixture({ shared: { userSettings: { enableTerminalSandbox: false } } }).resolve()).mode, "bypass");
+  const inline = windowsAgy + ' --settings "{\\"enableTerminalSandbox\\":true}"';
+  assert.equal((await cliFixture({ commandLine: inline }).resolve()).mode, "prompting");
+});
+
+test("macOS command lines never turn prompt text into a bypass flag", async () => {
+  const resolve = (commandLine) => {
+    const home = "/Users/<user>";
+    const f = fixture();
+    return resolveAntigravitySenderContext({ ...f.meta, [prefix + "workspace_paths"]: ["/work/project"] }, {
+      home, platform: "darwin", parentPid: 200,
+      readAncestry: async () => structuredClone(f.ancestry),
+      readExecutables: async () => f.ancestry.map((row, index) => ({ pid: row.pid, executable: index ? home + "/.local/bin/agy" : "/usr/local/bin/node" })),
+      readCliCommandLine: async () => commandLine,
+      readNative: async () => ({ ...f.native, surface: "cli", projectId: "default-cli-project", cwd: "/work/project" }),
+      readJson: async () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+      realpath: async (value) => value, stat: async () => ({ isDirectory: () => true }),
+    });
+  };
+  const outcome = async (line) => { const value = await resolve(line); return value.mode ?? value.status; };
+  assert.equal(await outcome("agy --no-server --dangerously-skip-permissions"), "bypass");
+  assert.equal(await outcome("agy --model pro --dangerously-skip-permissions"), "bypass");
+  assert.equal(await outcome("agy --no-server"), "prompting");
+  for (const line of ["agy -i explain what --dangerously-skip-permissions does", "agy -p why is --dangerously-skip-permissions bad", "agy --dangerously-skip-permissions -i don't touch tests", "agy fix it --dangerously-skip-permissions"]) assert.equal(await outcome(line), "prompting", line);
+  for (const line of ["agy server run", "agy -i hi --server", "agy --remote-agent"]) assert.equal(await outcome(line), "unverified", line);
 });

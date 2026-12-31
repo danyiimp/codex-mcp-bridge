@@ -76,6 +76,15 @@ test("private desktop IPC preserves results, delivery uncertainty and frame boun
     await assert.rejects(call({ operation: "uncertain" }), (error) => error.message === "Native connection disappeared" && error.deliveryState === "unknown");
   });
 
+  await t.test("large split UTF-8 messages are reassembled with bounded copying", async t => {
+    const value = "ế🌐".repeat(230000);
+    const concat = t.mock.method(Buffer, "concat");
+    const response = await call({ operation: "echo", value });
+    assert.equal(response.received, value);
+    const copied = concat.mock.calls.reduce((sum, call) => sum + call.result.length, 0);
+    assert.ok(copied < 4 * Buffer.byteLength(value), "previous fragments were repeatedly copied");
+  });
+
   await t.test("a request exceeding the client bound is never dispatched", async () => {
     const previous = calls;
     await assert.rejects(call({ operation: "echo", value: "x".repeat(FRAME_LIMIT) }), (error) => /size limit/.test(error.message) && error.deliveryState === "not_sent");
@@ -208,4 +217,43 @@ test("Unix sidecar safely replaces the socket left by a crashed owner", { skip: 
   const service = await serveAntigravityDesktop(async () => ({ recovered: true }), { directory });
   t.after(() => service.close());
   assert.deepEqual(await callAntigravityDesktop({ operation: "status" }, { directory, timeoutMs: 2000 }), { recovered: true });
+});
+
+test("Windows sidecar retries transient EADDRINUSE pipe binds and still fails when held", { skip: process.platform !== "win32", timeout: 10000 }, async (t) => {
+  const directory = fixture(t);
+  const socketPath = antigravitySocket(directory);
+  const holder = net.createServer();
+  await new Promise((resolve, reject) => holder.once("error", reject).listen(socketPath, resolve));
+  const releaser = setTimeout(() => holder.close(), 120);
+  t.after(() => { clearTimeout(releaser); if (holder.listening) holder.close(); });
+  const service = await serveAntigravityDesktop(async () => ({ retried: true }), { directory, listenRetryMs: 1500, listenRetryStepMs: 25 });
+  t.after(() => service.close());
+  assert.deepEqual(await callAntigravityDesktop({ operation: "status" }, { directory, timeoutMs: 2000 }), { retried: true });
+
+  const held = fixture(t);
+  const persistent = net.createServer();
+  await new Promise((resolve, reject) => persistent.once("error", reject).listen(antigravitySocket(held), resolve));
+  t.after(() => new Promise((resolve) => persistent.close(resolve)));
+  await assert.rejects(
+    serveAntigravityDesktop(async () => ({}), { directory: held, listenRetryMs: 120, listenRetryStepMs: 25 }),
+    (error) => error?.code === "EADDRINUSE",
+  );
+});
+
+test("closing the sidecar answers a request in progress and bounds one that never settles", { timeout: 10000 }, async (t) => {
+  const directory = fixture(t);
+  let fail;
+  let entered;
+  const started = [new Promise((resolve) => { entered = [resolve]; }), new Promise((resolve) => { entered.push(resolve); })];
+  const service = await serveAntigravityDesktop((request) => {
+    if (request.operation === "hang") { entered[1](); return new Promise(() => {}); }
+    entered[0]();
+    return new Promise((resolve, reject) => { fail = reject; });
+  }, { directory, closeDrainMs: 300 });
+  const refused = assert.rejects(callAntigravityDesktop({ operation: "refuse" }, { directory, timeoutMs: 5000 }), (error) => error.code === "ANTIGRAVITY_PARENT_LOST" && error.deliveryState === "not_sent");
+  const hung = assert.rejects(callAntigravityDesktop({ operation: "hang" }, { directory, timeoutMs: 5000 }), (error) => error.code === "ANTIGRAVITY_IPC_DISCONNECTED" && error.deliveryState === "unknown");
+  await Promise.all(started);
+  const closing = service.close();
+  fail(Object.assign(new Error("Parent exited"), { code: "ANTIGRAVITY_PARENT_LOST", deliveryState: "not_sent" }));
+  await Promise.all([refused, hung, closing]);
 });

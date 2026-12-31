@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { lstatWithDevice, storagePath } from "./file-identity.mjs";
 import * as fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -15,6 +16,8 @@ import { NativeDesktopRelay, resolveRelayThreadId } from "./native-relay.mjs";
 import { createNativeScopeAuthorizer } from "./native-relay-companion.mjs";
 import { assertAccountIdentity, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
+import { replaceFile } from "./file-replace.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 
 exitForVersionRequest(import.meta.url);
 
@@ -49,7 +52,7 @@ export function validateSitesConfig(value, { allowLoopback = false } = {}) {
 }
 
 async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
-  const info = await fs.lstat(file, { bigint: true });
+  const info = await lstatWithDevice(file, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > BigInt(maxBytes)) throw new Error("Private connector file is unsafe or oversized");
   const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
@@ -65,7 +68,7 @@ async function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
       offset += bytesRead;
     }
     const after = await handle.stat({ bigint: true });
-    const entry = await fs.lstat(file, { bigint: true });
+    const entry = await lstatWithDevice(file, { bigint: true });
     if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1n || !matches(current, after) || !matches(after, entry)) throw new Error("Private connector file changed during access");
     return JSON.parse(data.toString("utf8"));
   } catch (error) {
@@ -80,7 +83,7 @@ export async function loadSitesConfig(file, options) {
 }
 
 export function defaultSitesConfigPath(env = process.env) {
-  return path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "sites-bridge", "connector.json");
+  return storagePath("sites-bridge/connector.json", env.CODEX_HOME ?? path.join(os.homedir(), ".codex"));
 }
 
 async function protectPrivatePath(target, directory = false) {
@@ -93,33 +96,54 @@ async function protectPrivatePath(target, directory = false) {
   await run(path.win32.join(system32, "icacls.exe"), [target, "/inheritance:r", "/grant:r", `*${sid}:${directory ? "(OI)(CI)" : ""}(F)`], { windowsHide: true });
 }
 
+export function pairingConfirmation(connectorToken) {
+  const digits = createHash("sha256").update(connectorToken).digest("hex").slice(0, 8).toUpperCase();
+  return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+}
+
 export async function pairSitesConnector({ siteUrl, allowedRoots, configFile = defaultSitesConfigPath(), readAccounts = readBridgeAccounts, fetchImpl = fetch, allowLoopback = false }) {
   if (!path.isAbsolute(configFile)) throw new Error("Pairing configuration path must be absolute");
   const accounts = requireBridgeAccounts(readAccounts());
+  const create = () => validateSitesConfig({ siteUrl, connectorId: randomUUID(), connectorToken: randomBytes(32).toString("base64url"), allowedRoots, accountContext: accounts }, { allowLoopback });
+  const save = async (value, file) => {
+    const handle = await fs.open(file, "wx", 0o600);
+    try { await handle.writeFile(JSON.stringify(value, null, 2)); await handle.sync(); } finally { await handle.close(); }
+    await protectPrivatePath(file);
+  };
+  const start = (value) => new SitesConnector({ config: value, fetchImpl }).post("/agent/pair/start", { connectorId: value.connectorId, connectorToken: value.connectorToken });
   let config;
+  let saved = true;
   try {
     config = await loadSitesConfig(configFile, { allowLoopback });
     if (config.siteUrl !== new URL(siteUrl).origin || JSON.stringify(config.allowedRoots) !== JSON.stringify(allowedRoots)) throw new Error("Existing pairing belongs to a different Site or allowed roots; use a separate private config file");
     assertAccountIdentity(config.accountContext, readAccounts());
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
-    config = validateSitesConfig({ siteUrl, connectorId: randomUUID(), connectorToken: randomBytes(32).toString("base64url"), allowedRoots, accountContext: accounts }, { allowLoopback });
+    saved = false;
+    config = create();
     new BridgeSecurityPolicy(sitesHardenedEnv(config));
     const directory = path.dirname(configFile);
     const created = await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     if ((await fs.lstat(directory)).isSymbolicLink()) throw new Error("Pairing configuration directory is unsafe");
     if (created !== undefined) await protectPrivatePath(directory, true);
-    const handle = await fs.open(configFile, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(config, null, 2)); await handle.sync(); } finally { await handle.close(); }
-    await protectPrivatePath(configFile);
+    await save(config, configFile);
   }
-  const client = new SitesConnector({ config, fetchImpl });
-  const paired = await client.post("/agent/pair/start", { connectorId: config.connectorId, connectorToken: config.connectorToken });
+  let paired;
+  try { paired = await start(config); }
+  catch (error) {
+    if (!saved || error.status !== 409) throw error;
+    const replacement = { ...create(), ...(config.serviceToken ? { serviceToken: config.serviceToken } : {}) };
+    paired = await start(replacement);
+    const temporary = `${configFile}.${randomUUID()}.tmp`;
+    try { await save(replacement, temporary); await replaceFile(temporary, configFile); }
+    finally { await fs.rm(temporary, { force: true }); }
+    config = replacement;
+  }
   if (typeof paired.pairingUrl !== "string") throw new Error("Sites did not return a pairing URL");
   const url = new URL(paired.pairingUrl);
   if (url.origin !== config.siteUrl || url.pathname !== "/connect" || url.searchParams.get("code") !== config.connectorId) throw new Error("Sites returned an unexpected pairing destination");
   assertAccountIdentity(config.accountContext, readAccounts());
-  return { config, configFile, pairingUrl: url.href };
+  return { config, configFile, pairingUrl: url.href, confirmation: pairingConfirmation(config.connectorToken) };
 }
 
 export function validateSitesJob(value, { requireExpiry = false } = {}) {
@@ -133,7 +157,7 @@ export function validateSitesJob(value, { requireExpiry = false } = {}) {
 }
 
 export function sitesHardenedEnv(config, env = process.env) {
-  return { ...env, CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_PATH_MAP: "", CODEX_BRIDGE_ALLOWED_THREADS: "", CODEX_BRIDGE_ALLOWED_ROOTS: config.allowedRoots.join(path.delimiter) };
+  return { ...env, CODEX_BRIDGE_HARDENED: "1", CODEX_BRIDGE_DESKTOP_TASKS: "1", CODEX_BRIDGE_THREAD_POLICY: "roots", CODEX_BRIDGE_REMAP: "0", CODEX_BRIDGE_AUTOSTART: "0", CODEX_BRIDGE_PATH_MAP: "", CODEX_BRIDGE_ALLOWED_THREADS: "", CODEX_BRIDGE_PROJECT_POLICY: "", CODEX_BRIDGE_ALLOWED_ROOTS: config.allowedRoots.join(path.delimiter) };
 }
 
 export function createSitesDesktopBackend(config, {
@@ -217,24 +241,72 @@ export function createSitesDesktopBackend(config, {
   };
 }
 
+const JOURNAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+function canonicalJob(job) {
+  if (!mutations.has(job.tool)) return job;
+  const requestId = job.arguments.requestId.toLowerCase();
+  return { ...job, requestId, arguments: { ...job.arguments, requestId } };
+}
+
+function checkJournalKey(key) {
+  if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+}
+
 export class SitesOperationJournal {
   constructor({ directory, config }) {
-    this.directory = directory;
+    if (typeof directory !== "string" || !path.isAbsolute(directory)) throw new Error("Connector journal requires an absolute directory");
+    const root = storagePath(directory);
+    if (root === path.parse(root).root) throw new Error("Connector journal requires a dedicated directory");
+    this.directory = root;
+    this.uploaded = new Map();
     this.binding = hash(JSON.stringify([config.siteUrl, config.connectorId, config.accountContext, config.allowedRoots]));
   }
   key(job) { return hash(JSON.stringify([this.binding, mutations.has(job.tool) ? job.arguments.requestId.toLowerCase() : job.id])); }
-  fingerprint(job) { return hash(JSON.stringify([job.tool, job.arguments])); }
+  fingerprint(job) { return hash(JSON.stringify([job.tool, canonicalJob(job).arguments])); }
+  matches(entry, job) {
+    if (entry.fingerprint === this.fingerprint(job)) return true;
+    if (!mutations.has(job.tool)) return false;
+    const original = job.arguments.requestId;
+    const aliases = new Set([job.requestId, original, original.toUpperCase()]);
+    aliases.delete(original.toLowerCase());
+    for (const requestId of aliases) {
+      if (requestId && entry.fingerprint === hash(JSON.stringify([job.tool, { ...job.arguments, requestId }]))) return true;
+    }
+    return false;
+  }
   async prepare() {
-    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const info = await fs.lstat(this.directory);
+    if (!this.identity) await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const info = await fs.lstat(this.directory, { bigint: true });
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Connector journal directory is unsafe");
+    this.identity ??= info;
+    if (this.identity.dev !== info.dev || this.identity.ino !== info.ino || this.identity.birthtimeNs !== info.birthtimeNs) {
+      throw new Error("Connector journal directory changed");
+    }
     this.protection ??= protectPrivatePath(this.directory, true);
     await this.protection;
   }
-  async read(key) {
-    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid journal key");
+  async acquire() {
+    await this.prepare();
+    try { return acquireFileLock(path.join(this.directory, this.binding + ".lock"), { waitMs: 0, protectLiveOwner: true }); }
+    catch (error) { if (error.code === "EEXIST") return null; throw error; }
+  }
+  async dropLeftoverLink(key) {
+    const entry = await fs.lstat(path.join(this.directory, `${key}.json`), { bigint: true });
+    if (entry.nlink === 1n) return;
+    for (const filename of await fs.readdir(this.directory)) {
+      if (!filename.startsWith(`${key}.`) || !filename.endsWith(".tmp")) continue;
+      const temporary = path.join(this.directory, filename);
+      const info = await fs.lstat(temporary, { bigint: true }).catch(() => null);
+      if (info?.dev === entry.dev && info.ino === entry.ino) await fs.rm(temporary, { force: true });
+    }
+  }
+  async read(key, { foreign = false } = {}) {
+    checkJournalKey(key);
     try {
+      await this.dropLeftoverLink(key);
       const entry = await readPrivateJson(path.join(this.directory, `${key}.json`));
+      if (foreign && /^[a-f0-9]{64}$/.test(entry.binding) && entry.binding !== this.binding && entry.key === key) return entry;
       if (entry.binding !== this.binding || entry.key !== key || !["started", "finished"].includes(entry.state) || typeof entry.fingerprint !== "string" || typeof entry.id !== "string") throw new Error("Connector journal identity is invalid");
       return entry;
     } catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -243,29 +315,65 @@ export class SitesOperationJournal {
     await this.prepare();
     const key = this.key(job);
     const entry = { version: 1, key, binding: this.binding, fingerprint: this.fingerprint(job), id: job.id, state: "started", uploaded: false };
-    let handle;
+    const temporary = path.join(this.directory, `${key}.${randomUUID()}.tmp`);
+    const handle = await fs.open(temporary, "wx", 0o600);
     try {
-      handle = await fs.open(path.join(this.directory, `${key}.json`), "wx", 0o600);
-      await handle.writeFile(JSON.stringify(entry));
-      await handle.sync();
+      try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
+      await fs.link(temporary, path.join(this.directory, `${key}.json`));
       return { entry, fresh: true };
-    } catch (error) { if (error.code === "EEXIST") return { entry: await this.read(key), fresh: false }; throw error; }
-    finally { await handle?.close(); }
+    } catch (error) { if (error.code !== "EEXIST") throw error; }
+    finally { await fs.rm(temporary, { force: true }); }
+    return { entry: await this.read(key), fresh: false };
   }
   async save(entry) {
+    checkJournalKey(entry.key);
+    if (entry.binding !== this.binding) throw new Error("Connector journal identity is invalid");
     await this.prepare();
     const temporary = path.join(this.directory, `${entry.key}.${randomUUID()}.tmp`);
+    const pending = path.join(this.directory, `${entry.key}.pending`);
+    const settled = entry.uploaded || entry.uploadConflict;
     const handle = await fs.open(temporary, "wx", 0o600);
-    try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
-    await fs.rename(temporary, path.join(this.directory, `${entry.key}.json`));
+    try {
+      try { await handle.writeFile(JSON.stringify(entry)); await handle.sync(); } finally { await handle.close(); }
+      if (!settled) {
+        try { await fs.writeFile(pending, "", { flag: "wx", mode: 0o600 }); }
+        catch (error) { if (error.code !== "EEXIST") throw error; }
+      }
+      await replaceFile(temporary, path.join(this.directory, `${entry.key}.json`), { maxDelayMs: 120 });
+    } catch (error) {
+      await fs.rm(temporary, { force: true });
+      throw error;
+    }
+    this.uploaded.delete(entry.key + ".json");
+    if (settled) await fs.rm(pending, { force: true });
   }
   async pending() {
     await this.prepare();
     const entries = [];
-    for (const filename of await fs.readdir(this.directory)) {
+    const names = new Set(await fs.readdir(this.directory));
+    const now = Date.now();
+    for (const filename of this.uploaded.keys()) if (!names.has(filename)) this.uploaded.delete(filename);
+    for (const filename of names) {
       if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
-      const entry = await this.read(filename.slice(0, -5));
-      if (!entry.uploaded) entries.push(entry);
+      const marker = filename.slice(0, -5) + ".pending";
+      const expiry = this.uploaded.get(filename);
+      if (expiry === Infinity || expiry > now && !names.has(marker)) continue;
+      const file = path.join(this.directory, filename);
+      let entry;
+      try { entry = await this.read(filename.slice(0, -5), { foreign: true }); }
+      catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        continue;
+      }
+      if (!entry) continue;
+      if (entry.binding !== this.binding) { this.uploaded.set(filename, Infinity); continue; }
+      if (!entry.uploaded && !entry.uploadConflict) { entries.push(entry); continue; }
+      if (names.has(marker)) await fs.rm(path.join(this.directory, marker), { force: true });
+      const expires = (await fs.stat(file)).mtimeMs + JOURNAL_RETENTION_MS;
+      if (now >= expires) {
+        await fs.rm(file, { force: true });
+        this.uploaded.delete(filename);
+      } else this.uploaded.set(filename, expires);
     }
     return entries;
   }
@@ -284,7 +392,8 @@ export class SitesConnector {
       headers: { "Content-Type": "application/json", ...(this.config.serviceToken ? { "OAI-Sites-Authorization": `Bearer ${this.config.serviceToken}` } : {}), Authorization: `Bearer ${this.config.connectorToken}`, "X-Codex-Connector-ID": this.config.connectorId },
       body: encoded,
     });
-    if (!response.ok) throw new Error(`Sites endpoint returned HTTP ${response.status}`);
+    const resultConflict = route === "/agent/result" && response.status === 409;
+    if (!response.ok && !resultConflict) throw Object.assign(new Error(`Sites endpoint returned HTTP ${response.status}`), { status: response.status });
     const chunks = [];
     let bytes = 0;
     if (response.body) {
@@ -299,7 +408,10 @@ export class SitesConnector {
         }
       } finally { reader.releaseLock(); }
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (resultConflict) throw Object.assign(new Error("Sites result upload conflict"), { status: 409, code: value?.code });
+    if (route === "/agent/result" && value?.ok !== true) throw new Error("Sites did not confirm the uploaded result");
+    return value;
   }
   async withHeartbeat(operation) {
     const controller = new AbortController();
@@ -330,8 +442,15 @@ export class SitesConnector {
   }
   async upload(entry) {
     this.backend.checkAccount();
-    await this.post("/agent/result", { id: entry.id, result: entry.result });
-    await this.journal.save({ ...entry, uploaded: true });
+    try { await this.post("/agent/result", { id: entry.id, result: entry.result }); }
+    catch (error) {
+      if (error.status !== 409 || error.code !== "RESULT_CONFLICT") throw error;
+      await this.journal.save({ ...entry, uploaded: false, uploadConflict: true });
+      this.log({ state: "result_conflict", id: entry.id, message: "A different result is already confirmed. Inspect the saved local outcome." });
+      return false;
+    }
+    await this.journal.save({ ...entry, uploaded: true, uploadConflict: false });
+    return true;
   }
   async recover() {
     for (let entry of await this.journal.pending()) {
@@ -343,6 +462,13 @@ export class SitesConnector {
     }
   }
   async step() {
+    this.backend.checkAccount();
+    const owner = await this.journal.acquire();
+    if (!owner) return { state: "busy" };
+    try { return await this.#poll(owner); }
+    finally { owner.release(); }
+  }
+  async #poll(owner) {
     this.backend.checkAccount();
     await this.recover();
     const response = await this.post("/agent/poll", {});
@@ -358,21 +484,25 @@ export class SitesConnector {
       return { state: "blocked" };
     }
     const { entry, fresh } = await this.journal.begin(job);
-    if (!fresh && entry.fingerprint !== this.journal.fingerprint(job)) {
+    if (!fresh && !this.journal.matches(entry, job)) {
       await this.post("/agent/result", { id: job.id, result: failed("blocked", "The requestId belongs to a different operation. No prompt was sent.") });
       return { state: "blocked" };
     }
     return this.withHeartbeat(async (verifyPairing) => {
+      const beforeDispatch = async () => {
+        await verifyPairing();
+        if (!owner.held()) throw new Error("The connector no longer owns the journal");
+      };
       let outcome;
       if (!fresh) outcome = entry.result ?? failed("uncertain", "An earlier connector claimed this request; it will not be replayed.");
       else {
-        try { this.backend.checkAccount(); outcome = await this.backend.execute(job, { beforeDispatch: verifyPairing }); this.backend.checkAccount(); }
+        try { this.backend.checkAccount(); outcome = await this.backend.execute(canonicalJob(job), { beforeDispatch }); this.backend.checkAccount(); }
         catch { outcome = failed(mutations.has(job.tool) ? "uncertain" : "blocked", mutations.has(job.tool) ? "The Desktop operation could not be fully verified. It may have dispatched. Inspect the original task before any further send." : "The Desktop operation is unavailable or blocked by local account/project policy."); }
       }
       if (Buffer.byteLength(JSON.stringify(outcome)) > 90000) outcome = failed("result_too_large", "The operation produced a result larger than the hosted response limit. Inspect the original Desktop task. The operation will not be replayed.");
-      const finished = { ...entry, id: job.id, state: "finished", result: outcome, uploaded: false };
+      const finished = { ...entry, id: job.id, fingerprint: fresh ? entry.fingerprint : this.journal.fingerprint(job), state: "finished", result: outcome, uploaded: false, uploadConflict: false };
       await this.journal.save(finished);
-      await this.upload(finished);
+      if (!await this.upload(finished)) return { state: "result_conflict", id: job.id };
       return { state: outcome.isError ? outcome.structuredContent?.state ?? "blocked" : "completed", id: job.id };
     });
   }
@@ -388,7 +518,7 @@ export class SitesConnector {
 
 export async function runSitesConnector({ configFile, once = false, signal, ...dependencies }) {
   const config = await loadSitesConfig(configFile);
-  const directory = path.dirname(configFile);
+  const directory = await fs.realpath(path.dirname(configFile));
   const receiptDirectory = path.join(directory, "sites-task-receipts");
   await fs.mkdir(receiptDirectory, { recursive: true, mode: 0o700 });
   if ((await fs.lstat(receiptDirectory)).isSymbolicLink()) throw new Error("Sites task receipt directory is unsafe");
@@ -418,7 +548,7 @@ if (process.argv[1] && await fs.realpath(process.argv[1]).catch(() => null) === 
     await (async () => {
       if (flags.has("--pair")) {
         const paired = await pairSitesConnector({ configFile, siteUrl: flags.get("--site"), allowedRoots: flags.get("--roots").split(path.delimiter).filter(Boolean) });
-        process.stderr.write(`[sites-connector] Authorize this device in ChatGPT: ${paired.pairingUrl}\n`);
+        process.stderr.write(`[sites-connector] Authorize this device in ChatGPT: ${paired.pairingUrl}\n[sites-connector] Confirmation code for that page: ${paired.confirmation}\n`);
       }
       await runSitesConnector({ configFile, once: flags.has("--once"), signal: controller.signal });
     })().catch(() => { process.stderr.write("[sites-connector] Startup or polling failed. Check the private configuration, original accounts and native relay.\n"); process.exitCode = 1; });

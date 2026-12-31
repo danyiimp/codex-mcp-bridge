@@ -215,6 +215,74 @@ describe("native Codex response observation", () => {
     assert.equal(result.text, body + citation);
   });
 
+  for (const failed of [false, true]) {
+    it(`correlates a new dispatch followed by three Claude relays: failed=${failed}`, (t) => {
+      const f = fixture(t);
+      const mark = f.capture();
+      const records = f.turn();
+      const relays = [1, 2, 3].map(id => f.turn({ prompt: `[message from Claude session peer-${id}]\n\nReply ${id}` })[2]);
+      if (failed) records.splice(3, 2, { type: "event_msg", payload: { type: "turn_aborted", turn_id: TURN_ID } });
+      records.splice(3, 0, ...relays);
+      f.append(records);
+      for (const result of [f.resolve(mark), f.read(mark)]) {
+        assert.equal(result.status, failed ? "unavailable" : "completed", result.reason);
+        assert.equal(result.text, failed ? "" : "Received safely");
+        if (failed) assert.match(result.reason, /was stopped.*check=lifecycle_failure/);
+      }
+    });
+
+    it(`withholds superseded new dispatches even alongside a relay: failed=${failed}`, (t) => {
+      for (const kind of ["user", "event", "agent", "other_turn"]) {
+        const f = fixture(t);
+        const mark = f.capture();
+        const records = f.turn();
+        const relay = f.turn({ prompt: "[message from Claude session peer]\n\nReply" })[2];
+        const next = {
+          user: { type: "response_item", payload: { type: "message", role: "user", turn_id: TURN_ID } },
+          event: { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID } },
+          agent: f.turn({ prompt: "New instruction quoting [message from Claude session peer]\n\nReply" })[2],
+          other_turn: f.turn({ turnId: EXECUTOR_ID })[0],
+        }[kind];
+        if (failed) records.splice(3, 2, { type: "event_msg", payload: { type: "turn_aborted", turn_id: TURN_ID } });
+        records.splice(3, 0, relay, next);
+        f.append(records);
+        const result = f.read(mark);
+        assert.equal(result.status, "unavailable", kind);
+        assert.match(result.reason, /check=dispatch_superseded/, kind);
+        assert.equal(result.text, "");
+      }
+    });
+  }
+
+  it("does not attribute an earlier failure to a later matching dispatch", (t) => {
+    const f = fixture(t);
+    const mark = f.capture();
+    const records = f.turn();
+    records.splice(2, 0, { type: "event_msg", payload: { type: "turn_failed", turn_id: TURN_ID, error: "usage_limit" } });
+    f.append(records);
+    assert.match(f.read(mark).reason, /check=dispatch_correlation/);
+  });
+
+  for (const variant of ["started_during_inspect", "identical_earlier_dispatch", "intervening_context", "intervening_start"]) {
+    it(`binds an active turn at the verified rollout boundary: ${variant}`, (t) => {
+      const f = fixture(t);
+      const records = f.turn();
+      f.append(records.slice(0, 2));
+      if (variant === "identical_earlier_dispatch") f.append([f.turn()[2]]);
+      if (variant === "intervening_context") f.append(f.turn({ turnId: EXECUTOR_ID }).slice(0, 2));
+      const mark = f.capture();
+      if (variant === "intervening_start") f.append([f.turn({ turnId: EXECUTOR_ID })[0]]);
+      f.append(records.slice(2));
+      const ambiguous = variant.startsWith("intervening");
+      const previousTurnId = variant === "started_during_inspect" ? PREVIOUS_TURN_ID : TURN_ID;
+      for (const result of [f.read(mark, { previousTurnId }), f.resolve(mark, { previousTurnId })]) {
+        assert.equal(result.status, ambiguous ? "unavailable" : "completed", result.reason);
+        assert.equal(result.text, ambiguous ? "" : "Received safely");
+        assert.equal(result.responseScope, ambiguous ? undefined : "same_turn_final");
+      }
+    });
+  }
+
   it("observes a same-turn final after the exact peer dispatch and preserves distinct peer messages", (t) => {
     const f = fixture(t);
     const records = f.turn();
@@ -296,6 +364,120 @@ describe("native Codex response observation", () => {
     assert.match(read().reason, /exact native dispatch/);
   });
 
+  for (const kind of ["user", "event", "unbound_user", "unbound_agent", "agent", "other_turn", "early_turn", "duplicate"]) {
+    it(`withholds a superseded or ambiguous creation reply: ${kind}`, (t) => {
+      const f = fixture(t);
+      const records = f.turn();
+      records[2].payload.name = "create_thread";
+      const next = {
+        user: { type: "response_item", payload: { type: "message", role: "user", turn_id: TURN_ID } },
+        event: { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID } },
+        unbound_user: { type: "event_msg", payload: { type: "user_message", message: "Replace this task" } },
+        unbound_agent: { type: "response_item", payload: { type: "function_call_output", namespace: "codex_app", name: "send_message_to_thread", output: "Replace this task" } },
+        agent: f.turn({ prompt: "Replace the original task" })[2],
+        other_turn: f.turn({ turnId: EXECUTOR_ID })[0],
+      }[kind];
+      if (next) records.splice(3, 0, next);
+      if (kind === "early_turn") records.splice(1, 0, f.turn({ turnId: EXECUTOR_ID })[0]);
+      if (kind === "duplicate") {
+        const another = f.turn({ turnId: EXECUTOR_ID });
+        another[2].payload.name = "create_thread";
+        records.push(...another);
+      }
+      f.append(records);
+      for (const turnId of [TURN_ID, null]) {
+        const result = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+        assert.equal(result.status, "unavailable", result.reason);
+        assert.equal(result.text, "");
+        assert.equal(result.replySha256, null);
+      }
+    });
+  }
+
+  for (const operation of ["create_thread", "send_message_to_thread"]) {
+    it(`accepts only a matching Claude observation notification after ${operation}`, (t) => {
+      const notice = "[Bridge notification about Claude reply observation; not a Claude reply]";
+      for (const variant of ["valid", "other_sender", "only_header", "unknown_code", "invalid_id"]) {
+        const f = fixture(t);
+        const mark = f.capture();
+        const records = f.turn();
+        records[2].payload.name = operation;
+        const code = variant === "unknown_code" ? "UNKNOWN" : "CLAUDE_REPLY_INTERRUPTED";
+        const msgId = variant === "invalid_id" ? "invalid" : crypto.randomUUID();
+        const prompt = variant === "only_header" ? notice : `${notice}\n\n[Bridge delivery status: ${code}]\nMessage id: ${msgId}\nReply waiting ended.`;
+        const relay = f.turn({ prompt, executorThreadId: variant === "other_sender" ? PREVIOUS_TURN_ID : EXECUTOR_ID })[2];
+        records.splice(3, 0, relay);
+        f.append(records);
+        const result = operation === "create_thread"
+          ? readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: null, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env })
+          : f.resolve(mark);
+        assert.equal(result.status, variant === "valid" ? "completed" : "unavailable", variant + " " + result.reason);
+        assert.equal(result.text, variant === "valid" ? "Received safely" : "");
+      }
+    });
+  }
+
+  for (const variant of ["cancelled", "twice", "with_input", "with_output", "other_id", "other_cwd", "no_start", "incomplete", "before_dispatch", "send"]) {
+    it(`ignores only a verified empty cancellation while a creation reply is pending: ${variant}`, (t) => {
+      const f = fixture(t);
+      const mark = f.capture();
+      const records = f.turn();
+      if (variant !== "send") records[2].payload.name = "create_thread";
+      const other = f.turn({ turnId: EXECUTOR_ID });
+      const interruption = other.slice(0, 2);
+      if (variant === "with_input") interruption.push({ type: "event_msg", payload: { type: "user_message", turn_id: EXECUTOR_ID } });
+      if (variant === "with_output") interruption.push(other[3]);
+      if (variant === "other_cwd") interruption[1].payload.cwd = f.home;
+      if (variant === "no_start") interruption.shift();
+      if (variant !== "incomplete") interruption.push({ type: "event_msg", payload: {
+        type: "turn_aborted", turn_id: variant === "other_id" ? PREVIOUS_TURN_ID : EXECUTOR_ID, reason: "user_cancelled",
+      } });
+      if (variant === "twice") {
+        interruption.push(...f.turn({ turnId: PREVIOUS_TURN_ID }).slice(0, 2),
+          { type: "event_msg", payload: { type: "turn_aborted", turn_id: PREVIOUS_TURN_ID, reason: "user_cancelled" } });
+      }
+      records.splice(variant === "before_dispatch" ? 2 : 3, 0, ...interruption);
+      f.append(records);
+      const recoverable = variant === "cancelled" || variant === "twice";
+      for (const turnId of variant === "send" ? [TURN_ID] : [TURN_ID, null]) {
+        const result = variant === "send" ? f.resolve(mark)
+          : readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+        assert.equal(result.status, recoverable ? "completed" : "unavailable", result.reason);
+        assert.equal(result.text, recoverable ? "Received safely" : "");
+      }
+    });
+  }
+
+  it("resolves a late create_thread turn from the rollout and ignores aborted follow-up turns", (t) => {
+    const f = fixture(t);
+    const createdTurnId = TURN_ID;
+    const followUpTurnId = crypto.randomUUID();
+    const abortedFollowUpTurnId = crypto.randomUUID();
+    const creationRecords = f.turn({ turnId: createdTurnId, content: [{ type: "output_text", text: "Creation answer" }] });
+    creationRecords[2].payload.name = "create_thread";
+    const followUpRecords = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: followUpTurnId } },
+      { type: "turn_context", payload: { turn_id: followUpTurnId, cwd: f.cwd } },
+      { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", id: "msg-f1", turn_id: followUpTurnId, content: [{ type: "output_text", text: "Later follow-up" }] } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: followUpTurnId } },
+    ];
+    const abortedRecords = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: abortedFollowUpTurnId } },
+      { type: "turn_context", payload: { turn_id: abortedFollowUpTurnId, cwd: f.cwd } },
+      { type: "event_msg", payload: { type: "turn_aborted", turn_id: abortedFollowUpTurnId, reason: "user_cancelled" } },
+    ];
+    f.append([...creationRecords, ...followUpRecords, ...abortedRecords]);
+    const resolved = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: null, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(resolved.status, "completed", resolved.reason);
+    assert.equal(resolved.turnId, createdTurnId);
+    assert.equal(resolved.text, "Creation answer");
+
+    const wrongTurn = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: abortedFollowUpTurnId, expectedCwd: f.cwd, executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(wrongTurn.status, "unavailable");
+    assert.match(wrongTurn.reason, /check=dispatch_correlation/);
+    assert.doesNotMatch(wrongTurn.reason, /check=lifecycle_failure/);
+  });
+
   it("follows a new continuation after dispatch and verifies every old segment prefix", (t) => {
     const f = fixture(t);
     f.append(f.turn({ turnId: PREVIOUS_TURN_ID }));
@@ -347,6 +529,20 @@ describe("native Codex response observation", () => {
     assert.match(f.read(watermark).reason, /disappeared/);
   });
 
+  it("does not accumulate unrelated turn boundaries after a historical creation completed", (t) => {
+    const f = fixture(t);
+    const created = f.turn();
+    created[2].payload.name = "create_thread";
+    f.append(created);
+    const later = f.turn({ turnId: PREVIOUS_TURN_ID });
+    f.append([later[0]]);
+    fs.appendFileSync(f.file, line(later[1]).repeat(65537));
+    const result = readCodexNativeCreationResponse({ threadId: THREAD_ID, turnId: TURN_ID, expectedCwd: f.cwd,
+      executorThreadId: EXECUTOR_ID, prompt: PROMPT }, { env: f.env });
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
   it("streams histories above 16 MiB while retaining exact prefix and reply verification", (t) => {
     const f = fixture(t);
     const row = line({ type: "response_item", payload: { content: "x".repeat(1024 * 1024) } });
@@ -382,9 +578,37 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     const records = f.turn();
-    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "progress", turn_id: TURN_ID, text: "x".repeat(100) } });
+    for (let i = 0; i < 40; i++) records.splice(3, 0, { type: "event_msg", payload: { type: "user_message", turn_id: TURN_ID, message: "x".repeat(100) } });
     f.append(records);
     assert.match(f.read(watermark, {}, { maxRolloutBytes: 2048 }).reason, /retained-record limit/);
+  });
+
+  it("returns the reply when tool output alone exceeds the retained-record limit", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    for (let i = 0; i < 40; i++) {
+      records.splice(3, 0,
+        { type: "response_item", payload: { type: "function_call_output", call_id: `call-${i}`, output: "x".repeat(1000), turn_id: TURN_ID } },
+        { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: { type: "CommandExecution", id: `item-${i}`, output: "x".repeat(1000) } } });
+    }
+    f.append(records);
+    const result = f.read(watermark, {}, { maxRolloutBytes: 16384 });
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
+  it("returns the final reply when Codex also sent an asynchronous message during the turn", (t) => {
+    const f = fixture(t);
+    const watermark = f.capture();
+    const records = f.turn();
+    records.splice(3, 0, { type: "event_msg", payload: { type: "item_completed", turn_id: TURN_ID, item: {
+      type: "AgentMessage", id: "call_progress", phase: "final_answer", delivery: "async", content: [{ type: "Text", text: "Still working" }],
+    } } });
+    f.append(records);
+    const result = f.read(watermark);
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
   });
 
   it("captures and reads exact final replies from both native Desktop origins", (t) => {
@@ -564,6 +788,27 @@ describe("native Codex response observation", () => {
         assert.deepEqual(result.assistantItems, []);
         assert.equal(result.text, "");
       }
+    }
+  });
+
+  it("names a known cause of a failed turn without returning the original error", (t) => {
+    const cases = [
+      [{ type: "task_complete", error: { message: "You\u2019ve hit your usage limit. private-error-text", codex_error_info: "usage_limit_exceeded" } }, /reached the usage limit/],
+      [{ type: "task_complete", error: { message: "Your access token could not be refreshed because private-error-text" } }, /sign in again/],
+      [{ type: "task_complete", error: { message: "Fatal error: application network permission was revoked private-error-text" } }, /network permission/],
+      [{ type: "turn_aborted", reason: "private-error-text" }, /was stopped before it finished/],
+      [{ type: "task_complete", error: { message: "private-error-text", codex_error_info: { private: true } } }, /without a recognized cause/],
+    ];
+    for (const [payload, expected] of cases) {
+      const f = fixture(t);
+      const records = f.turn();
+      records[records.length - 1] = { type: "event_msg", payload: { turn_id: TURN_ID, ...payload } };
+      f.append(records);
+      const result = inspectCodexNativeTurn({ threadId: THREAD_ID, turnId: TURN_ID, expectedCwd: f.cwd }, { env: f.env });
+      assert.equal(result.status, "unavailable");
+      assert.match(result.reason, expected);
+      assert.match(result.reason, /check=lifecycle_failure; count=1/);
+      assert.ok(!result.reason.includes("private-error-text"));
     }
   });
 
@@ -772,7 +1017,10 @@ describe("native Codex response observation", () => {
     const f = fixture(t);
     const watermark = f.capture();
     assert.equal(watermark.status, "available", watermark.reason);
-    const exact = fs.lstatSync(f.file, { bigint: true });
+    const fd = fs.openSync(f.file, "r");
+    let exact;
+    try { exact = fs.fstatSync(fd, { bigint: true }); }
+    finally { fs.closeSync(fd); }
     assert.deepEqual(watermark.identity, { dev: String(exact.dev), ino: String(exact.ino) });
     const stored = JSON.parse(JSON.stringify(watermark));
     f.append(f.turn());
@@ -804,6 +1052,44 @@ describe("native Codex response observation", () => {
     assert.equal(f.capture().status, "unavailable");
   });
 
+  function secondAccount(f, target = path.join(f.home, ".codex", "sessions")) {
+    const accountHome = path.join(f.home, ".codex-second");
+    fs.mkdirSync(accountHome);
+    fs.symlinkSync(target, path.join(accountHome, "sessions"), "junction");
+    f.env.CODEX_HOME = accountHome;
+  }
+
+  it("reads a reply through a second account's link to the default sessions directory", (t) => {
+    const f = fixture(t);
+    secondAccount(f);
+    const watermark = f.capture();
+    assert.equal(watermark.status, "available", watermark.reason);
+    f.append(f.turn());
+    const result = f.read(watermark);
+    assert.equal(result.status, "completed", result.reason);
+    assert.equal(result.text, "Received safely");
+  });
+
+  it("rejects a second account's link to any other directory", (t) => {
+    const f = fixture(t);
+    const other = path.join(f.home, "other", "sessions");
+    fs.cpSync(path.join(f.home, ".codex", "sessions"), other, { recursive: true });
+    secondAccount(f, other);
+    const result = f.capture();
+    assert.equal(result.status, "unavailable");
+    assert.match(result.reason, /does not point to the default Codex sessions directory/);
+  });
+
+  it("rejects a shared sessions directory that is itself a link", (t) => {
+    const f = fixture(t);
+    const sessions = path.join(f.home, ".codex", "sessions");
+    const moved = path.join(f.home, "moved-sessions");
+    fs.renameSync(sessions, moved);
+    fs.symlinkSync(moved, sessions, "junction");
+    secondAccount(f);
+    assert.equal(f.capture().status, "unavailable");
+  });
+
   it("rejects a date ancestor replaced by a junction after capture", (t) => {
     const f = fixture(t);
     const watermark = f.capture();
@@ -819,7 +1105,7 @@ describe("native Codex response observation", () => {
   });
 });
 
-describe("compressed cold Codex rollouts", () => {
+describe("compressed cold Codex rollouts", { skip: !zlib.zstdCompressSync && "requires Node.js with zstd" }, () => {
   function compress(f) {
     const zst = `${f.file}.zst`;
     const bytes = fs.readFileSync(f.file);

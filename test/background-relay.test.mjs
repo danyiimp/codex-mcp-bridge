@@ -5,6 +5,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { monitorRelaySource, runBackgroundDaemon } from "../src/background-relay-daemon.mjs";
+import { desktopRelayEnvironments, relayHostEnabled } from "../src/desktop-relay-host.mjs";
 import { BackgroundRelay, serveBackgroundRelay } from "../src/background-relay.mjs";
 import { callBackgroundRelay, relayConnection } from "../src/background-relay-client.mjs";
 import { BACKGROUND_AGENTS, configureRelay, readRelayConfiguration, relayFailure, relayPaths, writeRelayJson } from "../src/background-relay-config.mjs";
@@ -280,6 +282,128 @@ test("denied and revoked projects never reach a CLI adapter", async (t) => {
   assert.equal(box.runs.length, 0);
 });
 
+test("an explicitly disabled provider cannot resume its queued job after restart", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const { requestId } = await box.send();
+  box.config.providers.claude.enabled = false;
+  const restarted = box.makeRelay({ maxConcurrent: 1 });
+  await restarted.initialize();
+  await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+  const receipt = await restarted.handle(box.request("read", { requestId }));
+  assert.equal(receipt.diagnostic?.code, "WORKER_DISABLED");
+  assert.equal(receipt.deliveryState, "not_sent");
+  assert.equal(restarted.health.get("claude").canAcceptWork, false);
+  assert.equal(box.runs.length, 0);
+});
+
+test("a queued checkpoint stays bound to a clean revision across restarts", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const state of [{ clean: true, revision: "b".repeat(40) }, { clean: false, revision: expectedRevision }, { clean: true, revision: expectedRevision }]) {
+    const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+    const { requestId } = await box.send({ expectedRevision });
+    const restarted = box.makeRelay({ maxConcurrent: 1, checkout: async path => { assert.equal(path, box.project); return state; } });
+    await restarted.initialize();
+    await until(() => ["failed", "completed"].includes(restarted.jobs.get(requestId)?.status));
+    const receipt = await restarted.handle(box.request("read", { requestId }));
+    const valid = state.clean && state.revision === expectedRevision;
+    assert.equal(box.runs.length, valid ? 1 : 0);
+    if (valid) assert.equal(receipt.status, "completed");
+    else {
+      assert.equal(receipt.diagnostic?.code, "FLEET_CHECKOUT_CHANGED");
+      assert.equal(receipt.deliveryState, "not_sent");
+    }
+  }
+});
+
+test("local status returns every in-flight ID independently of the 50-row detail limit", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
+  const running = await box.send();
+  await until(() => box.runs.length === 1);
+  const queued = await box.send();
+  for (let i = 0; i < 50; i++) {
+    const requestId = randomUUID();
+    box.relay.jobs.set(requestId, { requestId, agent: "codex", status: "completed", createdAt: "2099-01-01T00:00:00Z" });
+  }
+  const summary = await box.call("status", { summary: true });
+  assert.equal(summary.active + summary.queued, 2);
+  assert.deepEqual(new Set(summary.activeRequestIds), new Set([running.requestId, queued.requestId]));
+  assert.equal(summary.activeTasks, undefined);
+  const options = { summary: true, includeActiveTasks: true };
+  const dashboard = await box.call("status", options);
+  assert.deepEqual(dashboard.activeTasks.map(row => [row.requestId, row.status]), [[running.requestId, "running"], [queued.requestId, "queued"]]);
+  assert.equal(dashboard.activeTasks.some(row => "prompt" in row || "binding" in row || "output" in row), false);
+  const recent = await box.call("list", options);
+  assert.equal(recent.tasks.length, 50);
+  assert.equal(recent.tasks.every(row => row.status === "completed"), true);
+  const scoped = await box.call("status", options, box.credentials(box.runs[0]));
+  assert.equal(scoped.activeRequestIds, undefined);
+  assert.equal(scoped.activeTasks, undefined);
+});
+
+test("worker launch rechecks the pin, provider and project after asynchronous preparation", async t => {
+  const expectedRevision = "a".repeat(40);
+  for (const code of ["FLEET_CHECKOUT_CHANGED", "WORKER_DISABLED", "WORKER_PROJECT_REVOKED"]) {
+    let clean = true;
+    let sent = false;
+    const box = await fixture(t, {
+      limits: { checkout: async () => ({ revision: expectedRevision, clean }) },
+      run: { codex: async ({ beforeDispatch }) => {
+        if (code === "FLEET_CHECKOUT_CHANGED") clean = false;
+        if (code === "WORKER_DISABLED") box.config.providers.codex.enabled = false;
+        if (code === "WORKER_PROJECT_REVOKED") box.revoked.add(box.project);
+        await beforeDispatch();
+        sent = true;
+        return { output: "unexpected" };
+      } },
+    });
+    const receipt = await box.wait((await box.send({ agent: "codex", expectedRevision })).requestId);
+    assert.equal(receipt.diagnostic?.code, code);
+    assert.equal(receipt.deliveryState, "not_sent");
+    assert.equal(sent, false);
+  }
+});
+
+test("a late preflight error cannot make an accepted task safe to resend", async t => {
+  const box = await fixture(t, { run: { codex: async ({ onEvent }) => {
+    await onEvent({ type: "accepted" });
+    throw relayFailure("FLEET_CHECKOUT_CHANGED", "Checkout changed after acceptance");
+  } } });
+  const params = { agent: "codex", requestId: randomUUID() };
+  const receipt = await box.wait((await box.send(params)).requestId);
+  assert.equal(receipt.deliveryState, "unknown");
+  assert.equal(receipt.diagnostic.retrySafe, false);
+  assert.equal((await box.send(params)).status, "unknown");
+  assert.equal(box.runs.length, 1);
+});
+
+test("worker deduplication binds the checkpoint revision and rejects malformed pins", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const requestId = randomUUID();
+  const expectedRevision = "a".repeat(40);
+  await box.send({ requestId, expectedRevision });
+  await assert.rejects(box.send({ requestId }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ requestId, expectedRevision: "b".repeat(40) }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send({ expectedRevision: "bad" }), { code: "WORKER_REQUEST_INVALID" });
+});
+
+test("workers get the pinned MCP entry and a missing entry fails before dispatch", async t => {
+  const box = await fixture(t);
+  const directory = path.join(box.directory, "snapshot");
+  const entry = path.join(directory, "src", "background-relay-mcp.mjs");
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, "export {};");
+  box.relay.workerRuntime = Promise.resolve({ directory });
+  const first = await box.send();
+  assert.equal((await box.wait(first.requestId)).status, "completed");
+  assert.deepEqual(box.runs[0].relayMcp.args, [entry]);
+  fs.unlinkSync(entry);
+  const second = await box.send();
+  const result = await box.wait(second.requestId);
+  assert.equal(result.diagnostic.code, "WORKER_RUNTIME_UNAVAILABLE");
+  assert.equal(result.sent, false);
+  assert.equal(box.runs.length, 1);
+});
+
 test("missing authentication fails before dispatch and persists a report readable after restart", async (t) => {
   const box = await fixture(t, { inspect: { claude: async () => ({ available: true, authenticated: false, ready: false, code: "CLAUDE_CLI_AUTH_REQUIRED", reason: "CLI login required" }) } });
   const job = await box.send();
@@ -409,6 +533,7 @@ test("malformed durable receipts fail visibly without replacing their evidence",
 test("draining refuses new work while finishing queued work already accepted", async (t) => {
   const box = await fixture(t, { hold: true, limits: { maxConcurrent: 1 } });
   const first = await box.send();
+  assert.equal(box.relay.idle, false);
   await until(() => box.runs.length === 1);
   const second = await box.send({ agent: "codex" });
   assert.equal((await box.call("drain")).queued, 1);
@@ -420,6 +545,35 @@ test("draining refuses new work while finishing queued work already accepted", a
   await until(() => box.runs.length === 2);
   box.runs[1].finish();
   assert.equal((await box.wait(second.requestId)).status, "completed");
+  assert.equal(box.relay.idle, true);
+});
+
+test("relay shutdown flushes an authenticated receipt that is still being read", { timeout: 30000 }, async t => {
+  const box = await fixture(t, { hold: true });
+  const task = await box.send();
+  await until(() => box.runs.length === 1);
+  const serving = await serveBackgroundRelay(box.relay, { protectPipe: async () => {} });
+  const original = box.relay.handle.bind(box.relay);
+  let close;
+  let entered = false;
+  box.relay.handle = async request => {
+    const result = await original(request);
+    if (request.method === "read") {
+      entered = true;
+      close = serving.close();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    return result;
+  };
+  t.after(() => close ?? serving.close());
+  const connection = { endpoint: box.config.endpoint, token: box.config.token, workerId: null };
+  const receipt = callBackgroundRelay("read", { requestId: task.requestId, waitSec: 3 }, { connection });
+  box.runs[0].finish();
+  const result = await receipt;
+  assert.equal(entered, true);
+  assert.equal(result.status, "completed");
+  assert.equal(result.requestId, task.requestId);
+  await close;
 });
 
 test("Windows background relay protects its real pipe before accepting authenticated calls", { skip: process.platform !== "win32" }, async t => {
@@ -430,6 +584,69 @@ test("Windows background relay protects its real pipe before accepting authentic
   const status = await callBackgroundRelay("status", {}, { connection: { endpoint: box.config.endpoint, token: box.config.token, workerId: null } });
   assert.equal(status.transportReady, true);
   assert.equal(status.desktopRequired, false);
+});
+
+test("daemon source checks ignore incomplete npm trees and detect a finished replacement", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "relay-publish-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.join(directory, "package");
+  const src = path.join(root, "src");
+  const manifest = path.join(root, "package.json");
+  const service = path.join(src, "background-relay-service.mjs");
+  const daemon = path.join(src, "background-relay-daemon.mjs");
+  const adapter = path.join(src, "background-antigravity-worker.mjs");
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(manifest, JSON.stringify({ version: "1.0.0" }));
+  for (const file of [service, daemon, adapter]) fs.writeFileSync(file, "export {};");
+  let installing = false;
+  const changed = monitorRelaySource(root, () => installing);
+  assert.equal(changed(), false);
+  fs.renameSync(root, path.join(directory, "old"));
+  assert.equal(changed(), false);
+  fs.mkdirSync(src, { recursive: true });
+  fs.writeFileSync(manifest, JSON.stringify({ version: "1.0.1" }));
+  fs.writeFileSync(service, "export {};");
+  assert.equal(changed(), false);
+  installing = true;
+  fs.writeFileSync(daemon, "export {};");
+  assert.equal(changed(), false);
+  fs.writeFileSync(adapter, "export {};");
+  assert.equal(changed(), false);
+  installing = false;
+  assert.equal(changed(), true);
+});
+
+test("the running daemon hosts a Codex account that enables its relay later", { skip: process.platform !== "win32", timeout: 60000 }, async t => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "relay-daemon-")));
+  const primary = path.join(directory, ".codex");
+  const second = path.join(directory, ".codex-acc2");
+  const env = { ...process.env, AGENT_RELAY_DIRECTORY: path.join(directory, "relay"), USERPROFILE: directory, HOME: directory, CODEX_HOME: primary };
+  delete env.CODEX_BRIDGE_HARDENED;
+  const { paths, ...config } = configureRelay({ env });
+  writeRelayJson(paths.config, { ...config, providers: Object.fromEntries(BACKGROUND_AGENTS.map(name => [name, { enabled: false, executable: null }])) });
+  const started = [];
+  const stopped = [];
+  const relayHosts = { desktopRelayEnvironments, relayHostEnabled, startDesktopRelayHost({ env: hostEnv }) {
+    if (relayHostEnabled(hostEnv)) started.push(hostEnv.CODEX_HOME);
+    return { async stop() { stopped.push(hostEnv.CODEX_HOME); } };
+  } };
+  let exited;
+  const exit = new Promise(resolve => { exited = resolve; });
+  const daemon = await runBackgroundDaemon({ env, exit: exited, relayHosts });
+  t.after(async () => { daemon.stop(); await exit; fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5 }); });
+  assert.deepEqual(started, []);
+  for (const home of [primary, second]) {
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "native-relay.json"), JSON.stringify({ relayThreadId: randomUUID(), desktopTasks: true }));
+  }
+  await until(() => started.length === 2, 15000);
+  assert.deepEqual([...started].sort(), [primary, second].sort());
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.equal(started.length, 2);
+  assert.equal(daemon.relay.accepting, true);
+  daemon.stop();
+  assert.equal(await exit, 0);
+  for (const home of [primary, second]) assert.ok(stopped.includes(home));
 });
 
 test("cross-agent capacity returns an unsent error instead of deadlocking behind parent workers", async t => {
@@ -501,4 +718,166 @@ test("client transport keeps failed connect and interrupted authentication unsen
   t.after(() => new Promise(resolve => dropping.close(resolve)));
   await assert.rejects(callBackgroundRelay("send", { requestId: randomUUID() }, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent", sent: false });
   await assert.rejects(callBackgroundRelay("status", {}, { connection, timeoutMs: 100 }), { code: "WORKER_RELAY_TIMEOUT", deliveryState: "not_sent" });
+});
+
+test("old finished receipts make room for new work and never block a restart", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 4 } });
+  await box.relay.initialize();
+  const ids = [];
+  for (let index = 0; index < 7; index += 1) {
+    const receipt = await box.send({ prompt: `task ${index}` });
+    ids.push(receipt.requestId);
+    await until(() => box.relay.jobs.get(receipt.requestId)?.status === "completed");
+  }
+  assert.ok(box.relay.jobs.size <= 4);
+  assert.equal(box.relay.jobs.has(ids[0]), false);
+  assert.equal(box.relay.jobs.has(ids.at(-1)), true);
+  const stored = fs.readdirSync(box.config.paths.jobs).filter(name => name.endsWith(".json"));
+  assert.equal(stored.length, box.relay.jobs.size);
+  const restarted = box.makeRelay({ maxRecords: 2 });
+  await restarted.initialize();
+  assert.ok(restarted.jobs.size <= 2);
+});
+
+test("retired worker receipts block replay before and after restart without retaining project or payload", async t => {
+  const box = await fixture(t, { limits: { maxRecords: 1 } });
+  const params = { requestId: randomUUID(), prompt: "private retired prompt" };
+  const original = await box.send(params);
+  await box.wait(original.requestId);
+  const fresh = await box.send();
+  await box.wait(fresh.requestId);
+  const retry = { ...params, requestId: params.requestId.toUpperCase() };
+  const expired = { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "sent" };
+  await assert.rejects(box.send(retry), expired);
+  await assert.rejects(box.send({ ...params, requestId: [params.requestId] }), { code: "WORKER_REQUEST_INVALID" });
+  const marker = path.join(box.config.paths.jobs, "retired", params.requestId + ".json");
+  const raw = fs.readFileSync(marker, "utf8");
+  assert.doesNotMatch(raw, /private retired prompt|claude completed|worker-relay-|Authorized fixture task/);
+  if (process.platform !== "win32") assert.equal(fs.statSync(marker).mode & 0o777, 0o600);
+  const restarted = box.makeRelay({ maxRecords: 8 });
+  await restarted.initialize();
+  const send = extra => restarted.handle(box.request("send", { agent: "claude", cwd: box.project, ...retry, ...extra }));
+  await assert.rejects(send({}), expired);
+  await assert.rejects(send({ prompt: "changed" }), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(send({ cwd: box.otherProject }), { code: "WORKER_REQUEST_CONFLICT" });
+  const receipt = await restarted.handle(box.request("read", { requestId: retry.requestId }));
+  assert.equal(receipt.workerId, original.workerId);
+  assert.equal(receipt.status, "unknown");
+  assert.equal(receipt.sent, true);
+  assert.equal(receipt.diagnostic.code, expired.code);
+  assert.equal(receipt.diagnostic.deliveryState, "sent");
+  assert.equal(fs.readFileSync(marker, "utf8"), raw);
+  assert.equal(box.runs.length, 2);
+});
+
+test("expired uncertain receipts stay scoped to their original delegation tree", async t => {
+  const box = await fixture(t, { hold: true, limits: { maxRecords: 1 } });
+  const previous = await box.send();
+  await until(() => box.runs.length === 1);
+  box.runs[0].reject(relayFailure("FIXTURE_LOST", "No reply", "unknown"));
+  await box.wait(previous.requestId);
+  await box.send();
+  await until(() => box.runs.length === 2);
+  const id = { requestId: previous.requestId };
+  const credentials = box.credentials(box.runs[1]);
+  await assert.rejects(box.call("read", id, credentials), { code: "WORKER_RECEIPT_NOT_FOUND" });
+  await assert.rejects(box.send(id, credentials), { code: "WORKER_REQUEST_CONFLICT" });
+  await assert.rejects(box.send(id), { code: "WORKER_RECEIPT_EXPIRED", deliveryState: "unknown" });
+  assert.equal((await box.call("read", id)).sent, null);
+  assert.equal(box.runs.length, 2);
+});
+
+test("a failed retirement batch preserves every full receipt and interrupted cleanup cannot restart a queued alias", async t => {
+  const box = await fixture(t);
+  const first = await box.send();
+  await box.wait(first.requestId);
+  const second = await box.send();
+  await box.wait(second.requestId);
+  const jobs = box.config.paths.jobs;
+  const files = [first, second].map(job => path.join(jobs, job.requestId + ".json"));
+  const original = files.map(file => fs.readFileSync(file, "utf8"));
+  const retired = path.join(jobs, "retired");
+  box.relay.maxRecords = 1;
+  let writes = 0;
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    if (path.dirname(to) === retired && ++writes === 2) throw Object.assign(new Error("No space"), { code: "ENOSPC" });
+    return rename(from, to);
+  });
+  try { assert.throws(() => box.relay.prune()); }
+  finally { mock.mock.restore(); }
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  const marker = path.join(retired, fs.readdirSync(retired)[0]);
+  const saved = fs.readFileSync(marker, "utf8");
+  fs.writeFileSync(marker, "{}");
+  assert.throws(() => box.relay.prune(), { code: "WORKER_RECEIPT_INVALID" });
+  assert.deepEqual(files.map(file => fs.readFileSync(file, "utf8")), original);
+  assert.equal(fs.readFileSync(marker, "utf8"), "{}");
+  fs.writeFileSync(marker, saved);
+  const restarted = box.makeRelay();
+  await restarted.initialize();
+  const index = files.findIndex(file => path.basename(file) === path.basename(marker));
+  assert.equal(fs.existsSync(files[index]), false);
+  assert.equal(fs.existsSync(files[1 - index]), true);
+  const queued = { ...JSON.parse(original[index]), status: "queued", deliveryState: "not_sent" };
+  writeRelayJson(files[index], queued);
+  await assert.rejects(box.makeRelay().initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+  await next();
+  assert.equal(box.runs.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(files[index], "utf8")).status, "queued");
+});
+
+test("a legacy uppercase worker receipt retains its identity and a duplicate case alias stops recovery", async t => {
+  const box = await fixture(t, { limits: { maxConcurrent: 0 } });
+  const first = await box.send();
+  const lower = path.join(box.config.paths.jobs, first.requestId + ".json");
+  const requestId = first.requestId.toUpperCase();
+  const upper = path.join(box.config.paths.jobs, requestId + ".json");
+  const queued = JSON.parse(fs.readFileSync(lower, "utf8"));
+  fs.unlinkSync(lower);
+  writeRelayJson(upper, { ...queued, requestId, rootId: requestId, status: "completed", deliveryState: "sent" });
+  const single = box.makeRelay({ maxConcurrent: 1 });
+  await single.initialize();
+  const duplicate = await single.handle(box.request("send", { agent: "claude", cwd: box.project, requestId: first.requestId, prompt: queued.prompt }));
+  assert.equal(duplicate.workerId, first.workerId);
+  assert.equal(duplicate.requestId, requestId);
+  assert.equal(duplicate.status, "completed");
+  if (!fs.existsSync(lower)) {
+    writeRelayJson(lower, queued);
+    await assert.rejects(box.makeRelay({ maxConcurrent: 1 }).initialize(), { code: "WORKER_RECEIPT_CONFLICT" });
+    assert.equal(JSON.parse(fs.readFileSync(lower, "utf8")).status, "queued");
+  }
+  await next();
+  assert.equal(box.runs.length, 0);
+});
+
+test("one request ID spelled in upper and lower case runs once", async t => {
+  const f = await fixture(t);
+  await f.relay.initialize();
+  const requestId = randomUUID();
+  const actor = { kind: "local-client", id: "user" };
+  const input = { agent: "codex", cwd: f.project, prompt: "once" };
+  const first = f.relay.enqueue(actor, { ...input, requestId: requestId.toUpperCase() });
+  const second = f.relay.enqueue(actor, { ...input, requestId });
+  assert.throws(() => f.relay.enqueue(actor, { ...input, requestId: [requestId] }), { code: "WORKER_REQUEST_INVALID" });
+  assert.equal(first.requestId, requestId);
+  assert.equal(second.workerId, first.workerId);
+  await until(() => f.relay.jobs.get(requestId).status === "completed");
+  assert.equal(f.runs.length, 1);
+});
+
+test("configureRelay validates ANTIGRAVITY_CLI_BIN and drops stale saved antigravity executable", async (t) => {
+  const box = await fixture(t);
+  const missing = path.join(box.directory, process.platform === "win32" ? "missing-agy.exe" : "missing-agy");
+  const withMissingEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: missing } });
+  assert.equal(withMissingEnv.providers.antigravity.executable, null);
+
+  const valid = path.join(box.directory, process.platform === "win32" ? "agy.exe" : "agy");
+  fs.writeFileSync(valid, "stub", { mode: 0o755 });
+  const withValidEnv = configureRelay({ env: { ...box.env, ANTIGRAVITY_CLI_BIN: valid } });
+  assert.equal(withValidEnv.providers.antigravity.executable, fs.realpathSync.native(valid));
+
+  fs.unlinkSync(valid);
+  const afterDeleted = configureRelay({ env: box.env });
+  assert.equal(afterDeleted.providers.antigravity.executable, null);
 });

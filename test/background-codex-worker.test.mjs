@@ -452,6 +452,30 @@ test("rejects malformed or out-of-order terminal protocol data", async () => {
   }
 });
 
+test("revalidates the checkout after both MCP inventory calls and before launching the turn", async () => {
+  const blocked = Object.assign(new Error("Checkpoint changed"), { code: "FLEET_CHECKOUT_CHANGED", deliveryState: "not_sent" });
+  const f = fixture({ settings: { beforeDispatch: async () => {
+    assert.equal(f.calls.length, 2);
+    throw blocked;
+  } } });
+  await assert.rejects(f.run(), blocked);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.job.writes, []);
+});
+
+test("cancellation during pre-dispatch checks cannot launch a late Codex turn", async () => {
+  const controller = new AbortController();
+  let release;
+  const f = fixture({ settings: { signal: controller.signal, beforeDispatch: () => new Promise(resolve => { release = resolve; }) } });
+  const { pending } = await launched(f);
+  controller.abort();
+  await assert.rejects(pending, { code: "ABORTED", deliveryState: "not-sent" });
+  release();
+  await new Promise(setImmediate);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(f.job.writes, []);
+});
+
 test("rejects changed MCP inventory or unexpected enabled MCP before sending any prompt", async () => {
   for (const checked of [
     [{ name: "new-server", enabled: true }],
@@ -566,4 +590,30 @@ test("does not report success before asynchronous receipt recording completes", 
   const next = await launched(failed);
   failed.job.start();
   await assert.rejects(next.pending, { code: "EVENT_HANDLER_FAILED", deliveryState: "unknown" });
+});
+
+test("a finished turn is returned when a leftover process keeps the output open", async () => {
+  const f = fixture({ settings: { timeoutMs: 20000 } });
+  const promise = f.run();
+  while (f.calls.at(-1)?.child !== f.job) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.start();
+  f.job.complete("final answer");
+  f.job.emit("exit", 0, null);
+  assert.equal((await promise).output, "final answer");
+  assert.equal(f.job.stdout.destroyed, true);
+});
+
+test("a process that exits without finishing its turn still waits for its output to close", async () => {
+  const f = fixture({ settings: { timeoutMs: 20000 } });
+  const promise = f.run();
+  while (f.calls.at(-1)?.child !== f.job) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.start();
+  f.job.emit("exit", 0, null);
+  await new Promise((resolve) => setTimeout(resolve, 2300));
+  f.job.complete("late answer");
+  await new Promise((resolve) => setImmediate(resolve));
+  f.job.close();
+  assert.equal((await promise).output, "late answer");
 });

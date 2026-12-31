@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { codexHome } from "./native-relay.mjs";
+import { codexHome, homeDir } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
+import { replaceFileSync } from "./file-replace.mjs";
+import { bridgeSourceVersion } from "./install-paths.mjs";
 
-const PACKAGE = "@danyiimp/codex-mcp-bridge";
 const MANAGED_INSTALL = /[\\/]node_modules[\\/]@danyiimp[\\/]codex-mcp-bridge[\\/]?$/i;
 
 export function newerVersion(left, right) {
@@ -36,14 +37,14 @@ export function currentInstallFile(env = process.env) {
   return path.join(codexHome(env), "bridge-current-install.json");
 }
 
+export function currentInstallFiles(env = process.env) {
+  const primary = currentInstallFile(env);
+  const fallback = path.join(homeDir(env), ".codex", "bridge-current-install.json");
+  return path.relative(primary, fallback) === "" ? [primary] : [primary, fallback];
+}
+
 export function installedBridgeVersion(root) {
-  try {
-    const value = JSON.parse(readRegularConfigFile(path.join(root, "package.json"), { maxBytes: 128 * 1024 }));
-    if (value?.name !== PACKAGE || typeof value.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$/.test(value.version)) return null;
-    return fs.statSync(path.join(root, "src", "mcp-supervisor.mjs")).isFile() ? value.version : null;
-  } catch {
-    return null;
-  }
+  return bridgeSourceVersion(root, ["mcp-supervisor.mjs"]);
 }
 
 export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = null, now = () => new Date() }) {
@@ -53,7 +54,7 @@ export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = 
   const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(temporary, `${JSON.stringify({ schemaVersion: 1, packageRoot: root, version, claudeDataRoot, updatedAt: now().toISOString() }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  try { fs.renameSync(temporary, file); }
+  try { replaceFileSync(temporary, file); }
   catch (error) { fs.rmSync(temporary, { force: true }); throw error; }
   return true;
 }
@@ -61,7 +62,11 @@ export function writeCurrentInstall({ env = process.env, root, claudeDataRoot = 
 export function readCurrentInstall({ env = process.env, ownRoot }) {
   let value;
   try {
-    const raw = readRegularConfigFile(currentInstallFile(env), { missing: true, maxBytes: 16 * 1024 });
+    let raw = null;
+    for (const file of currentInstallFiles(env)) {
+      raw = readRegularConfigFile(file, { missing: true, maxBytes: 16 * 1024 });
+      if (raw !== null) break;
+    }
     if (raw === null) return null;
     value = JSON.parse(raw);
   } catch {

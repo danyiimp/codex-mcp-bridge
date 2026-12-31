@@ -1,13 +1,17 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeCallSync } from "./native-helper.mjs";
+import { windowsPowerShell } from "./platform.mjs";
 
 const caches = new WeakMap();
 const writes = new WeakMap();
 const helper = fileURLToPath(new URL("./background-relay-storage.ps1", import.meta.url));
 const unsafe = () => Object.assign(new Error("Relay storage must be owned by the current user and inaccessible to other users"), { code: "WORKER_STORAGE_UNSAFE", phase: "storage", deliveryState: "not_sent", sent: false });
+const timedOut = () => Object.assign(new Error("The Windows storage permission check timed out. Verify storage and inspect the original receipt before any follow-up."), { code: "WORKER_STORAGE_TIMEOUT", phase: "storage", deliveryState: "unknown", sent: null });
 const changed = () => Object.assign(new Error("Relay storage kept changing during privacy verification; retry after the current update finishes"), { code: "WORKER_STORAGE_CHANGED", phase: "storage", deliveryState: "not_sent", sent: false });
 
 function targetPath(input) {
@@ -19,7 +23,7 @@ function targetPath(input) {
 
 function inspectPath(target, kind, missing = false) {
   let stat;
-  try { stat = fs.lstatSync(target, { bigint: true }); }
+  try { stat = lstatWithDeviceSync(target, { bigint: true }); }
   catch (error) { if (missing && error.code === "ENOENT") return null; throw unsafe(); }
   if (stat.isSymbolicLink() || kind === "directory" && !stat.isDirectory() || kind === "file" && (!stat.isFile() || stat.nlink !== 1n)) throw unsafe();
   return stat;
@@ -30,21 +34,41 @@ const cacheKey = (target, kind) => `${kind}:${target.toLowerCase()}`;
 const sameNode = (left, right) => left.dev === right.dev && left.ino === right.ino;
 const sameObject = (left, right) => ["dev", "ino", "birthtimeNs", "uid", "mode"].every(key => left[key] === right[key])
   && (left.isDirectory() && right.isDirectory() || left.nlink === right.nlink);
+const sameReplacedFile = (left, right) => ["dev", "ino", "uid", "mode", "nlink"].every(key => left[key] === right[key]);
 const validReadback = (value, kind) => value?.ownerTrusted === true && value?.allowedPrincipalsOnly === true && value?.currentUserFullControl === true
   && value?.noReparse === true && (kind !== "directory" || value?.protected === true) && value?.kind === kind;
 
+const NAME_LIST_UNSAFE = /[\u0000-\u001f\u007f-\u009f]/;
+
+function runNativeHelper(target, kind, mode, input, timeout) {
+  if (mode !== "batch") return nativeCallSync(["private-state", target, kind, mode], { timeout });
+  const { files } = JSON.parse(input);
+  if (files.some((name) => NAME_LIST_UNSAFE.test(name))) return undefined;
+  return nativeCallSync(["private-batch", target], { timeout, input: files.join("\n"), maxBuffer: 2 * 1024 * 1024 });
+}
+
 function runWindowsHelper(target, kind, mode, run, input, timeout = 15000) {
+  if (run === execFileSync) {
+    const started = Date.now();
+    const native = runNativeHelper(target, kind, mode, input, timeout);
+    if (native !== undefined) return native;
+    timeout -= Date.now() - started;
+    if (timeout <= 0) throw timedOut();
+  }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
-  const windows = process.env.SystemRoot || "C:\\Windows";
-  env.PSModulePath = path.win32.join(windows, "System32", "WindowsPowerShell", "v1.0", "Modules");
+  const powershell = windowsPowerShell();
+  env.PSModulePath = path.win32.join(path.win32.dirname(powershell), "Modules");
   try {
-    const response = run(path.win32.join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoProfile", "-NonInteractive", "-File", helper, "-LiteralPath", target, "-Kind", kind, "-Mode", mode],
+    const response = run(powershell,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper, "-LiteralPath", target, "-Kind", kind, "-Mode", mode],
       { env, windowsHide: true, shell: false, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], input,
         timeout, maxBuffer: mode === "batch" ? 2 * 1024 * 1024 : 16384, encoding: "utf8" });
     if (response && typeof response === "object" && !Buffer.isBuffer(response) && (response.status ?? response.exitCode ?? 0) !== 0) throw unsafe();
     return JSON.parse(typeof response === "object" && !Buffer.isBuffer(response) ? response.stdout : String(response));
-  } catch { throw unsafe(); }
+  } catch (error) {
+    if (error?.code === "ETIMEDOUT") throw timedOut();
+    throw unsafe();
+  }
 }
 
 function windowsPrivacy(target, kind, mode, stat, run) {
@@ -121,9 +145,10 @@ export function assertPrivateRelayFiles(inputs, { platform = process.platform, r
     for (const index of pending) cache.set(cacheKey(files[index], "file"), { identity: identity(current[index]) });
     while (cache.size > 2048) cache.delete(cache.keys().next().value);
     return current;
-  } catch {
+  } catch (error) {
     cache.delete(cacheKey(directory, "directory"));
     for (const file of files) cache.delete(cacheKey(file, "file"));
+    if (error?.code === "WORKER_STORAGE_TIMEOUT") throw error;
     throw unsafe();
   }
 }
@@ -187,7 +212,7 @@ export function finishPrivateRelayWrite(ticket) {
     const file = inspectPath(pending.file, "file");
     if (pending.created.size !== file.size || fs.existsSync(pending.temporary)) throw unsafe();
     if (pending.platform === "win32") {
-      if (!sameObject(pending.before, directory) || !sameObject(pending.created, file) || pending.created.mtimeNs !== file.mtimeNs) throw unsafe();
+      if (!sameObject(pending.before, directory) || !sameReplacedFile(pending.created, file) || pending.created.mtimeNs !== file.mtimeNs) throw unsafe();
       const cache = caches.get(pending.run);
       if (cache?.get(cacheKey(pending.directory, "directory"))?.identity !== identity(pending.before)) throw unsafe();
       cache.set(cacheKey(pending.directory, "directory"), { identity: identity(directory) });

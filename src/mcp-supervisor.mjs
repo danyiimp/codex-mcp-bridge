@@ -10,8 +10,9 @@ import { isMainModule, stableInstallPath } from "./install-paths.mjs";
 import { CLIENT_CLOSE_DRAIN_MS, CLIENT_CLOSE_STOP_MS } from "./reload-control.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
 import { claudeDataPinUsable } from "./claude-data-pin.mjs";
-import { isManagedInstall, readCurrentInstall } from "./current-install.mjs";
+import { currentInstallFiles, isManagedInstall, readCurrentInstall } from "./current-install.mjs";
 import { hardenedBridgeEnabled } from "./hardened-root-policy.mjs";
+import { LineBuffer } from "./ipc-frames.mjs";
 
 const WORKER_NODE = stableInstallPath(process.execPath);
 const ENTRIES = new Set(["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "cross-session-bridge.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"]);
@@ -37,6 +38,15 @@ export function supervisorInterval(value, fallback) {
   return parsed;
 }
 
+export function installationMarker(files, ...roots) {
+  const watched = [...files, ...new Set(roots.filter(Boolean))].flatMap((entry, index) => index < files.length ? [entry]
+    : ["package.json", "package-lock.json", "src", path.join("node_modules", ".package-lock.json")].map((name) => path.join(entry, name)));
+  return watched.map((file) => {
+    const info = fs.statSync(file, { throwIfNoEntry: false });
+    return info ? `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}` : "-";
+  }).join("|");
+}
+
 export function clientToolListState(connected, current, relisted) {
   const empty = { added: [], removed: [], changed: [] };
   if (!Array.isArray(connected)) return { state: "unknown", ...empty };
@@ -60,20 +70,25 @@ function clientToolListSummary({ state, added, removed, changed }) {
   return `client tool list: ${state} (${names}). ${advice} a conversation opened before this update can still show its old list. To use the current tools, start a new conversation; do not call a removed tool.`;
 }
 
-function lines(stream, receive, failed) {
-  let buffer = Buffer.alloc(0);
-  stream.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    if (buffer.length > MAX_FRAME_BYTES) { failed(new Error("MCP frame exceeds the buffer limit")); return; }
-    let index;
-    while ((index = buffer.indexOf(10)) !== -1) {
-      const frame = buffer.subarray(0, index).toString("utf8").trim();
-      buffer = buffer.subarray(index + 1);
-      if (!frame) continue;
-      try { receive(JSON.parse(frame)); }
-      catch (error) { failed(error); }
+export function readMcpFrames(stream, receive, failed, limit = MAX_FRAME_BYTES) {
+  const buffer = new LineBuffer();
+  function onData(chunk) {
+    try {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const incoming = buffer.read(chunk, offset, limit);
+        if (!incoming) return;
+        if (incoming.overflow) throw new Error("MCP frame exceeds the buffer limit");
+        offset = incoming.next;
+        const frame = incoming.line.trim();
+        if (frame) receive(JSON.parse(frame));
+      }
+    } catch (error) {
+      stream.off("data", onData);
+      failed(error);
     }
-  });
+  }
+  stream.on("data", onData);
 }
 
 class Worker {
@@ -107,7 +122,7 @@ class Worker {
       if (message.error) pending.reject(new Error(message.error));
       else pending.resolve(message.result);
     });
-    lines(this.process.stdout, (message) => {
+    readMcpFrames(this.process.stdout, (message) => {
       if (!message || message.jsonrpc !== "2.0") throw new Error("Invalid worker JSON-RPC message");
       if (!message.method && hasId(message) && this.rpcPending.has(message.id)) {
         const pending = this.rpcPending.get(message.id);
@@ -138,11 +153,13 @@ class Worker {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.controlPending.delete(id); reject(new Error(`Worker ${action} timed out`)); }, timeout);
       this.controlPending.set(id, { resolve, reject, timer });
-      this.process.send({ type: "bridge:control", id, action, data }, (error) => {
-        if (!error) return;
-        const pending = this.controlPending.get(id);
-        if (pending) { clearTimeout(timer); this.controlPending.delete(id); reject(error); }
-      });
+      const refuse = (error) => {
+        if (!error || !this.controlPending.delete(id)) return;
+        clearTimeout(timer);
+        reject(error);
+      };
+      try { this.process.send({ type: "bridge:control", id, action, data }, refuse); }
+      catch (error) { refuse(error); }
     });
   }
 
@@ -180,6 +197,8 @@ class Worker {
   }
 }
 
+export const runInstalledSupervisor = entry => runSupervisor(entry, { replaceProcess: true });
+
 export async function runSupervisor(entry, options = {}) {
   if (!ENTRIES.has(entry)) throw new Error(`Expected one of: ${[...ENTRIES].join(", ")}`);
   const installRoot = stableInstallPath(fs.realpathSync.native(options.root ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")));
@@ -192,9 +211,25 @@ export async function runSupervisor(entry, options = {}) {
     process.stdout.write(`${JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version}\n`);
     return;
   }
+  if (options.replaceProcess && process.platform !== "win32" && typeof process.execve === "function" && env.CODEX_BRIDGE_SUPERVISOR !== "node") {
+    const { supervisorCommand } = await import("./supervisor-command.mjs");
+    const { command, args } = supervisorCommand({ root: installRoot, entry, node: WORKER_NODE, env });
+    if (args.length === 3) process.execve(command, [command, ...args], process.env);
+  }
   const log = (message) => process.stderr.write(`[bridge-supervisor] ${message}\n`);
-  const output = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-  const snapshot = (source, settings) => Object.assign(createReleaseSnapshot(source, settings), { sourceRoot: source });
+  process.stderr.on("error", () => {});
+  let outputClosed = false;
+  const output = (message) => { if (!outputClosed) process.stdout.write(`${JSON.stringify(message)}\n`); };
+  let active;
+  let preparing = new AbortController();
+  const snapshot = async (source, expectedRevision) => {
+    const previous = active?.release;
+    const helper = previous && path.join(previous.directory, "src", "release-snapshot.mjs");
+    const workerModule = helper && fs.existsSync(helper) && sourceRevision(previous.directory) === previous.revision ? helper : undefined;
+    const prepare = workerModule || !previous || source === root ? prepareReleaseSnapshot : createReleaseSnapshot;
+    const release = await prepare(source, { cache: snapshotRoot(env), expectedRevision, lease: true, signal: preparing.signal, workerModule });
+    return { ...release, sourceRoot: source };
+  };
   const workerEnv = (release) => {
     const claudeDataRoot = followed()?.claudeDataRoot;
     const repin = claudeDataRoot && env.CLAUDE_DESKTOP_USER_DATA !== undefined && env.CLAUDE_DESKTOP_USER_DATA !== claudeDataRoot && !claudeDataPinUsable(env);
@@ -208,9 +243,9 @@ export async function runSupervisor(entry, options = {}) {
     if (pipe) env.CODEX_APP_TOOLS_PIPE_PATH = pipe;
   }
   const pollMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_POLL_MS, 1000);
+  const inspectMs = Math.max(pollMs, supervisorInterval(env.CODEX_BRIDGE_RELOAD_INSPECT_MS, env.CODEX_BRIDGE_RELOAD_POLL_MS === undefined ? 30000 : pollMs));
   const settleMs = supervisorInterval(env.CODEX_BRIDGE_RELOAD_SETTLE_MS, 1500);
   const pruneDelayMs = supervisorInterval(env.CODEX_BRIDGE_RUNTIME_PRUNE_DELAY_MS, 60000);
-  let active;
   let initializeParams;
   let initializeResult;
   let initializeCatalog;
@@ -223,6 +258,8 @@ export async function runSupervisor(entry, options = {}) {
   let observedRouting = null;
   let observedAt = 0;
   let retryAt = 0;
+  let inspectAt = 0;
+  let marker = null;
   let reason = null;
   let reloads = 0;
   let recoveries = 0;
@@ -270,9 +307,18 @@ export async function runSupervisor(entry, options = {}) {
 
   const handlers = {
     message(worker, message) {
+      if (message.method === "notifications/cancelled" && !hasId(message)) {
+        for (const [key, pending] of reverse) {
+          if (pending.worker !== worker || pending.id !== message.params?.requestId) continue;
+          reverse.delete(key);
+          output({ ...message, params: { ...message.params, requestId: pending.externalId } });
+          break;
+        }
+        return;
+      }
       if (message.method && hasId(message)) {
         const id = `bridge-server:${++sequence}`;
-        reverse.set(idKey(id), { worker, id: message.id });
+        reverse.set(idKey(id), { worker, id: message.id, externalId: id });
         output({ ...message, id });
         return;
       }
@@ -314,11 +360,15 @@ export async function runSupervisor(entry, options = {}) {
       const inFlight = worker.clientPending.size > 0 || [...reverse.values()].some((pending) => pending.worker === worker);
       for (const [id, pending] of worker.clientPending) {
         requests.delete(idKey(pending.id));
-        output(errorMessage(pending.id, `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`, { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, deliveryState: "unknown" }));
+        const readOnly = pending.method !== "tools/call" || (currentTools ?? connectedTools)?.find((tool) => tool.name === pending.tool)?.annotations?.readOnlyHint === true;
+        output(errorMessage(pending.id, readOnly ? `${error.message}. This request only reads and sent nothing. Call it again.`
+          : `${error.message}. The operation may already have been dispatched; it was not retried. Retain the original task and receipts.`,
+        { code: "MCP_WORKER_EXITED", operation: pending.tool ?? pending.method, ...(readOnly ? { readOnly } : { deliveryState: "unknown" }) }));
         worker.clientPending.delete(id);
       }
       for (const [id, pending] of reverse) if (pending.worker === worker) reverse.delete(id);
       if (worker === active && !worker.retiring && !stopping) {
+        preparing?.abort(error);
         failure = `${error.message}; automatic replay is disabled because delivery state may be unknown`;
         if (!recoverable && !inFlight && initializeResult && respawns.filter(at => Date.now() - at < 60000).length < 3) { failure = null; void respawn(error); return; }
         if (canRecover()) {
@@ -371,10 +421,11 @@ export async function runSupervisor(entry, options = {}) {
     return worker;
   };
   const check = async () => {
-    if (switching || !ready || stopping) return;
+    if (preparing || switching || !ready || stopping) return;
     if (failure) {
       if (!canRecover() || recoveryAttempts >= recoveryLimit || Date.now() < recoveryAt) return;
       switching = true;
+      preparing = new AbortController();
       recoveryAttempts++;
       const previous = active;
       let candidate;
@@ -383,7 +434,7 @@ export async function runSupervisor(entry, options = {}) {
         workers.delete(previous);
         if (stopping) return;
         const source = currentRoot();
-        const release = snapshot(source, { expectedRevision: sourceRevision(source), lease: true });
+        const release = await snapshot(source, sourceRevision(source));
         candidate = spawn(release, routingConfiguration());
         const initialized = await candidate.rpc("initialize", initializeParams);
         if (initialized.protocolVersion !== initializeResult.protocolVersion || JSON.stringify(initialized.capabilities) !== JSON.stringify(initializeResult.capabilities)) {
@@ -422,10 +473,17 @@ export async function runSupervisor(entry, options = {}) {
         if (recoveryAttempts >= recoveryLimit) failure += "; recovery limit reached, reconnect MCP";
         log(failure);
       } finally {
+        preparing = null;
         switching = false;
       }
       return;
     }
+    const installed = installationMarker(followInstall ? currentInstallFiles(env) : [], installRoot, active.release.sourceRoot);
+    const settled = observed === active.release.revision && observedRouting === active.routingConfiguration && reason === null;
+    if (settled && installed === marker && Date.now() < inspectAt) return;
+    if (installed === marker && Date.now() < retryAt && routingConfiguration() === observedRouting) return;
+    marker = installed;
+    inspectAt = Date.now() + inspectMs;
     let source;
     let revision;
     let routing;
@@ -435,15 +493,22 @@ export async function runSupervisor(entry, options = {}) {
     if (revision === active.release.revision && routing === active.routingConfiguration) { reason = null; return; }
     if (Date.now() - observedAt < settleMs || Date.now() < retryAt) { reason ??= "Waiting for a complete, stable installation"; return; }
     if (active.clientPending.size || reverse.size) { reason = "A request is still running; its worker is retained"; return; }
-    switching = true;
+    preparing = new AbortController();
+    switching = active.routingConfiguration !== routing;
     let candidate;
     let quiesced = false;
     const previous = active;
     try {
       const state = await previous.control("inspect");
-      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; return; }
-      const release = snapshot(source, { expectedRevision: revision, lease: true });
+      if (!state.reloadable) { reason = state.reason ?? "Pending deliveries prevent a safe reload"; retryAt = Date.now() + Math.min(5000, pollMs * 5); return; }
+      reason = "Preparing the updated runtime";
+      const release = await snapshot(source, revision);
+      if (previous.closed || failure) {
+        release.lease.release();
+        throw new Error("Original worker exited during preparation");
+      }
       candidate = spawn(release, routing);
+      preparing.signal.addEventListener("abort", () => { void candidate?.stop().catch(() => {}); }, { once: true });
       const initialized = await candidate.rpc("initialize", initializeParams);
       if (initialized.protocolVersion !== initializeResult.protocolVersion || JSON.stringify(initialized.capabilities) !== JSON.stringify(initializeResult.capabilities)) {
         throw new Error("The new MCP protocol or capabilities require an explicit client reconnect");
@@ -452,18 +517,28 @@ export async function runSupervisor(entry, options = {}) {
       const catalog = await candidate.rpc("tools/list", {});
       if (!Array.isArray(catalog.tools) || !catalog.tools.length || catalog.nextCursor) throw new Error("The candidate tool catalog is incomplete");
       const oldCatalog = await previous.rpc("tools/list", {});
+      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
+      if (catalogChanged && initializeResult.capabilities?.tools?.listChanged !== true) throw new Error("The replacement tool catalog requires an explicit client reconnect");
       if (sourceRevision(currentRoot()) !== revision) throw new Error("The installation changed before activation");
       if (routingConfiguration() !== routing) throw new Error("The routing configuration changed before activation");
+      if (previous.clientPending.size || reverse.size) {
+        reason = "A request is still running; its worker is retained";
+        retryAt = Date.now() + pollMs;
+        await candidate.stop();
+        workers.delete(candidate);
+        return;
+      }
+      switching = true;
       quiesced = true;
       const exported = await previous.control("quiesce");
       await candidate.control("restore", exported.state);
       await candidate.control("activate");
       if (stopping) throw new Error("The MCP client disconnected during activation");
+      if (previous.closed || failure) throw new Error("Original worker exited during activation");
       if (candidate.closed) throw new Error("The replacement worker exited during activation");
       active = candidate;
       candidate = null;
       initializeCatalog = catalog;
-      const catalogChanged = JSON.stringify(catalog) !== JSON.stringify(oldCatalog);
       recordCatalog(catalog.tools, catalogChanged);
       activeSince = Date.now();
       failure = null;
@@ -487,6 +562,7 @@ export async function runSupervisor(entry, options = {}) {
       }
       log(reason);
     } finally {
+      preparing = null;
       switching = false;
       for (const message of queue.splice(0)) dispatch(message);
     }
@@ -583,21 +659,30 @@ export async function runSupervisor(entry, options = {}) {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
+    preparing?.abort();
     clearInterval(timer);
     clearTimeout(pruneTimer);
     await Promise.allSettled([...workers].map((worker) => worker.stop(CLIENT_CLOSE_GRACE_MS)));
     process.stdin.pause();
   };
   let timer;
-  lines(process.stdin, (message) => {
+  readMcpFrames(process.stdin, (message) => {
     if (!message || message.jsonrpc !== "2.0" || (!message.method && !hasId(message))) throw new Error("Invalid client JSON-RPC message");
     dispatch(message);
   }, (error) => { log(error.message); void shutdown(); });
   process.stdin.on("end", () => { void shutdown(); });
+  process.stdout.on("error", (error) => {
+    if (!outputClosed) log(`MCP client output closed: ${error.message}`);
+    outputClosed = true;
+    void shutdown();
+  });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { void shutdown(); });
   const preparationStarted = performance.now();
   log(`preparing ${entry} runtime`);
-  const initial = Object.assign(await prepareReleaseSnapshot(root, { cache: snapshotRoot(env), lease: true }), { sourceRoot: root });
+  let initial;
+  try { initial = await snapshot(root); }
+  catch (error) { if (stopping) return; throw error; }
+  finally { preparing = null; }
   log(`prepared ${entry} runtime in ${Math.round(performance.now() - preparationStarted)} ms (${initial.copy})`);
   if (stopping) { initial.lease?.release(); return; }
   observed = initial.revision;
@@ -622,7 +707,7 @@ export async function runSupervisor(entry, options = {}) {
     log(`answered the MCP handshake from the saved copy; worker ready after ${Math.round(performance.now() - preparationStarted)} ms`);
   }
   for (const message of queue.splice(0)) dispatch(message);
-  timer = setInterval(() => { void check(); }, pollMs);
+  timer = setInterval(() => { check().catch((error) => log(`update check failed: ${error.message}`)); }, pollMs);
   schedulePrune();
   log(`supervising ${entry}; installed updates activate after pending work completes`);
 }

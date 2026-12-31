@@ -195,6 +195,20 @@ test("Claude refuses ambiguous, invalid and explicitly declined project trust", 
   }
 });
 
+test("Claude leaves duplicate records alone and never trusts past a declined one", t => {
+  const f = fixture(t, "claude");
+  const records = (canonical, duplicate) => JSON.stringify({ projects: { [f.key + "/"]: duplicate, [f.key]: canonical } });
+  const accepted = { hasTrustDialogAccepted: true }, declined = { hasTrustDialogAccepted: false };
+  f.write(records(accepted, declined));
+  assert.equal(f.trust().changed, false);
+  assert.equal(f.read(), records(accepted, declined));
+  for (const raw of [records({}, declined), records(declined, accepted), records({}, accepted)]) {
+    f.write(raw);
+    assert.throws(() => f.trust(), /Ambiguous/);
+    assert.equal(f.read(), raw);
+  }
+});
+
 test("Claude records exact child trust even under a trusted Git root and respects root denials", t => {
   const f = fixture(t, "claude");
   execFileSync("git", ["-C", f.cwd, "init", "-b", "main"], { env: f.env, stdio: "pipe", windowsHide: true });
@@ -271,4 +285,20 @@ test("Windows trust matching recognizes extended drive paths", { skip: process.p
   assert.equal(f.trust().changed, false);
   f.write(extended + "\ntrust_level = 'untrusted'");
   assert.throws(() => f.trust(), /untrusted/);
+});
+
+test("Codex accepts one folder saved under two spellings only when both are trusted", { skip: process.platform !== "win32" }, t => {
+  const f = fixture(t, "codex");
+  const other = f.key[0].toLowerCase() + f.key.slice(1).toUpperCase();
+  const table = (name, level) => "[projects." + JSON.stringify(name) + "]\ntrust_level = \"" + level + "\"\n";
+  const both = table(f.key, "trusted") + table(other, "trusted");
+  f.write(both);
+  assert.equal(f.trust().changed, false);
+  assert.equal(f.read(), both);
+  for (const raw of [table(f.key, "trusted") + table(other, "untrusted"), table(f.key, "untrusted") + table(other, "trusted"),
+    table(f.key, "trusted") + "[projects." + JSON.stringify(other) + "]\n"]) {
+    f.write(raw);
+    assert.throws(() => f.trust());
+    assert.equal(f.read(), raw);
+  }
 });

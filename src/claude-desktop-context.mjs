@@ -1,7 +1,9 @@
+import { lstatWithDeviceSync, storagePath } from "./file-identity.mjs";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { homeDir } from "./platform.mjs";
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ACCOUNT_ID = new RegExp(`^${UUID}$`, "i");
@@ -23,26 +25,29 @@ const PERMISSION_CLASSES = { bypassPermissions: "bypass", default: "prompting", 
 
 const PERMISSION_MODE = /^[A-Za-z]{1,64}$/;
 
-const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
+export const permissionModeOf = (mode) => typeof mode === "string" && PERMISSION_MODE.test(mode) ? mode : null;
 
-const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
+export const permissionClassOf = (mode) => typeof mode === "string" && Object.hasOwn(PERMISSION_CLASSES, mode) ? PERMISSION_CLASSES[mode] : null;
 
 function result(status, reason, task = {}) {
   return { status, taskId: task.taskId ?? null, title: task.title ?? null, cwd: task.cwd ?? null, permissionMode: task.permissionMode ?? null, permissionClass: task.permissionClass ?? null, ...(task.accountFingerprint ? { accountFingerprint: task.accountFingerprint } : {}), reason };
 }
 
 function sessionsRoot(platform, env) {
-  const home = env.HOME ?? env.USERPROFILE ?? os.homedir();
+  const home = homeDir(env);
   const config = platform === "darwin"
     ? path.join(home, "Library", "Application Support")
     : platform === "win32"
       ? env.APPDATA || path.join(home, "AppData", "Roaming")
       : env.XDG_CONFIG_HOME || path.join(home, ".config");
-  return path.join(config, "Claude", "claude-code-sessions");
+  return storagePath("Claude/claude-code-sessions", config);
 }
 
 function metadataFiles(root, accountId) {
-  if (!path.isAbsolute(root) || !fs.lstatSync(root).isDirectory()) throw new Error("invalid root");
+  if (!path.isAbsolute(root)) throw new Error("invalid root");
+  const directory = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (!directory) throw Object.assign(new Error("missing root"), { code: "ENOENT" });
+  if (!directory.isDirectory()) throw new Error("invalid root");
   const files = [];
   let entryCount = 0;
   const visit = (directory, depth) => {
@@ -73,7 +78,7 @@ function readMetadata(file, budget) {
     const bytes = Buffer.alloc(Number(before.size));
     if (fs.readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error("short read");
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!sameVersion(before, after) || current.isSymbolicLink() || !sameVersion(current, after)) throw new Error("metadata changed");
     budget.versions.set(file, current);
     budget.digests.set(file, createHash("sha256").update(bytes).digest("hex"));
@@ -117,30 +122,20 @@ function canonicalDirectory(directory) {
   return canonical;
 }
 
-export function readClaudeDesktopContext(session, { platform = process.platform, env = process.env, root, account } = {}) {
+function taskSnapshot({ platform = process.platform, env = process.env, root, account }) {
   if (account !== undefined && (account.status !== "verified" || !ACCOUNT_ID.test(account.accountId ?? "") || !account.root)) {
-    return result("missing", "Claude Desktop has no verified signed-in account; wait for sign-in to finish and discover its sessions again.");
+    return { failure: result("missing", "Claude Desktop has no verified signed-in account; wait for sign-in to finish and discover its sessions again.") };
   }
-  if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
-    return result("missing", "A live Claude sessionId is required to identify its Desktop task.");
-  }
-  if (session.bridgeSessionId !== undefined && session.bridgeSessionId !== null &&
-      (typeof session.bridgeSessionId !== "string" || !session.bridgeSessionId.trim())) {
-    return result("mismatch", "The live Claude bridge session identity is invalid.");
-  }
-  let records;
   try {
-    const directory = root ?? (account ? path.join(account.root, "claude-code-sessions") : sessionsRoot(platform, env));
-    if (!fs.existsSync(directory)) return result("missing", "Claude Desktop task metadata is not available on this host.");
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       try {
-        records = readClaudeDesktopTasks({ platform, env, root, account });
-        break;
+        return { records: readClaudeDesktopTasks({ platform, env, root, account }) };
       } catch (error) {
         if (error.message !== "metadata changed" || attempt === 2) throw error;
       }
     }
   } catch (error) {
+    if (error.message === "missing root") return { failure: result("missing", "Claude Desktop task metadata is not available on this host.") };
     const detail = {
       "file limit": " A task metadata file exceeds the 4 MiB per-file limit.",
       "identity limit": " Task identity fields exceed the 32 MiB retained-data limit.",
@@ -153,9 +148,37 @@ export function readClaudeDesktopContext(session, { platform = process.platform,
       "scan limit": "SCAN_LIMIT",
       "metadata changed": "METADATA_CHANGED",
     }[error.message] ?? "UNREADABLE_METADATA";
-    return { ...result("mismatch", `Claude Desktop task metadata could not be read completely and consistently; no task identity is confirmed.${detail}`), diagnostic: { stage: "task_metadata", code } };
+    const mismatch = result("mismatch", `Claude Desktop task metadata could not be read completely and consistently; no task identity is confirmed.${detail}`);
+    return { failure: { ...mismatch, diagnostic: { stage: "task_metadata", code } } };
   }
+}
 
+export function createClaudeDesktopDiscovery() {
+  const accounts = new Map();
+  const snapshot = account => {
+    if (!accounts.has(account)) accounts.set(account, taskSnapshot({ account }));
+    return accounts.get(account);
+  };
+  return {
+    readContext: (session, account) => resolveDesktopSession(session, { account }, () => snapshot(account)),
+    readTasks: account => snapshot(account).records ?? [],
+  };
+}
+
+export function readClaudeDesktopContext(session, options = {}) {
+  return resolveDesktopSession(session, options, () => taskSnapshot(options));
+}
+
+function resolveDesktopSession(session, { platform = process.platform, account }, readSnapshot) {
+  if (typeof session?.sessionId !== "string" || !session.sessionId.trim()) {
+    return result("missing", "A live Claude sessionId is required to identify its Desktop task.");
+  }
+  if (session.bridgeSessionId !== undefined && session.bridgeSessionId !== null &&
+      (typeof session.bridgeSessionId !== "string" || !session.bridgeSessionId.trim())) {
+    return result("mismatch", "The live Claude bridge session identity is invalid.");
+  }
+  const { records, failure } = readSnapshot();
+  if (failure) return failure;
   const primary = records.filter((record) => record.cliSessionId === session.sessionId);
   const bridge = session.bridgeSessionId
     ? records.filter((record) => Array.isArray(record.bridgeSessionIds) && record.bridgeSessionIds.includes(session.bridgeSessionId))
@@ -217,7 +240,7 @@ export function readClaudeDesktopTasks({ platform = process.platform, env = proc
   const currentFiles = metadataFiles(directory, account?.accountId);
   if (files.length !== currentFiles.length || files.some((file, index) => file !== currentFiles[index])) throw new Error("metadata changed");
   for (const file of files) {
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || !sameVersion(current, budget.versions.get(file)) || rereadMetadata(file) !== budget.digests.get(file)) throw new Error("metadata changed");
   }
   return records;

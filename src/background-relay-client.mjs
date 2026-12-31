@@ -1,4 +1,5 @@
 import net from "node:net";
+import { LineBuffer } from "./ipc-frames.mjs";
 import { readRelayConfiguration, relayFailure } from "./background-relay-config.mjs";
 import { RELAY_FRAME_LIMIT, RELAY_REPLY_LIMIT, relayHello, validRelayHello, verifyRelayChallenge, relayOperation, verifyRelayResponse } from "./background-relay-protocol.mjs";
 
@@ -45,7 +46,7 @@ export async function callBackgroundRelay(method, params = {}, { env = process.e
       let connected = false;
       let received = false;
       let retired = false;
-      let buffer = "";
+      const buffer = new LineBuffer();
       let challenge;
       const hello = relayHello(initial.workerId, initial.id);
       const disconnect = (error, code = "WORKER_RELAY_UNAVAILABLE") => {
@@ -55,14 +56,14 @@ export async function callBackgroundRelay(method, params = {}, { env = process.e
         const transient = ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EBUSY", "EPIPE"].includes(error?.code)
           || connected && code === "WORKER_RELAY_INTERRUPTED";
         if (!sent && !received && attempts < 12 && transient) {
+          const wait = Math.min(250 * 2 ** (attempts - 1), 1000);
           const remaining = deadline - Date.now();
-          if (remaining <= 0) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }
-          retryTimer = setTimeout(attempt, Math.min(250 * 2 ** (attempts - 1), 1000, remaining));
+          if (remaining <= wait) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }
+          retryTimer = setTimeout(attempt, wait);
         } else finish(failed(code, "The independent relay connection ended before a verified receipt was received"));
       };
       try { current = socket = connect(connection.endpoint); }
       catch (error) { disconnect(error); return; }
-      current.setEncoding("utf8");
       current.on("connect", () => {
         if (complete || retired) return;
         if (Date.now() >= deadline) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }
@@ -74,16 +75,14 @@ export async function callBackgroundRelay(method, params = {}, { env = process.e
       current.on("close", () => disconnect(null, "WORKER_RELAY_INTERRUPTED"));
       current.on("data", data => {
         if (complete || retired) return;
-        if (Buffer.byteLength(data)) received = true;
-        buffer += data;
-        if (Buffer.byteLength(buffer) > (challenge ? RELAY_REPLY_LIMIT : 4096)) { finish(failed("WORKER_REPLY_TOO_LARGE", "The relay response exceeded its limit")); return; }
-        const end = buffer.indexOf("\n");
-        if (end < 0) return;
-        if (buffer.slice(end + 1).length) { finish(failed("WORKER_REPLY_INVALID", "The relay sent multiple or trailing protocol frames")); return; }
+        if (data.length) received = true;
+        if (buffer.byteLength + data.length > (challenge ? RELAY_REPLY_LIMIT : 4096)) { finish(failed("WORKER_REPLY_TOO_LARGE", "The relay response exceeded its limit")); return; }
+        const frame = buffer.read(data);
+        if (!frame) return;
+        if (frame.next !== data.length) { finish(failed("WORKER_REPLY_INVALID", "The relay sent multiple or trailing protocol frames")); return; }
         let message;
-        try { message = JSON.parse(buffer.slice(0, end)); }
+        try { message = JSON.parse(frame.line); }
         catch { finish(failed("WORKER_REPLY_INVALID", "The relay response is not valid JSON")); return; }
-        buffer = "";
         if (!challenge) {
           if (!verifyRelayChallenge(connection.token, hello, message)) { finish(failed("WORKER_RELAY_AUTH_FAILED", "The local endpoint could not prove its relay identity; no operation was sent")); return; }
           if (Date.now() >= deadline) { finish(failed("WORKER_RELAY_TIMEOUT", "The independent relay did not answer before the deadline")); return; }

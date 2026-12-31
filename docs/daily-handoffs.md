@@ -39,23 +39,49 @@ target according to the work.
 
 | Intent | Target | What happens |
 | --- | --- | --- |
-| Use the project's current conversation, or start one if needed | `target: "auto"` without `expectedTaskId` | Use the only running Code session in that exact folder. Start one if none is running. Multiple matches require an explicit choice. |
-| Start independent work | `target: "new"` without `expectedTaskId` | A new Code conversation starts even if another session is running there. |
+| Reach the project's open conversation, also for independent new work | `target: "auto"` without `expectedTaskId` | Use the only open Code session in that exact folder. Multiple matches require an explicit choice. If none is open, nothing is sent and the result is `CLAUDE_SESSION_NOT_READY`. |
 | Continue a specific task | `target: "auto"` with `expectedTaskId` | Only the selected task is eligible, including for queued delivery. |
 
-For a new conversation, the bridge automatically submits a one-time handshake
-asking Claude to reply `READY`. On macOS this requires Accessibility permission.
-The bridge verifies the reply, account, task, process and exact path before
-sending the work through the relay. The work message stays out of the URL
-and composer. A blocked handshake withholds the message.
+The bridge never creates a Claude conversation. Claude Desktop offers other
+programs only one way to start one, which is to fill in its composer, and the
+bridge does not use it. Open a Claude Code session in the project folder once
+and keep it open. Messages then go straight to it. Each send has its own
+receipt. Use `read_claude_delivery` with its `msgId` and keep the original
+receipt when delivery is uncertain.
 
-For session creation, supply a fresh UUID in the optional `requestId` field.
-If the handshake is pending or creation is uncertain, repeat the original
-call from the same sending task with the same ID, target, message and directory.
-This checks the original creation and can finish delivery after verification.
-Once a `msgId` is available, use `read_claude_delivery` with that ID.
-An ordinary send to an existing session has its own receipt. Never change
-the creation ID to retry uncertain work.
+### Avoid duplicate sends
+
+For a message to an existing Desktop task, generate one UUID in
+`idempotencyKey` on the first call to `send_to_claude_session` or
+`send_to_codex_thread`. Keep the same key, sender, destination, content and
+options if the call is interrupted. A duplicate returns the original receipt.
+Use a new key only for a distinct action, including an intentional repetition
+of the same words. Changing the key to retry uncertain work can send it twice.
+
+Without a key, identical sends from the same task normally share a receipt for
+one hour. The guard works across MCP processes on one host. A waiting Claude
+message keeps its queue ID when the session reopens. Read that ID with
+`read_claude_delivery`. For a Codex task, use `wait_codex_reply` with the
+original `deliveryId`. Creation and Fleet operations still use `requestId`.
+
+If the Codex relay goes offline after a send, a retry can still report the
+original receipt and its last verified status. `accepted` confirms the send
+or task creation. It does not confirm a reply. `unconfirmed` means delivery
+is still uncertain. Wait for the same relay to reconnect, then call
+`wait_codex_reply` with that receipt. If the receipt is damaged or belongs
+to another sender or account, inspect the original task before taking
+further action. Do not submit a replacement.
+
+If Claude disconnects, a matching retry can return the original receipt
+without a reply. Use `read_claude_delivery` with the original ID. If the exact
+destination is uncertain, the diagnostic reports `retrySafe: false`. A failed
+attempt to reconnect does not establish that the first send failed.
+
+For Antigravity and background workers, keep the original `requestId`.
+After an ID conflict, inspect `read_antigravity_delivery` or
+`read_worker_delivery` with that ID from the original account. A
+`not_sent` result describes only the latest attempt. If `retrySafe` is
+false, do not resubmit automatically or switch to a new ID.
 
 ## Continue an existing Claude task
 
@@ -79,9 +105,11 @@ can return `status: "queued"` and `sent: false` when the recipient's
 `crossSessionInbound` is `accept` and queueing is enabled. Keep the `queueId`
 and [check the queue](../REFERENCE.md#queued-delivery-to-a-dormant-session).
 The message waits for the same task to open. Do not resend it.
-`CLAUDE_SESSION_NOT_READY` with `sent: false` means the requested endpoint
-is unavailable and the message was not queued. Reconnect that task before
-retrying. For `CLAUDE_SESSION_NOT_FOUND`, verify the exact identity again.
+On a fresh request, `CLAUDE_SESSION_NOT_READY` with `sent: false` means the
+requested endpoint is unavailable and this attempt did not queue a message.
+Check the original receipt before retrying. Retry only if the diagnostic
+reports `retrySafe: true` and the same task is available again.
+For `CLAUDE_SESSION_NOT_FOUND`, verify the exact identity again.
 
 Peer messages include the bridge's advertised name through Claude's supported
 `from-name` envelope field. Claude determines the native wording and verifies

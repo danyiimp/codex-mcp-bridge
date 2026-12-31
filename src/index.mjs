@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { activeClaudeDesktopConfigPath } from "./desktop-account-context.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -11,7 +12,6 @@ import {
   IS_MACOS,
   IS_WINDOWS,
   PLATFORM_LABEL,
-  claudeDesktopConfigPath,
   codexThreadUrl,
   hasCodexDesktopApp,
   isDesktopAppServerRunning,
@@ -31,7 +31,7 @@ import { desktopTasksConfigured } from "./native-relay.mjs";
 import { exitForVersionRequest } from "./cli-version.mjs";
 import { createRuntimeState } from "./runtime-state.mjs";
 import { assertRoutingReload, clientReloadReason, createReloadControl } from "./reload-control.mjs";
-import { accountIdentity, assertAccountIdentity, publicAccountState, readBridgeAccounts, requireBridgeAccounts } from "./bridge-account-context.mjs";
+import { accountIdentity, assertAccountIdentity, claudeAccounts, publicAccountState, readBridgeAccounts, requireBridgeAccounts, selectClaudeAccount } from "./bridge-account-context.mjs";
 import { createQueuedDeliveryDrain, createQueuedDeliveryStore, queuedDeliveryEnabled } from "./queued-claude-delivery.mjs";
 import { PeerEndpoint, assertClaudeSessionCwd, listClaudeSessions, readTranscriptOutcome } from "./peer-protocol.mjs";
 import { readClaudeInboundPolicy } from "./claude-inbound-policy.mjs";
@@ -41,8 +41,9 @@ import { bridgeReadiness } from "./bridge-readiness.mjs";
 import { captureDesktopProjectScope } from "./project-scope.mjs";
 import { planDesktopWorkspace } from "./desktop-workspace.mjs";
 import { trustDesktopWorkspace } from "./desktop-workspace-trust.mjs";
-import { DesktopReplyReceipts } from "./desktop-reply-receipts.mjs";
+import { DesktopReplyReceipts, unavailableDelivery } from "./desktop-reply-receipts.mjs";
 import { registerDesktopReadTools } from "./desktop-read-tools.mjs";
+import { WORK_ROUTER_GUIDANCE, registerWorkRouterTools } from "./work-router-tools.mjs";
 import { PROJECT_SETUP_TOOLS, registerProjectOnboardingTools } from "./project-onboarding-tools.mjs";
 import { createRelayWake, relayWakeEnabled } from "./relay-wake.mjs";
 import { withBridgeDiagnostic } from "./recipient-preflight.mjs";
@@ -52,7 +53,7 @@ import { fleetSender, FLEET_SESSION_TOOLS, registerFleetSessionTools } from "./f
 
 exitForVersionRequest(import.meta.url);
 
-const VERSION = "2.8.1-csb.1";
+const VERSION = "3.2.5-csb.1";
 const log = (msg) => process.stderr.write(`[codex-mcp-bridge] ${msg}\n`);
 
 /**
@@ -106,8 +107,9 @@ async function assertDesktopOperation(context, { verifyProcess = false } = {}) {
   runtime.assertCurrent();
   const accounts = readBridgeAccounts();
   assertAccountIdentity(context.accounts, accounts);
+  const selected = selectClaudeAccount(accounts, context.accounts.claude);
   await assertClaudeSenderContext(context.caller, {
-    account: accounts.claude,
+    account: selected.claude, profiles: selected.claudeProfiles,
     ...(!verifyProcess ? { readAncestry: async () => context.caller.lineage } : {}),
   });
   context.signal?.throwIfAborted();
@@ -145,6 +147,11 @@ function trustCodexWorkspace(context) {
     recheck();
   } });
   context.trustedProject ||= result.changed;
+}
+
+function desktopConfigLocation() {
+  try { return activeClaudeDesktopConfigPath(); }
+  catch (error) { return `unresolved (${error.message})`; }
 }
 
 const asSentence = (text) => /[.!?]$/.test(text) ? text : `${text}.`;
@@ -292,8 +299,109 @@ function creationVerificationFailure({ created, deliveryId, requestId, err }) {
     threadId ? "Task was accepted; do not resend. Resolve the verification error, then continue observing with wait_codex_reply and this deliveryId." : "Do not resend or create again. Continue observing with wait_codex_reply and this deliveryId.");
   return {
     ...textResult(lines.join("\n"), true),
-    structuredContent: { ...failure(err, { deliveryState: threadId ? "sent" : "unknown", readOnly: false, requestId, deliveryId, threadId }).structuredContent, threadId, deliveryStatus: threadId ? "accepted" : "unconfirmed", ...(deliveryId ? { deliveryId } : {}), nextAction: deliveryId ? "wait_codex_reply" : "none" },
+    structuredContent: {
+      ...failure(err, { deliveryState: threadId ? "sent" : "unknown", readOnly: false, requestId, deliveryId, threadId }).structuredContent,
+      threadId, deliveryStatus: threadId ? "accepted" : "unconfirmed", sent: threadId ? true : null, retrySafe: false,
+      ...(requestId ? { requestId } : {}), ...(deliveryId ? { deliveryId } : {}), nextAction: deliveryId ? "wait_codex_reply" : "none",
+    },
   };
+}
+
+function existingDelivery({ id, delivered }, offline = false) {
+  const { threadId, deliveryStatus } = delivered;
+  const guidance = offline ? " The relay is offline. Wait for it to reconnect and do not resend." : "";
+  return {
+    ...textResult(`Existing Codex delivery. No additional prompt was sent.${guidance} Inspect the original delivery with wait_codex_reply.\nthreadId: ${threadId}\ndeliveryId: ${id}\ndeliveryStatus: ${deliveryStatus}`),
+    structuredContent: { threadId, deliveryId: id, deliveryStatus, status: "existing", duplicate: true,
+      sent: deliveryStatus === "accepted" ? true : null, retrySafe: false, nextAction: "wait_codex_reply" },
+  };
+}
+
+const relayInterruptions = new Set(["RELAY_UNREACHABLE", "RELAY_RELOADING", "RELAY_STOPPING", "RELAY_TIMEOUT", "NATIVE_PIPE_UNAVAILABLE", "DESKTOP_RESPONSE_DEADLINE"]);
+
+async function savedDelivery(context, input) {
+  if (context.name === "wait_codex_reply") {
+    const delivered = replyReceipts.read(input.deliveryId, context);
+    if (!delivered.creationObservation) return { id: input.deliveryId, delivered };
+    return replyReceipts.findCreation(desktopTasks.receipts, context, { deliveryId: input.deliveryId });
+  }
+  const cwd = input.cwd ? realpathSync.native(resolveWorkspacePath(input.cwd).path) : undefined;
+  const options = { name: input.name, model: input.model ?? DEFAULT_MODEL, effort: input.effort ?? DEFAULT_EFFORT };
+  if (context.name !== "send_to_codex_thread") {
+    return replyReceipts.findCreation(desktopTasks.receipts, context, { cwd, prompt: input.prompt, requestId: input.requestId, ...options });
+  }
+  return replyReceipts.findSend({ threadId: input.threadId, prompt: input.prompt, cwd }, context,
+    { idempotencyKey: input.idempotencyKey, ...options });
+}
+
+async function runDesktopTool(context, handler, args) {
+  const observing = context.name === "wait_codex_reply";
+  if (!observing && !["send_to_codex_thread", "start_codex_thread", "delegate_to_codex"].includes(context.name)) return handler(...args);
+  let result;
+  try {
+    result = await handler(...args);
+  } catch (error) {
+    if (!observing) throw error;
+    result = failure(error, { deliveryId: args[0].deliveryId });
+    if (!relayInterruptions.has(result.structuredContent?.diagnostic?.code)) throw error;
+  }
+  if (!result.isError || context.dispatched || result.structuredContent?.deliveryId) return result;
+  const { code, retrySafe } = result.structuredContent?.diagnostic ?? {};
+  const interrupted = relayInterruptions.has(code);
+  const [input] = args;
+  if (!interrupted && (!retrySafe || !input.prompt?.trim() || (input.cwd && !existsSync(input.cwd)))) return result;
+  let saved;
+  try {
+    saved = await savedDelivery(context, input);
+    if (!saved) return result;
+    const { threadId, cwd, deliveryStatus } = saved.delivered;
+    if (!["accepted", "unconfirmed"].includes(deliveryStatus)) throw new Error("Invalid saved delivery status");
+    security.assertCwd(cwd);
+    if (threadId) security.assertThread(threadId, cwd);
+    captureDesktopProjectScope(context.caller.cwd, cwd);
+  } catch (error) {
+    if (interrupted) {
+      if (error?.code === "CODEX_DELIVERY_CONFLICT") return failure(error);
+      return failure(unavailableDelivery(), { deliveryState: "unknown" });
+    }
+  }
+  if (!interrupted) return withBridgeDiagnostic(result, null, { deliveryState: "unknown" });
+  if (context.name === "send_to_codex_thread") return existingDelivery(saved, true);
+  if (!observing) {
+    const err = Object.assign(new Error("The relay is unavailable. The existing task was not recreated."), { code });
+    return creationVerificationFailure({ created: saved.delivered, requestId: saved.requestId, deliveryId: saved.id, err });
+  }
+  const { threadId, deliveryStatus } = saved.delivered;
+  result.content.push({ type: "text", text: `deliveryId: ${saved.id}\ndeliveryStatus: ${deliveryStatus}` });
+  result.structuredContent = { ...result.structuredContent, deliveryId: saved.id, threadId, deliveryStatus,
+    retrySafe: false, nextAction: "wait_codex_reply" };
+  return result;
+}
+
+function sendVerificationFailure({ threadId, deliveryId, err }) {
+  const failed = failure(err, { deliveryState: "unknown", readOnly: false, deliveryId, threadId });
+  const [message, ...rest] = failed.content;
+  return {
+    ...failed,
+    content: [{ ...message, text: [message.text, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, "deliveryStatus: unconfirmed", "The prompt may have been delivered. Do not resend. Continue observing with wait_codex_reply and this deliveryId."].join("\n") }, ...rest],
+    structuredContent: { ...failed.structuredContent, threadId, deliveryId, deliveryStatus: "unconfirmed", nextAction: "wait_codex_reply" },
+  };
+}
+
+function acceptedDeliveryFailure({ threadId, deliveryId, requestId, phase, err, notes = [] }) {
+  const receipt = phase === "receipt";
+  const code = receipt ? "CODEX_REPLY_RECEIPT_UNAVAILABLE" : "CODEX_REPLY_OBSERVATION_FAILED";
+  const reason = receipt ? "The reply receipt could not be verified." : "The reply could not be verified.";
+  const resume = !receipt && Boolean(deliveryId);
+  const lines = [...notes, `threadId: ${threadId}`, ...(requestId ? [`requestId: ${requestId}`] : []),
+    ...(deliveryId ? [`deliveryId: ${deliveryId}`] : []), "deliveryStatus: accepted", `Task was accepted. ${reason} Do not resend.`,
+    resume ? "Resolve the observation error, then use wait_codex_reply with this deliveryId." : "Inspect the existing task and its original receipt."];
+  return withBridgeDiagnostic({
+    ...textResult(lines.join("\n"), true),
+    structuredContent: { threadId, deliveryId, deliveryStatus: "accepted", responseStatus: "unavailable", sent: true,
+      retrySafe: false, nextAction: resume ? "wait_codex_reply" : "inspect_existing_task" },
+  }, new Error(reason, { cause: err }), { component: "codex-bridge", operation: desktopOperation.getStore()?.name,
+    phase, code, deliveryState: "sent", threadId, deliveryId, requestId });
 }
 
 async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort, timeoutSec, openInApp, prepareProject = true, waitForReply = true }) {
@@ -325,8 +433,22 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     dedupeName: name ?? "", requestId, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, deadline,
     onPrepared: (delivered) => replyReceipts.create(delivered, desktopOperation.getStore()),
   });
-  const deliveryId = created.deliveryId;
-  let delivered = deliveryId ? replyReceipts.read(deliveryId, desktopOperation.getStore()) : null;
+  let deliveryId = created.deliveryId;
+  let delivered = null;
+  let unreadableReceipt = null;
+  try {
+    if (deliveryId) delivered = replyReceipts.read(deliveryId, desktopOperation.getStore());
+  } catch (err) {
+    if (!created.reused) {
+      if (!created.threadId) return creationVerificationFailure({ created, deliveryId, requestId, err: new Error("The reply receipt could not be verified.", { cause: err }) });
+      return acceptedDeliveryFailure({ threadId: created.threadId, deliveryId, requestId, phase: "receipt", err });
+    }
+    unreadableReceipt = `The original reply receipt cannot be read here: ${err.code === "ENOENT" ? "it is no longer stored" : err.message}.`;
+    if (!created.threadId) {
+      return failure(new Error(`The original Desktop creation is still unconfirmed. ${unreadableReceipt} Do not resend or create again. Inspect the task list in Codex Desktop, or observe the creation from the Claude session that started it.`), { deliveryState: "unknown", readOnly: false, requestId });
+    }
+    deliveryId = undefined;
+  }
   if (delivered?.creationObservation) {
     let resolved;
     try {
@@ -343,6 +465,7 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     created.threadId = resolved.threadId;
   }
   const notes = [];
+  if (unreadableReceipt) notes.push(unreadableReceipt);
   if (workspace.note) notes.push(workspace.note);
   if (context.workspace?.created) notes.push("Created the project directory.");
   if (context.trustedProject) notes.push("Configured Codex trust for this project directory.");
@@ -377,7 +500,7 @@ async function delegateDesktopTask({ cwd, prompt, name, requestId, model, effort
     if (Date.now() >= deadline && /deadline|timed out|within \d+ms/.test(err.message)) {
       return replyResult(delivered, deliveryId, { threadId: created.threadId, status: "timeout", responseStatus: "unavailable", text: "" }, lines);
     }
-    return textResult([...lines, `Task was accepted; observation failed: ${err.message}`, `deliveryId: ${deliveryId}`, "Do not resend the prompt. Resolve the observation error, then use wait_codex_reply."].join("\n"), true);
+    return acceptedDeliveryFailure({ threadId: created.threadId, deliveryId, requestId, phase: "observation", err, notes });
   }
 }
 
@@ -401,14 +524,21 @@ async function createCodexThread({ cwd, model, name, prompt }) {
     await client.releaseThread(thread.id).catch(() => {});
     throw err;
   }
-  const threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
-  if (threadName) {
-    await client.call("thread/name/set", { threadId: thread.id, name: threadName });
-  }
   client.markAttached(thread.id, thread);
   security.registerThread(thread.id);
+  let threadName = name || prompt ? threadNameFor({ cwd: thread.cwd ?? workspace.path, prompt, name }) : null;
+  let nameNote = null;
+  if (threadName) {
+    try {
+      await client.call("thread/name/set", { threadId: thread.id, name: threadName });
+    } catch (err) {
+      nameNote = `could not name the thread: ${err.message}`;
+      threadName = null;
+    }
+  }
   return {
     threadId: thread.id,
+    nameNote,
     name: threadName ?? thread.name ?? "(unnamed)",
     cwd: thread.cwd ?? workspace.path,
     rollout: thread.path ?? "(not written yet)",
@@ -486,6 +616,7 @@ function formatTurn(result, { desktop = false } = {}) {
     lines.push(`errors: ${result.errors.map((e) => e.message ?? JSON.stringify(e)).join(" | ")}`);
   }
   if (result.responseStatus) lines.push(`response: ${result.responseStatus}`);
+  if (result.responseScope === "same_turn_final") lines.push("Codex received this message during an active turn. The final reply may cover other work in that turn.");
   if (result.assistantItems?.length) lines.push(`assistant item IDs: ${result.assistantItems.map((item) => item.id).join(", ")}`);
   if (result.replySha256) lines.push(`reply sha256: ${result.replySha256}`);
   if (result.observationStatus === "unavailable") lines.push(`response observation: unavailable${result.observationReason ? ` - ${result.observationReason}` : ""}`);
@@ -526,7 +657,7 @@ const server = new McpServer(
       "Use send_to_codex_thread only when an existing threadId is intentional; use " +
       "list_codex_threads or read_codex_thread to inspect sessions and codex_bridge_status to inspect wiring. " +
       "When a Desktop send returns nextAction=wait_codex_reply, continue observing with that tool and the returned deliveryId until completion, user input is required, or the user stops the task. Never resend to obtain a reply. Each observation is bounded, and the receipt survives reconnection. " +
-      BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
+      WORK_ROUTER_GUIDANCE + BACKGROUND_WORKER_GUIDANCE + AGENT_PROMPT_GUIDANCE,
   },
 );
 
@@ -555,8 +686,9 @@ function registerTool(name, definition, handler) {
         const startedAt = Date.now();
         const deadline = startedAt + callBudgetMs;
         const accounts = readBridgeAccounts();
-        const identity = requireBridgeAccounts(accounts);
-        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude }));
+        requireBridgeAccounts(selectClaudeAccount(accounts, claudeAccounts(accounts)[0]?.fingerprint));
+        const caller = requireClaudeSenderContext(await readClaudeSenderContext({ account: accounts.claude, profiles: accounts.claudeProfiles }));
+        const identity = requireBridgeAccounts(selectClaudeAccount(accounts, caller.accountFingerprint));
         const readOnly = definition.annotations?.readOnlyHint === true;
         const context = { name, accounts: identity, caller, dispatched: false, startedAt, deadline, signal: args.at(-1)?.signal, readOnly, projectSetup: PROJECT_SETUP_TOOLS.has(name) };
         const guidance = deliveryReadGuidance(name, args[0]);
@@ -564,7 +696,7 @@ function registerTool(name, definition, handler) {
           let completed = false;
           try {
             await assertDesktopOperation(context);
-            const result = await handler(...args);
+            const result = await runDesktopTool(context, handler, args);
             completed = true;
             await assertDesktopOperation(context);
             if (result.isError && !context.dispatched && result.structuredContent?.responseVersion !== 1) {
@@ -573,7 +705,7 @@ function registerTool(name, definition, handler) {
             }
             return result;
           } catch (error) {
-            return withheldDesktopResult(error, context, { readOnly, completed, guidance });
+            return withheldDesktopResult(error, context, { readOnly, completed, guidance: error?.code === "REPLY_ACCOUNT_CHANGED" ? null : guidance });
           }
         });
       }
@@ -593,11 +725,13 @@ function registerTool(name, definition, handler) {
 registerBackgroundTools(registerTool);
 registerFleetSessionTools(registerTool, { identify: async () => {
   runtime.assertCurrent();
-  const { claude } = readBridgeAccounts();
-  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, includePermissions: true }));
+  const { claude, claudeProfiles } = readBridgeAccounts();
+  const identity = requireClaudeSenderContext(await readClaudeSenderContext({ account: claude, profiles: claudeProfiles, includePermissions: true }));
   security.assertCwd(identity.cwd);
   return fleetSender("claude", identity, identity.accountFingerprint);
 } });
+
+registerWorkRouterTools(registerTool, { caller: "claude", identify: async () => ({ claudeFingerprint: desktopOperation.getStore()?.accounts?.claude ?? null }) });
 
 registerDesktopReadTools(registerTool, {
   desktopTasksEnabled, desktopTasks, replyReceipts, security, client,
@@ -662,6 +796,7 @@ registerTool(
       if (requestId !== undefined) throw new Error("Creation requestId requires Desktop native delivery; legacy app-server mode cannot safely deduplicate this request. No task was created.");
       const created = await createCodexThread({ cwd, prompt, name, model });
       if (created.workspace.note) notes.push(created.workspace.note);
+      if (created.nameNote) notes.push(created.nameNote);
       if (shouldOpen && !shouldRelease) {
         try {
           notes.push(`opened in Codex app: ${await openThreadInCodexApp(created.threadId)}`);
@@ -714,13 +849,15 @@ registerTool(
       "Send a prompt as a new user turn inside an existing Codex thread and wait for Codex to answer. " +
       "Use only for the same unfinished task, including follow-up fixes, clarifications, or results; independent new work belongs in a new conversation when authorized. " +
       "The thread keeps its full history, cwd and model. Use list_codex_threads first if you do not know the threadId. " +
-      "Desktop-owned tasks must use Desktop native delivery; an open task is a valid destination. " +
+      "Desktop-owned tasks must use Desktop native delivery. An active task can receive a distinct follow-up while the original reply is pending. A same_turn_final reply can cover other work in that turn. " +
       "A Desktop send prepares a durable deliveryId before dispatch. An ambiguous acknowledgement is marked unconfirmed, never accepted without evidence. If it times out, continue automatically with wait_codex_reply using that ID; never resend to obtain the answer. " +
+      "Reuse the same idempotencyKey for one Desktop action across retries. Identical prompts without a key reuse the original receipt for an hour after acceptance and while delivery is uncertain. " +
       "If legacy delivery reports an active writer, inspect codex_bridge_status and repair the native relay/configuration. " +
       "Do not close the task, create a replacement, or ask the user to copy the message manually.",
     inputSchema: {
       threadId: z.string().describe("Codex thread id (UUID) - get it from list_codex_threads"),
       prompt: z.string().describe(`The message to send to Codex as a new user turn. ${PROMPT_FIELD_HINT}`),
+      idempotencyKey: z.string().uuid().optional().describe("Stable UUID for a Desktop send to an existing task. Keep it on retries. Choose a fresh UUID only for an independent action."),
       timeoutSec: z
         .number()
         .int()
@@ -751,14 +888,19 @@ registerTool(
       openWorldHint: true,
     },
   },
-  async ({ threadId, prompt, timeoutSec, cwd, model, effort, name, openInApp, releaseAfterTurn }) => {
+  async ({ threadId, prompt, idempotencyKey, timeoutSec, cwd, model, effort, name, openInApp, releaseAfterTurn }) => {
+    if (idempotencyKey && !desktopTasksEnabled) return failure(Object.assign(new Error("Durable delivery keys require Desktop native delivery. No prompt was sent."), { code: "CODEX_DESKTOP_REQUIRED", sent: false }));
     const deadline = desktopTasksEnabled ? desktopOperation.getStore()?.deadline ?? Date.now() + DESKTOP_TOOL_BUDGET_MS : undefined;
     const replyBudgetMs = Math.min((timeoutSec ?? 40) * 1000, DESKTOP_TOOL_BUDGET_MS);
     let replyDeadline;
     let acceptedDelivery;
     let deliveryId;
+    let reservation;
     let sendExpired = false;
-    return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async () => {
+    const assertActive = () => {
+      if (sendExpired || Date.now() >= deadline) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
+    };
+    return (desktopTasksEnabled ? desktopTasks : client).withThread(threadId, async releaseWrite => {
       const notes = [];
       const shouldOpen = openInApp ?? DEFAULT_OPEN_IN_APP;
       const shouldRelease = releaseAfterTurn ?? DEFAULT_RELEASE_AFTER_TURN;
@@ -766,12 +908,21 @@ registerTool(
         if (desktopTasksEnabled) {
           const workspace = cwd ? resolveWorkspacePath(cwd) : null;
           if (workspace) security.assertCwd(workspace.path);
-          const delivered = await desktopTasks.send({ threadId, prompt, cwd: workspace?.path, model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name, deadline, ackTimeoutMs: replyBudgetMs, onPrepared: (prepared) => {
-            if (sendExpired) throw Object.assign(new Error("The Desktop send deadline elapsed before dispatch. No prompt was sent."), { code: "DESKTOP_RESPONSE_DEADLINE", sent: false });
-            deliveryId = replyReceipts.create(prepared, desktopOperation.getStore());
-            replyDeadline = Math.min(deadline, Date.now() + replyBudgetMs);
-            acceptedDelivery = prepared;
-          } });
+          const options = { model: model ?? DEFAULT_MODEL, effort: effort ?? DEFAULT_EFFORT, name };
+          const delivered = await desktopTasks.send({
+            threadId, prompt, cwd: workspace?.path, ...options, deadline, ackTimeoutMs: replyBudgetMs,
+            beforeDispatch: (prepared) => {
+              assertActive();
+              reservation = replyReceipts.reserveSend(prepared, desktopOperation.getStore(), { idempotencyKey, ...options });
+              if (reservation.duplicate) throw Object.assign(new Error("The original Codex delivery already exists."), { code: "CODEX_DELIVERY_DUPLICATE" });
+            },
+            onPrepared: (prepared) => {
+              assertActive();
+              deliveryId = reservation.id;
+              replyDeadline = Math.min(deadline, Date.now() + replyBudgetMs);
+              acceptedDelivery = prepared;
+            },
+          });
           acceptedDelivery = delivered;
           if (delivered.deliveryStatus === "accepted") replyReceipts.acknowledge(deliveryId, delivered, desktopOperation.getStore());
           notes.push(delivered.deliveryStatus === "unconfirmed" ? "Desktop delivery acknowledgement timed out; delivery is unconfirmed. Continue observing this receipt; do not resend." : "sent through Codex Desktop; no external app-server writer", `cwd: ${delivered.cwd}`);
@@ -784,11 +935,12 @@ registerTool(
               notes.push(`task was accepted; opening its page failed: ${err.message}`);
             }
           }
+          releaseWrite();
           try {
             const result = await desktopTasks.wait(threadId, { timeoutMs: Math.max(0, replyDeadline - Date.now()), previousTurnId: delivered.previousTurnId, responseObservation: delivered.responseObservation });
             return replyResult(delivered, deliveryId, result, notes);
           } catch (err) {
-            return textResult([...notes, `threadId: ${threadId}`, `deliveryId: ${deliveryId}`, `Task was accepted; observation failed: ${err.message}. Do not resend. Use wait_codex_reply only after resolving the observation error.`].join("\n"), true);
+            return acceptedDeliveryFailure({ threadId, deliveryId, phase: "observation", err, notes });
           }
         }
         const authorizedThread = await assertThreadAccess(threadId);
@@ -843,7 +995,11 @@ registerTool(
         const held = shouldOpen && !shouldRelease && client.holdsThread(threadId) ? writerLockWarning(threadId) : "";
         return textResult(`${notes.length ? `${notes.join("\n")}\n` : ""}${body}${held}`, failed);
       } catch (err) {
-        if (acceptedDelivery?.deliveryStatus === "accepted") return textResult(`threadId: ${threadId}\ndeliveryId: ${deliveryId}\nTask was accepted, but its reply receipt could not be updated: ${err.message}. Inspect the existing task; do not resend.`, true);
+        if (acceptedDelivery?.deliveryStatus === "accepted") return acceptedDeliveryFailure({ threadId, deliveryId, phase: "receipt", err, notes });
+        if (err.code === "CODEX_DELIVERY_UNAVAILABLE") return failure(err, { deliveryState: "unknown" });
+        if (reservation?.duplicate) return existingDelivery(reservation);
+        if (deliveryId && err?.sent !== false && err?.cause?.sent !== false) return sendVerificationFailure({ threadId, deliveryId, err });
+        if (reservation) replyReceipts.releaseUnsent(reservation);
         return failure(err);
       }
     }, {
@@ -893,7 +1049,7 @@ registerTool(
       if (cwd) {
         const workspace = resolveWorkspacePath(cwd);
         security.assertCwd(workspace.path);
-        params.cwd = { paths: [workspace.path] };
+        params.cwd = [workspace.path];
       }
       if (searchTerm) params.searchTerm = searchTerm;
       const method = loadedOnly ? "thread/loaded/list" : "thread/list";
@@ -919,7 +1075,7 @@ registerTool(
         rows.push(...security.filterThreads(threads.flatMap((thread) => {
           try {
             const normalized = normalizeThreadCwd(thread, { strict: true });
-            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd.paths[0], normalized.cwd))) return [];
+            if (loadedOnly && params.cwd && (!normalized?.cwd || path.relative(params.cwd[0], normalized.cwd))) return [];
             if (loadedOnly && searchTerm && !String(normalized?.name ?? normalized?.preview ?? "").toLowerCase().includes(searchTerm.toLowerCase())) return [];
             return [normalized];
           } catch {
@@ -985,6 +1141,7 @@ registerTool(
           `  cwd: ${created.cwd}`,
           `  rollout: ${created.rollout}`,
           ...(created.workspace.note ? [`  note: ${created.workspace.note}`] : []),
+          ...(created.nameNote ? [`  note: ${created.nameNote}`] : []),
         ].join("\n"),
       );
     } catch (err) {
@@ -1127,7 +1284,8 @@ registerTool(
       const targetCwd = cwd ? resolveWorkspacePath(cwd).path : undefined;
       const authorization = security.effectiveAccessScope(targetCwd);
       const native = await desktopTasks.status({ cwd: targetCwd });
-      const sender = await readClaudeSenderContext({ account: readBridgeAccounts().claude });
+      const { claude, claudeProfiles } = readBridgeAccounts();
+      const sender = await readClaudeSenderContext({ account: claude, profiles: claudeProfiles });
       const readiness = bridgeReadiness({ sender, scope: security.hardenedRoots.mode === "project-policy" ? security.hardenedRoots : { assert: (candidate) => { security.assertCwd(candidate); return candidate; } }, targetCwd, nativeAvailable: native.available, nativeDiagnostic: native.diagnostic, verifyTargetProject: captureDesktopProjectScope, authorizationMode: authorization.mode, existingTasks: authorization.existingTasks, savedProject: native.targetProject });
       const { targetProject: _targetProject, ...nativeStatus } = native;
       return { ...textResult([
@@ -1142,7 +1300,7 @@ registerTool(
         "app-server:     disabled in Desktop-only mode; no external endpoint is contacted",
         "autostart:      off; external app-server fallback is disabled",
         `security:       thread policy ${security.threadPolicy}, ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}; task permissions belong to Codex Desktop`,
-        `claude desktop config: ${claudeDesktopConfigPath()}`,
+        `claude desktop config: ${desktopConfigLocation()}`,
         `sender context: ${sender.status}${sender.taskId ? `; task ${sender.taskId}` : ""}`,
         ...(readiness.projectPolicy ? [`project policy: ${readiness.projectPolicy.file}; revision ${readiness.projectPolicy.revision ?? "unavailable"}; changes apply on the next operation`] : []),
         `authorization:  ${readiness.authorizationMode}; existing tasks ${readiness.existingTasks}`,
@@ -1173,7 +1331,7 @@ registerTool(
       `security:       thread policy ${security.threadPolicy} (${summary.allowAllThreads ? "all threads" : `${summary.authorizedThreads} pre-authorized thread(s)`}), ${summary.allowAllRoots ? "all directories" : `${summary.allowedRoots.length} allowed root(s)`}, sandbox ${security.sandbox}, approvals ${security.approvalPolicy}`,
       `desktop tasks:  ${desktopTasksEnabled ? "enabled; Desktop permissions, exact saved project, immediate visibility" : "disabled; app-server permissions (enable CODEX_BRIDGE_DESKTOP_TASKS=1 to use Desktop permissions)"}`,
       `live threads:   ${liveThreads ?? "(unknown)"}`,
-      `claude desktop config: ${claudeDesktopConfigPath()}`,
+      `claude desktop config: ${desktopConfigLocation()}`,
     ];
     if (IS_MACOS) {
       const desktopServer = isDesktopAppServerRunning();
@@ -1214,6 +1372,10 @@ const queuedDelivery = desktopTasksEnabled && (!security.hardenedRoots.enabled |
   assertScope: (entry) => {
     security.hardenedRoots.assert(entry.sender.cwd, "Queued Codex sender working directory");
     security.hardenedRoots.assert(entry.recipient.cwd, "Queued Claude recipient working directory");
+    if (entry.scopeBindings && security.hardenedRoots.enabled) {
+      security.hardenedRoots.recheck(entry.scopeBindings.sender, "Original queued Codex sender working directory");
+      security.hardenedRoots.recheck(entry.scopeBindings.recipient, "Original queued Claude recipient working directory");
+    }
   },
   createPeer: (options) => new PeerEndpoint(options),
   schedule: (run) => reload.run(run),

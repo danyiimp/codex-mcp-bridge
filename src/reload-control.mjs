@@ -25,7 +25,7 @@ export async function drainPendingAccepts(turns = 3) {
   for (let turn = 0; turn < turns; turn++) await new Promise((resolve) => setImmediate(resolve));
 }
 
-export function createReloadControl({ entry, inspect = () => null, quiesce = () => {}, exportState = () => ({}), restore = () => {}, activate = () => {}, resume = activate, env = process.env, channel = process } = {}) {
+export function createReloadControl({ entry, inspect = () => null, quiesce = () => {}, exportState = () => ({}), restore = () => {}, activate = () => {}, resume = activate, env = process.env, channel = globalThis[Symbol.for("bridge.reloadChannel")] ?? process } = {}) {
   if (!["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "cross-session-bridge.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(entry)) throw new Error("Invalid reload entry point");
   const enabled = env.CODEX_BRIDGE_WORKER === "1" && typeof channel.send === "function";
   let phase = enabled && env.CODEX_BRIDGE_STAGED === "1" ? "staged" : "active";
@@ -79,6 +79,7 @@ export function createReloadControl({ entry, inspect = () => null, quiesce = () 
   };
 
   return {
+    get working() { return active > 0; },
     get staged() { return phase === "staged"; },
     inspect: status,
     defer(reason) { deferred ??= String(reason); },

@@ -1,21 +1,27 @@
 #!/usr/bin/env node
+import { lstatWithDeviceSync, storagePath } from "../src/file-identity.mjs";
+import { bridgeServerName, setBridgeRegistration } from "../src/claude-code-registration.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
-import { IS_WINDOWS, PLATFORM_LABEL, claudeDesktopConfigPath, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { IS_WINDOWS, PLATFORM_LABEL, homeDir, resolveCodexBin } from "../src/platform.mjs";
+import { activeClaudeDesktopConfigPath } from "../src/desktop-account-context.mjs";
 import { readRegularConfigFile } from "../src/project-policy.mjs";
 import { desktopTasksConfigured } from "../src/native-relay.mjs";
 import { exitForVersionRequest } from "../src/cli-version.mjs";
 import { createReleaseSnapshot, snapshotRoot } from "../src/release-snapshot.mjs";
 import { enableCodexFullAccess, fullAccessEnabled } from "../src/codex-full-access.mjs";
 import { bridgeEntrypointConflict, isBridgeSource, isNodeLauncher, stableInstallPath, stableNodeBin } from "../src/install-paths.mjs";
+import { replaceFileSync } from "../src/file-replace.mjs";
+import { supervisorCommand, supervisorNode } from "../src/supervisor-command.mjs";
 
 exitForVersionRequest(import.meta.url);
 
 const root = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-const cfgPath = path.resolve(process.env.CLAUDE_DESKTOP_CONFIG ?? claudeDesktopConfigPath());
+const configOverride = process.env.CLAUDE_DESKTOP_CONFIG ?? activeClaudeDesktopConfigPath();
+const cfgPath = storagePath(path.resolve(configOverride), path.isAbsolute(configOverride) ? undefined : process.cwd());
 const entryOption = process.argv.indexOf("--entry-name");
 const requestedEntryName = entryOption < 0 ? undefined : process.argv[entryOption + 1];
 if (entryOption >= 0 && !["codex-bridge", "codex-bridge-desktop"].includes(requestedEntryName)) throw new Error("--entry-name must be codex-bridge or codex-bridge-desktop");
@@ -49,9 +55,9 @@ if (!path.isAbsolute(codexBin) || !fs.existsSync(codexBin)) {
 fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
 
 function readConfig() {
-  let descriptor;
+  let descriptor, before;
   try {
-    const before = fs.lstatSync(cfgPath, { bigint: true });
+    before = lstatWithDeviceSync(cfgPath, { bigint: true });
     if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 4n * 1024n * 1024n) throw new Error("Unsafe Desktop configuration file");
     descriptor = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const opened = fs.fstatSync(descriptor, { bigint: true });
@@ -66,11 +72,12 @@ function readConfig() {
       offset += count;
     }
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(cfgPath, { bigint: true });
+    const current = lstatWithDeviceSync(cfgPath, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(opened, after) || !matches(after, current)) throw new Error("Desktop configuration changed during access");
     return { data, version: fields.map(field => current[field]) };
   } catch (error) {
-    if (error.code === "ENOENT" && descriptor === undefined) return null;
+    if (error.code === "ENOENT" && !before) return null;
+    if (error.code === "ENOENT" || error.code === "ESTALE") throw new Error("Desktop configuration changed during access", { cause: error });
     throw error;
   } finally {
     if (descriptor !== undefined) fs.closeSync(descriptor);
@@ -78,7 +85,13 @@ function readConfig() {
 }
 
 const original = readConfig();
-const cfg = original ? JSON.parse(original.data.toString("utf8")) : {};
+const parseConfig = (data) => {
+  const text = data.toString("utf8").replace(/^\uFEFF/, "");
+  if (!text.trim()) return {};
+  try { return JSON.parse(text); }
+  catch (cause) { throw new Error(`Invalid JSON in ${cfgPath}`, { cause }); }
+};
+const cfg = original ? parseConfig(original.data) : {};
 if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) throw new Error("Desktop configuration must be a JSON object");
 if (cfg.mcpServers !== undefined && (!cfg.mcpServers || typeof cfg.mcpServers !== "object" || Array.isArray(cfg.mcpServers))) throw new Error("Desktop mcpServers must be a JSON object");
 if (setup && cfg.preferences !== undefined && (!cfg.preferences || typeof cfg.preferences !== "object" || Array.isArray(cfg.preferences))) throw new Error("Desktop preferences must be a JSON object");
@@ -109,14 +122,14 @@ const bridgeEntries = Object.keys(cfg.mcpServers).filter((name) => KNOWN_ENTRY_N
 if (bridgeEntries.length > 1 || requestedEntryName && bridgeEntries.some((name) => name !== requestedEntryName)) {
   throw new Error(`Claude Desktop already has several bridge entries (${bridgeEntries.join(", ")}); remove all but one and re-run. No configuration was changed.`);
 }
-const entryName = requestedEntryName ?? bridgeEntries[0] ?? "codex-bridge";
+const entryName = bridgeServerName(requestedEntryName ?? bridgeEntries[0] ?? "codex-bridge");
 if ((requestedEntryName || setup) && cfg.mcpServers[entryName] !== undefined) {
   const existing = cfg.mcpServers[entryName];
   const script = existing?.args?.[0];
   const ownedSource = isBridgeSource(script, sourceDirectories, ["index.mjs"]);
-  const supervised = existing?.args?.length === 2 && path.basename(script ?? "") === "mcp-supervisor.mjs" && existing.args[1] === "index.mjs";
-  const direct = existing?.args?.length === 1 && ["index.mjs", "codex-bridge-launcher.mjs"].includes(path.basename(script ?? ""));
-  if (!existing || typeof existing !== "object" || Array.isArray(existing) || !ownedSource || !(supervised || direct) || !isNodeLauncher(existing.command)
+  const supervised = supervisorNode(existing, "index.mjs", { allowMissing: true });
+  const direct = Array.isArray(existing?.args) && existing.args.length === 1 && typeof script === "string" && ["index.mjs", "codex-bridge-launcher.mjs"].includes(path.basename(script));
+  if (!existing || typeof existing !== "object" || Array.isArray(existing) || !ownedSource || !(supervised || direct && isNodeLauncher(existing.command))
       || existing.type !== undefined && existing.type !== "stdio" || ["url", "httpUrl", "serverUrl"].some((key) => existing[key] !== undefined)) {
     throw bridgeEntrypointConflict(`Desktop ${entryName}`, nodeBin, [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"]);
   }
@@ -138,10 +151,9 @@ const kept = Object.keys(previousEnv).filter(
     !(desktopEnabled && name === "CODEX_BRIDGE_AUTOSTART"),
 );
 
-cfg.mcpServers[entryName] = {
+setBridgeRegistration(cfg, entryName, {
   ...previousEntry,
-  command: nodeBin,
-  args: [path.join(root, "src", "mcp-supervisor.mjs"), "index.mjs"],
+  ...supervisorCommand({ root, entry: "index.mjs", node: nodeBin, registration: previousEntry }),
   env: {
     /**
      * Keys this installer knows nothing about survive too - a setting added by
@@ -185,12 +197,12 @@ cfg.mcpServers[entryName] = {
       ? { CLAUDE_DESKTOP_USER_DATA: process.env.CLAUDE_DESKTOP_USER_DATA }
       : {}),
   },
-};
+});
 if (setup) cfg.preferences = { ...cfg.preferences, menuBarEnabled: true };
 
 createReleaseSnapshot(root, { cache: snapshotRoot({ ...process.env, ...cfg.mcpServers[entryName].env }) });
 
-const changed = original === null || JSON.stringify(JSON.parse(original.data.toString("utf8"))) !== JSON.stringify(cfg);
+const changed = original === null || JSON.stringify(parseConfig(original.data)) !== JSON.stringify(cfg);
 function configSibling(suffix) {
   const directory = path.resolve(path.dirname(cfgPath));
   const file = path.resolve(directory, `${path.basename(cfgPath)}.${suffix}`);
@@ -211,14 +223,14 @@ if (changed) {
     if (original === null ? current !== null : current === null || !original.data.equals(current.data) || original.version.some((value, index) => value !== current.version[index])) {
       throw new Error("Desktop configuration changed during installation; retry after the other writer finishes");
     }
-    fs.renameSync(temporary, cfgPath);
+    replaceFileSync(temporary, cfgPath);
   } finally {
     try { fs.unlinkSync(temporary); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
   }
 }
 const saved = readConfig();
-if (saved === null || JSON.stringify(JSON.parse(saved.data.toString("utf8"))) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
+if (saved === null || JSON.stringify(parseConfig(saved.data)) !== JSON.stringify(cfg)) throw new Error("Desktop configuration readback did not match the saved registration");
 
 log(`platform: ${PLATFORM_LABEL}`);
 log(`${changed ? "updated" : "unchanged"} ${cfgPath} (entry ${entryName})`);

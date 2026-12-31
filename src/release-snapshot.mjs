@@ -1,15 +1,30 @@
+import { lstatWithDeviceSync, statWithDeviceSync } from "./file-identity.mjs";
+import { acquireFileLock } from "./file-lock.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { promisify } from "node:util";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { nativeProcesses } from "./native-helper.mjs";
+import { snapshotRoot } from "./platform.mjs";
 
 function digestFiles(root, files) {
   const hash = createHash("sha256");
-  for (const file of files) hash.update(file).update("\0").update(fs.readFileSync(path.join(root, file))).update("\0");
+  const buffer = Buffer.allocUnsafe(128 * 1024);
+  for (const file of files) {
+    hash.update(file).update("\0");
+    const descriptor = fs.openSync(path.join(root, file), "r");
+    try {
+      for (;;) {
+        const count = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+        if (!count) break;
+        hash.update(buffer.subarray(0, count));
+      }
+    } finally { fs.closeSync(descriptor); }
+    hash.update("\0");
+  }
   return hash.digest("hex");
 }
 
@@ -22,18 +37,51 @@ function safeRelativePath(file) {
     && path.normalize(file) === file && !file.split(/[\\/]/).some((part) => !part || part === "." || part === "..");
 }
 
+const metadataPath = (cache, directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
+
 function digestMetadata(cache) {
   const directories = new Map();
   const dirty = new Set();
-  const metadataPath = (directory) => path.join(cache, `.digests-${createHash("sha256").update(directory).digest("hex")}.json`);
+  let buffer;
   const signature = (stat) => Object.fromEntries(DIGEST_FIELDS.map((field) => [field, String(stat[field])]));
   const matches = (left, right) => left && DIGEST_FIELDS.every((field) => left[field] === right[field]);
+  const inspect = (file, fullPath) => {
+    if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
+    const before = statWithDeviceSync(fullPath, { bigint: true });
+    if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
+    return before;
+  };
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const verify = (fullPath, canonical, current, descriptor) => {
+    try {
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
+      const content = createHash("sha256");
+      buffer ??= Buffer.alloc(64 * 1024);
+      let remaining = opened.size;
+      while (remaining > 0n) {
+        const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
+        if (!count) throw new Error("A release file changed during integrity verification");
+        content.update(buffer.subarray(0, count));
+        remaining -= BigInt(count);
+      }
+      const after = fs.fstatSync(descriptor, { bigint: true });
+      const resolved = statWithDeviceSync(fullPath, { bigint: true });
+      if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
+      return { ...current, hash: content.digest("hex") };
+    } finally { fs.closeSync(descriptor); }
+  };
+  const revision = (records) => {
+    const hash = createHash("sha256");
+    for (const [file, record] of records) hash.update(file).update("\0").update(record.hash).update("\0");
+    return hash.digest("hex");
+  };
   const load = (directory) => {
     dirty.add(directory);
     let descriptor;
     try {
-      const file = metadataPath(directory);
-      const info = fs.lstatSync(file, { bigint: true });
+      const file = metadataPath(cache, directory);
+      const info = lstatWithDeviceSync(file, { bigint: true });
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size > 32n * 1024n * 1024n) return new Map();
       descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
       const opened = fs.fstatSync(descriptor, { bigint: true });
@@ -46,7 +94,7 @@ function digestMetadata(cache) {
         offset += count;
       }
       const after = fs.fstatSync(descriptor, { bigint: true });
-      const current = fs.lstatSync(file, { bigint: true });
+      const current = lstatWithDeviceSync(file, { bigint: true });
       if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || !matches(signature(opened), signature(after)) || !matches(signature(after), signature(current))) return new Map();
       const metadata = JSON.parse(data.toString("utf8"));
       if (metadata?.schema !== 1 || metadata.directory !== directory || !metadata.files || typeof metadata.files !== "object" || Array.isArray(metadata.files)) return new Map();
@@ -63,39 +111,49 @@ function digestMetadata(cache) {
     }
   };
   return {
+    previous(directory) {
+      const records = load(directory);
+      directories.set(directory, records);
+      if (dirty.has(directory)) return null;
+      return revision(records);
+    },
+    async firstDigest(directory, sources) {
+      const records = new Map(sources);
+      const entries = sources.entries();
+      const open = promisify(fs.open);
+      let failure;
+      const read = async () => {
+        try {
+          for (const [file, fullPath] of entries) {
+            if (failure) return;
+            const current = signature(inspect(file, fullPath));
+            const canonical = fs.realpathSync.native(fullPath);
+            const descriptor = await open(canonical, flags);
+            if (failure) { fs.closeSync(descriptor); return; }
+            records.set(file, verify(fullPath, canonical, current, descriptor));
+          }
+        } catch (error) { failure ??= error; }
+      };
+      await Promise.all(Array.from({ length: 4 }, read));
+      if (failure) throw failure;
+      directories.set(directory, records);
+      dirty.add(directory);
+      return revision(records);
+    },
     digest(directory, files, sources) {
       const previous = directories.get(directory) ?? load(directory);
       const records = new Map();
       const hash = createHash("sha256");
       if (previous.size !== files.length) dirty.add(directory);
       for (const file of files) {
-        if (!safeRelativePath(file)) throw new Error(`Unsafe release file: ${file}`);
         const fullPath = sources?.get(file) ?? path.join(directory, file);
-        const before = fs.statSync(fullPath, { bigint: true });
-        if (!before.isFile()) throw new Error(`Unsupported release file: ${file}`);
-        const current = signature(before);
+        const before = inspect(file, fullPath);
         let record = previous.get(file);
-        if (!matches(record, current)) {
+        if (!record || !DIGEST_FIELDS.every(field => record[field] === String(before[field]))) {
+          const current = signature(before);
           dirty.add(directory);
           const canonical = fs.realpathSync.native(fullPath);
-          const descriptor = fs.openSync(canonical, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-          try {
-            const opened = fs.fstatSync(descriptor, { bigint: true });
-            if (!opened.isFile() || !matches(current, signature(opened))) throw new Error("A release file changed during integrity verification");
-            const content = createHash("sha256");
-            const buffer = Buffer.alloc(64 * 1024);
-            let remaining = opened.size;
-            while (remaining > 0n) {
-              const count = fs.readSync(descriptor, buffer, 0, Number(remaining > BigInt(buffer.length) ? BigInt(buffer.length) : remaining), null);
-              if (!count) throw new Error("A release file changed during integrity verification");
-              content.update(buffer.subarray(0, count));
-              remaining -= BigInt(count);
-            }
-            const after = fs.fstatSync(descriptor, { bigint: true });
-            const resolved = fs.statSync(fullPath, { bigint: true });
-            if (!resolved.isFile() || fs.realpathSync.native(fullPath) !== canonical || !matches(current, signature(after)) || !matches(current, signature(resolved))) throw new Error("A release file changed during integrity verification");
-            record = { ...current, hash: content.digest("hex") };
-          } finally { fs.closeSync(descriptor); }
+          record = verify(fullPath, canonical, current, fs.openSync(canonical, flags));
         }
         records.set(file, record);
         hash.update(file).update("\0").update(record.hash).update("\0");
@@ -115,7 +173,7 @@ function digestMetadata(cache) {
     flush() {
       for (const [directory, records] of directories) {
         if (!dirty.has(directory)) continue;
-        const file = metadataPath(directory);
+        const file = metadataPath(cache, directory);
         const temporary = path.join(cache, `.digests-${process.pid}-${randomUUID()}.tmp`);
         try {
           try {
@@ -151,17 +209,23 @@ function inventory(root, prefix = "", omitModules = false) {
 const INSTALLATION_LOCKS = ".bridge-installation-locks.json";
 const dependencySearchPaths = (root, name) => createRequire(path.join(root, "package.json")).resolve.paths(name) ?? [];
 
-function installationLocks(root) {
+function installationLockFiles(root) {
   const saved = path.join(root, INSTALLATION_LOCKS);
-  if (fs.existsSync(saved)) return fs.readFileSync(saved, "utf8");
+  if (fs.existsSync(saved)) return { saved, files: [saved] };
   const local = path.join(root, "node_modules");
-  const hashes = [];
+  const files = [];
   for (const directory of dependencySearchPaths(root, "bridge-dependency-lock")) {
     if (directory === local) continue;
     const lock = path.join(directory, ".package-lock.json");
-    if (fs.existsSync(lock)) hashes.push(createHash("sha256").update(fs.readFileSync(lock)).digest("hex"));
+    if (fs.existsSync(lock)) files.push(lock);
   }
-  return JSON.stringify(hashes);
+  return { files };
+}
+
+function installationLocks(root) {
+  const { saved, files } = installationLockFiles(root);
+  if (saved) return fs.readFileSync(saved, "utf8");
+  return JSON.stringify(files.map(file => createHash("sha256").update(fs.readFileSync(file)).digest("hex")));
 }
 
 function dependencyFiles(root) {
@@ -223,17 +287,46 @@ function dependencyFiles(root) {
   return new Map([...files].sort(([left], [right]) => left.localeCompare(right, "en")));
 }
 
-export function sourceRevision(root) {
+function sourceFiles(root) {
   const files = ["package.json", ...inventory(root, "src")];
   for (const file of ["package-lock.json", "node_modules/.package-lock.json"]) {
     if (fs.existsSync(path.join(root, file))) files.push(file);
   }
-  return createHash("sha256").update(digestFiles(root, files)).update(installationLocks(root)).digest("hex");
+  return files;
 }
 
-export function snapshotRoot(env = process.env) {
-  return path.resolve(env.CODEX_BRIDGE_RUNTIME_CACHE ?? path.join(env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "bridge-runtimes"));
+export function sourceRevision(root) {
+  return createHash("sha256").update(digestFiles(root, sourceFiles(root))).update(installationLocks(root)).digest("hex");
 }
+
+function sourceMetadata(root) {
+  const files = sourceFiles(root).map(file => path.join(root, file));
+  files.push(...installationLockFiles(root).files);
+  const hash = createHash("sha256");
+  for (const file of files) {
+    const info = fs.statSync(file, { bigint: true });
+    hash.update([file, info.dev, info.ino, info.birthtimeNs, info.size, info.mtimeNs, info.ctimeNs].join("\0")).update("\0");
+  }
+  return hash.digest("hex");
+}
+
+export function monitorSourceRevision(root, now = () => performance.now()) {
+  const initial = sourceMetadata(root);
+  const revision = sourceRevision(root);
+  let verified = initial === sourceMetadata(root) ? initial : null;
+  let checkedAt = now();
+  return () => {
+    const current = sourceMetadata(root);
+    const time = now();
+    if (current === verified && time - checkedAt < 30000) return false;
+    if (sourceRevision(root) !== revision) return true;
+    verified = current === sourceMetadata(root) ? current : null;
+    checkedAt = time;
+    return false;
+  };
+}
+
+export { snapshotRoot };
 
 function removeOwned(directory, cache) {
   const relative = path.relative(cache, directory);
@@ -256,6 +349,7 @@ const LEASE_OWNER_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 const PRUNE_LOCK_STALE_MS = 10 * 60 * 1000;
 const TEMPORARY_GRACE_MS = 60 * 60 * 1000;
 const CLONE_TIMEOUT_MS = 120000;
+const PREPARATION_WAIT_MS = 60000;
 const PROCESS_LIST_TIMEOUT_MS = 60000;
 const MAX_DIGEST_HEADERS = 256;
 const RUNTIME_RETENTION = Object.freeze({ retain: 3, graceMs: 24 * 60 * 60 * 1000, minIntervalMs: 60 * 60 * 1000, maxRemovals: 8 });
@@ -291,7 +385,8 @@ function releaseActiveLeases() {
   for (const lease of activeLeases) lease.release();
 }
 
-function leaseSnapshot(cache, key, target) {
+export function leaseSnapshot(cache, key, target) {
+  if (!DIGEST_PATTERN.test(key) || target !== path.join(cache, key)) throw new Error("Invalid runtime lease target");
   const directory = path.join(cache, LEASES);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!isDirectory(directory)) throw new Error("The runtime lease directory is not a directory");
@@ -342,6 +437,8 @@ export async function runningCommandLines() {
   const options = { timeout: PROCESS_LIST_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true };
   let stdout;
   if (process.platform === "win32") {
+    const native = (await nativeProcesses(null, { timeout: PROCESS_LIST_TIMEOUT_MS }))?.map((row) => row.commandLine).filter(Boolean);
+    if (native?.length) return native;
     const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     ({ stdout } = await execFileAsync(shell, ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }"], options));
   } else {
@@ -365,7 +462,7 @@ function createPruneLock(cache, lock) {
 }
 
 function takeOverStalePruneLock(cache, lock, now) {
-  const info = fs.lstatSync(lock, { bigint: true });
+  const info = lstatWithDeviceSync(lock, { bigint: true });
   if (!info.isFile() || info.isSymbolicLink()) return false;
   const text = fs.readFileSync(lock, "utf8").trim();
   const owner = /^\d+$/.test(text) ? Number(text) : null;
@@ -544,8 +641,60 @@ function cloneRelease(entries, temporary, cache) {
   }
 }
 
-export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision = sourceRevision(root), lease = false } = {}) {
+function copyRuntimeFiles(sources, directory) {
+  const buffer = process.platform === "win32" ? Buffer.allocUnsafe(256 * 1024) : null;
+  for (const [file, source] of sources) {
+    const target = path.join(directory, file);
+    if (!buffer || /\.(?:exe|dll|node)$/i.test(file)) {
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
+      continue;
+    }
+    const input = fs.openSync(source, "r");
+    try {
+      const info = fs.fstatSync(input);
+      if (!info.isFile() || !Number.isSafeInteger(info.size)) throw new Error(`Unsupported release file: ${file}`);
+      const output = fs.openSync(target, "wx", info.mode & 0o777);
+      try {
+        let remaining = info.size;
+        while (remaining > 0) {
+          const count = fs.readSync(input, buffer, 0, Math.min(buffer.length, remaining), null);
+          if (!count) throw new Error("A release file changed while being copied");
+          fs.writeFileSync(output, buffer.subarray(0, count));
+          remaining -= count;
+        }
+      } finally { fs.closeSync(output); }
+    } finally { fs.closeSync(input); }
+  }
+}
+
+function renamePrepared(from, to) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return fs.renameSync(from, to); }
+    catch (error) {
+      if (process.platform !== "win32" || attempt === 6 || !["EPERM", "EBUSY", "EACCES"].includes(error.code) || fs.existsSync(to)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+    }
+  }
+}
+
+function acquirePreparationLock(file, skipIf) {
+  const options = { waitMs: PREPARATION_WAIT_MS, protectLiveOwner: true, skipIf };
+  try { return acquireFileLock(file, options); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    return acquireFileLock(file + ".fallback", options);
+  }
+}
+
+function checkSource(root, expected) {
+  const revision = sourceRevision(root);
+  if (expected !== undefined && revision !== expected) throw new Error("The installation changed while its immutable runtime was being prepared");
+  return revision;
+}
+
+function beginSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
   root = fs.realpathSync.native(root);
+  const revision = checkSource(root, expectedRevision);
   if (fs.existsSync(cache) && fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
   const missing = [];
   let ancestor = path.resolve(cache);
@@ -559,9 +708,41 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
   fs.mkdirSync(cache, { recursive: true, mode: 0o700 });
   if (fs.lstatSync(cache).isSymbolicLink()) throw new Error("The runtime cache cannot be a symbolic link");
   cache = fs.realpathSync.native(cache);
+  const digest = metadataPath(cache, root);
+  const firstRun = digest + ".lock";
+  let owner;
+  if (!fs.existsSync(digest) || fs.existsSync(firstRun)) {
+    owner = acquirePreparationLock(firstRun, () => fs.existsSync(digest) && !fs.existsSync(firstRun));
+  }
+  return { root, cache, expectedRevision: revision, lease, owner };
+}
+
+export function createReleaseSnapshot(root, options) {
+  const state = beginSnapshot(root, options);
+  try { return prepareRuntime(state, false); }
+  finally { state.owner?.release(); }
+}
+
+export async function prepareSupervisorSnapshot(root, options) {
+  const state = beginSnapshot(root, options);
+  try { return await prepareRuntime(state, process.platform === "win32"); }
+  finally { state.owner?.release(); }
+}
+
+function prepareRuntime({ root, cache, expectedRevision, lease, owner }, parallel) {
   const metadata = digestMetadata(cache);
+  const previous = metadata.previous(root);
+  if (previous) {
+    const verified = prepareCandidate(root, cache, expectedRevision, lease, metadata, previous);
+    if (verified) return verified;
+  }
   const dependencies = dependencyFiles(root);
-  const dependencyRevision = metadata.digest(root, [...dependencies.keys()], dependencies);
+  const finish = revision => prepareCandidate(root, cache, expectedRevision, lease, metadata, revision, dependencies);
+  if (parallel && owner && !previous && dependencies.size >= 128) return metadata.firstDigest(root, dependencies).then(finish);
+  return finish(metadata.digest(root, [...dependencies.keys()], dependencies));
+}
+
+function prepareCandidate(root, cache, expectedRevision, lease, metadata, dependencyRevision, dependencies) {
   const key = createHash("sha256").update(expectedRevision).update(dependencyRevision).digest("hex");
   const target = path.join(cache, key);
   const validate = (directory) => {
@@ -584,7 +765,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
       if (!cloneSupported() || !cloneRelease(sources, temporary, cache)) {
         copy = "copyfile";
         if (cloneSupported()) { removeOwned(temporary, cache); layout(); }
-        for (const [file, source] of sources) fs.copyFileSync(source, path.join(temporary, file), fs.constants.COPYFILE_FICLONE);
+        copyRuntimeFiles(sources, temporary);
       }
       fs.writeFileSync(path.join(temporary, INSTALLATION_LOCKS), installationLocks(root), { flag: "wx", mode: 0o600 });
       const currentDependencies = dependencyFiles(root);
@@ -592,7 +773,7 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
         throw new Error("The installation changed while its immutable runtime was being prepared");
       }
       try {
-        fs.renameSync(temporary, target);
+        renamePrepared(temporary, target);
         metadata.relocate(temporary, target);
       }
       catch (error) {
@@ -607,25 +788,47 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
     }
   };
   const held = lease ? leaseSnapshot(cache, key, target) : null;
+  const discard = () => {
+    held?.release();
+    metadata.forget(target);
+    return null;
+  };
   const finish = (copy) => {
     metadata.flush();
     touch(target);
     return { directory: target, revision: expectedRevision, key, copy, ...(held ? { lease: held } : {}) };
   };
   try {
-    for (let attempt = 0; fs.existsSync(target); attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      if (!fs.existsSync(target)) {
+        const lock = acquirePreparationLock(path.join(cache, `.prepare-${key}.lock`), () => fs.existsSync(target));
+        if (!lock) continue;
+        try {
+          if (fs.existsSync(target)) continue;
+          checkSource(root, expectedRevision);
+          if (!dependencies) {
+            dependencies = dependencyFiles(root);
+            if (metadata.digest(root, [...dependencies.keys()], dependencies) !== dependencyRevision) return discard();
+          }
+          return finish(prepare());
+        } finally { lock.release(); }
+      }
       try {
-        if (!validate(target)) throw new Error("An existing immutable runtime failed integrity verification");
+        if (!validate(target)) {
+          if (!dependencies) return discard();
+          throw new Error(`An existing immutable runtime failed integrity verification. Close Claude and Codex, delete ${target}, then start again`);
+        }
         const currentDependencies = dependencyFiles(root);
-        if (sourceRevision(root) !== expectedRevision || metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+        if (metadata.digest(root, [...currentDependencies.keys()], currentDependencies) !== dependencyRevision) {
+          if (!dependencies) return discard();
           throw new Error("The installation changed during snapshot verification");
         }
+        if (sourceRevision(root) !== expectedRevision) throw new Error("The installation changed during snapshot verification");
         return finish("reused");
       } catch (error) {
         if (error?.code !== "ENOENT" || attempt >= 2) throw error;
       }
     }
-    return finish(prepare());
   } catch (error) {
     held?.release();
     throw error;
@@ -634,13 +837,20 @@ export function createReleaseSnapshot(root, { cache = snapshotRoot(), expectedRe
 
 const PREPARATION_THREAD = "bridgeReleaseSnapshot";
 
-export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false } = {}) {
+export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedRevision, lease = false, signal, workerModule = new URL(import.meta.url) } = {}) {
   return new Promise((resolve, reject) => {
-    const thread = new Worker(new URL(import.meta.url), { workerData: { [PREPARATION_THREAD]: { root, cache, expectedRevision } } });
+    signal?.throwIfAborted();
+    const thread = new Worker(workerModule, { workerData: { [PREPARATION_THREAD]: { root, cache, expectedRevision } } });
+    const abort = () => {
+      thread.unref();
+      reject(signal.reason);
+    };
     let release = null;
     thread.once("message", (message) => { release = message; });
     thread.once("error", reject);
     thread.once("exit", () => {
+      signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) return;
       if (!release) { reject(new Error("Runtime preparation stopped before it finished")); return; }
       if (!lease) { resolve(release); return; }
       let held;
@@ -653,10 +863,11 @@ export function prepareReleaseSnapshot(root, { cache = snapshotRoot(), expectedR
         reject(error);
       }
     });
+    signal?.addEventListener("abort", abort, { once: true });
   });
 }
 
 if (!isMainThread && workerData?.[PREPARATION_THREAD]) {
   const { root, cache, expectedRevision } = workerData[PREPARATION_THREAD];
-  parentPort.postMessage(createReleaseSnapshot(root, { cache, ...(expectedRevision ? { expectedRevision } : {}) }));
+  parentPort.postMessage(await prepareSupervisorSnapshot(root, { cache, ...(expectedRevision ? { expectedRevision } : {}) }));
 }

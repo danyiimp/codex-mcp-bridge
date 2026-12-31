@@ -1,7 +1,9 @@
+import { lstatWithDeviceSync } from "./file-identity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { homeDir } from "./platform.mjs";
 
 const MAX_AUTH_BYTES = 1024 * 1024;
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;
@@ -16,7 +18,7 @@ function identity(value) {
 }
 
 function readStable(file, limit) {
-  const entry = fs.lstatSync(file, { bigint: true });
+  const entry = lstatWithDeviceSync(file, { bigint: true });
   if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("Codex account evidence must be a regular file");
   const descriptor = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
@@ -30,7 +32,7 @@ function readStable(file, limit) {
       offset += count;
     }
     const after = fs.fstatSync(descriptor, { bigint: true });
-    const current = fs.lstatSync(file, { bigint: true });
+    const current = lstatWithDeviceSync(file, { bigint: true });
     if (!current.isFile() || current.isSymbolicLink() || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.ino !== current.ino || before.dev !== current.dev || after.size !== current.size || after.mtimeNs !== current.mtimeNs || after.ctimeNs !== current.ctimeNs) throw new Error("Codex account evidence changed while reading; retry on the next call");
     return data.toString("utf8");
   } finally {
@@ -82,7 +84,7 @@ export function readCodexAccountContext({ env = process.env, root } = {}) {
   let source = null;
   const result = (status, reason, values = {}) => ({ status, provider: "codex", accountId: null, userId: null, fingerprint: null, source, reason, ...values });
   try {
-    const home = root ?? env.CODEX_HOME ?? path.join(env.HOME || env.USERPROFILE || os.homedir(), ".codex");
+    const home = root ?? env.CODEX_HOME ?? path.join(homeDir(env), ".codex");
     if (typeof home !== "string" || !path.isAbsolute(home)) return result("unavailable", "The configured Codex home must be absolute");
     source = path.join(home, "auth.json");
     configAllowsFile(path.join(home, "config.toml"));

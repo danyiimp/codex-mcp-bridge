@@ -4,13 +4,15 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
+import { homeDir, resolveCodexBin, resolvePackagedCodexBin } from "./platform.mjs";
 import { readRegularConfigFile } from "./project-policy.mjs";
-import { stableInstallPath } from "./install-paths.mjs";
+import { npmCliCandidates, stableInstallPath } from "./install-paths.mjs";
 import { resolveClaudeDesktopConfigRoot } from "./desktop-account-context.mjs";
 import { activeClaudeDataRoot, repairClaudeDataPin } from "./claude-data-pin.mjs";
-import { writeCurrentInstall } from "./current-install.mjs";
+import { newerVersion, writeCurrentInstall } from "./current-install.mjs";
 import { CODEX_MCP_TIMEOUT_MS } from "./codex-mcp-registration.mjs";
+import { readRelayConfig } from "./native-relay.mjs";
+import { supervisorCommand, supervisorNode } from "./supervisor-command.mjs";
 
 const ROOT = stableInstallPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const CODEX_PACKAGE = "@openai/codex@0.166.0";
@@ -28,8 +30,22 @@ const SETUP_FAILURES = Object.freeze({
   CLAUDE_DESKTOP_DATA_ROOT_UNAVAILABLE: "Data directory unavailable; check access and the CLAUDE_DESKTOP_USER_DATA override.",
   SETUP_ENTRYPOINT_CONFLICT: "Existing entrypoint could not be verified; review the preserved registration before migration.",
   SETUP_SIDECAR_DEFINITION_MISSING: "Sidecar settings remain without a verified definition; review both sidecar configuration files.",
+  SETUP_CONFIGURATION_BUSY: "Another program kept changing the configuration file during setup; it was left as it is.",
   SETUP_COMPONENT_INCOMPLETE: "Configuration could not be completed or verified.",
 });
+
+const CONCURRENT_CHANGE = /\bchanged (?:during|while|concurrently)\b/;
+
+function retryConcurrentChange(action, delayMs = 500) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return action(); }
+    catch (error) {
+      if (error?.code || !CONCURRENT_CHANGE.test(error?.message)) throw error;
+      if (attempt === 4) throw Object.assign(new Error(error.message, { cause: error }), { code: "SETUP_CONFIGURATION_BUSY" });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * attempt);
+    }
+  }
+}
 
 function failureCode(error) {
   return typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code) ? error.code : "SETUP_COMPONENT_INCOMPLETE";
@@ -78,7 +94,7 @@ export function automaticSetupEnabled(env = process.env) {
 }
 
 export function setupPaths(env = process.env, platform = process.platform) {
-  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const home = homeDir(env);
   const codeDirectory = env.CLAUDE_CONFIG_DIR || home;
   const configRoot = env.XDG_CONFIG_HOME || path.join(home, ".config");
   const desktop = env.CLAUDE_DESKTOP_CONFIG || path.join(resolveClaudeDesktopConfigRoot({ env, platform }), "claude_desktop_config.json");
@@ -130,18 +146,33 @@ function managedBinary(paths, platform) {
   ).resolve(specifier) });
 }
 
+function outdatedCodex(paths) {
+  try {
+    const { version } = JSON.parse(readRegularConfigFile(path.join(paths.tools, "node_modules", "@openai", "codex", "package.json"), { maxBytes: 128 * 1024 }));
+    return newerVersion(CODEX_PACKAGE.slice(CODEX_PACKAGE.lastIndexOf("@") + 1), version);
+  } catch { return false; }
+}
+
 export function ensureSetupCodex({ env, paths, platform, download = true, run = execute, resolve = resolveCodexBin }) {
   const existing = resolve(env.CODEX_EXE, { env, platform });
   if (usableBinary(existing, platform)) return { binary: existing, installed: false };
   const managed = managedBinary(paths, platform);
-  if (usableBinary(managed, platform)) return { binary: managed, installed: false };
+  const usable = usableBinary(managed, platform);
+  if (usable && (!download || !outdatedCodex(paths))) return { binary: managed, installed: false };
   if (!download) throw new Error("Codex CLI was not found. Rerun setup without --no-download to install it automatically.");
-  const candidates = [env.npm_execpath, path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")];
-  const npm = candidates.find((file) => file && path.isAbsolute(file) && fs.existsSync(file) && /(?:npm-cli|npm)\.js$/i.test(file));
+  const npm = npmCliCandidates(env).flatMap((file) => { try { return [fs.realpathSync.native(file)]; } catch { return []; } })
+    .find((file) => /^(?:npm-cli|npm)\.js$/i.test(path.basename(file)));
+  if (!npm && usable) return { binary: managed, installed: false };
   if (!npm) throw new Error("Codex CLI is missing and npm could not be located. Rerun the global npm install command to finish setup.");
   fs.mkdirSync(paths.tools, { recursive: true, mode: 0o700 });
-  run(process.execPath, [npm, "install", "--global=false", "--prefix", paths.tools, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", CODEX_PACKAGE],
+  const install = () => run(process.execPath, [npm, "install", "--global=false", "--prefix", paths.tools, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", CODEX_PACKAGE],
     { ...env, npm_config_global: "false", CODEX_BRIDGE_SKIP_SETUP: "1" }, 180000);
+  try { install(); }
+  catch (error) {
+    const kept = usable && managedBinary(paths, platform);
+    if (usableBinary(kept, platform)) return { binary: kept, installed: false };
+    throw error;
+  }
   const binary = managedBinary(paths, platform);
   if (!usableBinary(binary, platform)) throw new Error("The Codex CLI download did not provide a supported native executable. Check npm optional dependencies and rerun setup.");
   return { binary, installed: true };
@@ -149,6 +180,8 @@ export function ensureSetupCodex({ env, paths, platform, download = true, run = 
 
 export function setupEnvironment(env, paths, codex) {
   const result = Object.fromEntries(Object.entries(env).filter(([name]) => !/^(?:CODEX_BRIDGE_|CLAUDE_BRIDGE_|CODEX_NATIVE_RELAY_|CODEX_RELAY_ID$|CODEX_THREAD_ID$|CODEX_APP_TOOLS_PIPE_PATH$|AGENT_RELAY_(?:TOKEN|WORKER_ID|REQUEST_ID|ENDPOINT)$)/.test(name)));
+  if (env.CODEX_BRIDGE_SUPERVISOR === "node") result.CODEX_BRIDGE_SUPERVISOR = "node";
+  if (env.CODEX_NATIVE_RELAY_NODE && path.isAbsolute(env.CODEX_NATIVE_RELAY_NODE)) result.CODEX_NATIVE_RELAY_NODE = env.CODEX_NATIVE_RELAY_NODE;
   return { ...result, HOME: paths.home, USERPROFILE: paths.home, CODEX_HOME: paths.codex,
     CLAUDE_DESKTOP_CONFIG: paths.desktop, CODEX_EXE: codex, CODEX_BIN: codex };
 }
@@ -161,16 +194,18 @@ function codexInventoryFailure(error) {
 }
 
 function configurationCheck(label, check, components) {
-  try { const details = check(); components.push({ name: label, status: "configured", ...details }); }
+  try { const details = retryConcurrentChange(check); components.push({ name: label, status: "configured", ...details }); }
   catch (error) { components.push(failedComponent(label, error)); }
 }
 
-function assertEntry(entry, worker, root, { caller } = {}) {
+function assertEntry(entry, worker, root, { caller, env = process.env } = {}) {
   if (!entry || typeof entry.command !== "string" || !fs.existsSync(entry.command)) throw new Error("MCP command is missing or unavailable");
-  const args = entry.args ?? [];
-  const expected = ["index.mjs", "claude-bridge.mjs", "native-relay-companion.mjs", "antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(worker)
-    ? [path.join(root, "src", "mcp-supervisor.mjs"), worker] : [path.join(root, "src", worker)];
-  if (JSON.stringify(args) !== JSON.stringify(expected)) throw Object.assign(new Error("MCP entry points to a different installation or unsupported launcher"), { code: "SETUP_ENTRYPOINT_CONFLICT" });
+  const direct = worker === "antigravity-sidecar.mjs";
+  const node = direct ? entry.command : supervisorNode(entry, worker, { env });
+  const expected = direct ? { command: node, args: [path.join(root, "src", worker)] }
+    : node && supervisorCommand({ root, entry: worker, node, env, registration: entry, dryRun: true });
+  if (!expected || expected.command !== entry.command || JSON.stringify(entry.args) !== JSON.stringify(expected.args)
+    || !usableBinary(node, process.platform)) throw Object.assign(new Error("MCP entry points to a different installation or unsupported launcher"), { code: "SETUP_ENTRYPOINT_CONFLICT" });
   if (caller && entry.env?.ANTIGRAVITY_BRIDGE_CALLER !== caller) throw new Error("Antigravity caller registration is missing or conflicting");
   if (entry.enabled === false || entry.disabled === true) return { deliveryEnabled: false,
     notices: ["This MCP registration is intentionally disabled. Its saved choice was preserved; delivery through this connector is disabled."] };
@@ -193,8 +228,12 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
       if (!inventory) throw new Error("Not checked because Codex CLI did not report its MCP servers; the registration may still be present");
       const entry = inventory.find((server) => server?.name === name);
       if (!entry) throw new Error("MCP registration is missing");
-      const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, name === "antigravity-bridge" ? { caller: "codex" } : {});
+      const details = assertEntry({ ...entry.transport, enabled: entry.enabled }, worker, root, { env, caller: name === "antigravity-bridge" ? "codex" : undefined });
       if (name === "codex-native-relay" && !entry.transport.env_vars?.includes("CODEX_APP_TOOLS_PIPE_PATH")) throw new Error("Native pipe forwarding is missing");
+      if (platform === "linux" && name === "antigravity-bridge") {
+        return { ...details, deliverySupported: false,
+          notices: [...(details?.notices ?? []), "Antigravity Desktop delivery is unsupported on Linux; configuration was saved, and background CLI workers remain available."] };
+      }
       return details;
     }, components);
   }
@@ -205,13 +244,17 @@ export function checkSetup({ env = process.env, platform = process.platform, roo
     ["Antigravity / agent-bridge", path.join(paths.gemini, "mcp_config.json"), "agent-bridge", "antigravity-outbound-bridge.mjs"],
   ]) configurationCheck(label, () => {
     const entry = readJson(file)?.mcpServers?.[name];
-    const details = assertEntry(entry, worker, root, { caller });
+    const details = assertEntry(entry, worker, root, { caller, env });
     if (worker === "index.mjs" && entry.env?.CODEX_BRIDGE_OPEN_IN_APP === "1") {
       throw new Error("Managed bridge settings still allow opening Codex Desktop. Run codex-bridge-setup to apply the current silent configuration.");
     }
     if (name === "codex-bridge-desktop" && entry.env?.CODEX_BRIDGE_DESKTOP_TASKS === "1") {
       return { ...details, nativeCodeOnly: true, sharedChatDelivery: "unsupported",
         notices: [...(details?.notices ?? []), "The saved native Code-only policy was preserved. Ordinary Claude Desktop Chat cannot deliver through this connector; native delivery uses the registered Claude Desktop Code connector and remains unverified by setup."] };
+    }
+    if (platform === "linux" && ["antigravity-bridge.mjs", "antigravity-outbound-bridge.mjs"].includes(worker)) {
+      return { ...details, deliverySupported: false,
+        notices: [...(details?.notices ?? []), "Antigravity Desktop delivery is unsupported on Linux; configuration was saved, and background CLI workers remain available."] };
     }
     return details;
   }, components);
@@ -252,7 +295,9 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   const planned = ["Claude Code / codex-bridge", "Claude Desktop / codex-bridge-desktop", ...(native ? ["Codex / codex-native-relay and executor"] : []), "Codex / claude-bridge", "Antigravity / all components", "Independent background relay"];
   if (options.dryRun) return { dryRun: true, configured: false, liveVerified: false, components: planned.map((name) => ({ name, status: "planned" })), files: [paths.code, paths.desktop, path.join(paths.codex, "config.toml"), paths.gemini] };
   if (env.SUDO_USER && env.SUDO_USER !== "root" && typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Run the global install without sudo in the account that runs the apps; setup will not write another account's configuration.");
-  const runtime = ensureSetupCodex({ env, paths, platform, download: !options.noDownload, run, resolve });
+  let runtime;
+  try { runtime = ensureSetupCodex({ env, paths, platform, download: !options.noDownload, run, resolve }); }
+  catch (error) { return { configured: false, liveVerified: false, components: [failedComponent("Codex CLI", error)], nextActions: [SETUP_INSPECTION] }; }
   fs.mkdirSync(paths.codex, { recursive: true, mode: 0o700 });
   writeCurrentInstall({ env: { ...env, CODEX_HOME: paths.codex }, root, claudeDataRoot: activeClaudeDataRoot(env, platform) });
   const base = setupEnvironment(env, paths, runtime.binary);
@@ -260,7 +305,7 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   const install = (name, script, arguments_, environment = base) => {
     onProgress(name);
     try {
-      const output = run(process.execPath, [path.join(root, "scripts", script), ...arguments_], environment, 180000);
+      const output = retryConcurrentChange(() => run(process.execPath, [path.join(root, "scripts", script), ...arguments_], environment, 180000));
       let details = {};
       try { details = JSON.parse(output); } catch {}
       const notices = details.notices ?? [];
@@ -275,11 +320,13 @@ export function runSetup({ args = [], env = process.env, platform = process.plat
   });
   if (code) install(planned[1], "install-claude-desktop.mjs", ["--entry-name", "codex-bridge-desktop", "--quiet", "--setup"]);
   if (native) {
-    const relay = readJson(path.join(paths.codex, "native-relay.json"));
-    install("Codex / codex-native-relay and executor", "install-native-relay.mjs", ["--setup", ...(relay?.desktopTasks === undefined ? ["--desktop-tasks"] : [])]);
+    let undecided = false;
+    try { undecided = readRelayConfig({ CODEX_HOME: paths.codex }, { strict: true })?.desktopTasks === undefined; } catch {}
+    install("Codex / codex-native-relay and executor", "install-native-relay.mjs", ["--setup", ...(undecided ? ["--desktop-tasks"] : [])]);
   }
   install("Codex / claude-bridge", "install-codex-mcp.mjs", ["--setup"]);
   if (code) install("Antigravity / all components", "install-antigravity-bridge.mjs", ["--all", "--setup"]);
+  else components.push({ name: "Antigravity / all components", status: "skipped", detail: "Skipped because Claude Code / codex-bridge did not finish configuring .claude.json" });
   install("Independent background relay", "setup-background-relay.mjs", ["--json"]);
   onProgress("Verifying saved settings");
   const inspection = checkSetup({ env: base, platform, root, run, resolve: () => runtime.binary });
