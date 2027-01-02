@@ -898,7 +898,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const delivery = (requestId, waitSec = 0) => f.call("read_antigravity_delivery", { requestId, surface: "cli", waitSec }, f.metadata).then(payload);
   await f.call("start_antigravity_cli_session", start, f.metadata);
   const deadline = Date.now() + 10000;
-  while (!fs.existsSync(file) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  while (!fs.statSync(file, { throwIfNoEntry: false })?.size && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   assert.equal(fs.readFileSync(file, "utf8"), "A");
   const { conversationId } = await delivery(start.requestId);
   assert.ok(conversationId);
